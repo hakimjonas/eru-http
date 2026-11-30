@@ -173,6 +173,17 @@ enum H2Error {
     */
   case SettingsError(message: String)
 
+  /** Response body exceeded the caller's size limit while frames were accumulated.
+    *
+    * @param streamId
+    *   the stream that crossed the limit
+    * @param size
+    *   bytes accumulated so far, including the frame that crossed the limit
+    * @param limit
+    *   the configured limit
+    */
+  case BodyTooLarge(streamId: Int, size: Long, limit: Long)
+
   /** Network error - I/O error on underlying connection.
     *
     * @param message
@@ -199,6 +210,8 @@ enum H2Error {
       else s"HTTP/2 stream $id flow control violation: $msg"
     case StreamStateViolation(id, msg) => s"HTTP/2 stream $id state violation: $msg"
     case SettingsError(msg) => s"HTTP/2 settings error: $msg"
+    case BodyTooLarge(id, size, limit) =>
+      s"HTTP/2 stream $id body exceeds $limit bytes (received $size)"
     case NetworkError(msg, _) => s"HTTP/2 network error: $msg"
   }
 
@@ -219,6 +232,7 @@ enum H2Error {
     case InvalidFrame(_, _) => Some(H2ErrorCode.ProtocolError)
     case InvalidPreface(_) => Some(H2ErrorCode.ProtocolError)
     case SettingsError(_) => Some(H2ErrorCode.ProtocolError)
+    case BodyTooLarge(_, _, _) => Some(H2ErrorCode.EnhanceYourCalm)
     case NetworkError(_, _) => Some(H2ErrorCode.InternalError)
   }
 }

@@ -90,7 +90,12 @@ private[client] final class NativeHttpClient(
         resp.flatMap(interceptor)
       }
 
-      responseBytes <- convertBodyToBytes(interceptedResponse)
+      responseBytes <- convertBodyToBytes(
+        interceptedResponse,
+        config.maxResponseBytes,
+        "maxResponseBytes",
+        enforceMaterialized = false
+      )
     } yield responseBytes
 
   /** Internal request execution with redirect handling. */
@@ -305,7 +310,7 @@ private[client] final class NativeHttpClient(
       )
 
       (responseHeaders, responseBody) <- h2conn
-        .receiveResponse(expectedStreamId)
+        .receiveResponse(expectedStreamId, config.maxResponseBytes)
         .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
         .mapError {
           case _: TimeoutException => HttpError.TimeoutError(s"H2 response timeout after ${config.requestTimeout}")
@@ -354,6 +359,10 @@ private[client] final class NativeHttpClient(
         .map(Headers.fromValidatedPairs)
 
       bodyBytes = responseBody.getOrElse(Array.empty[Byte])
+      _ <-
+        if bodyBytes.length.toLong > config.maxResponseBytes then
+          Eru.fail(bodyTooLarge("maxResponseBytes", config.maxResponseBytes, bodyBytes.length.toLong))
+        else Eru.unit
       response = Response(
         status = statusCode,
         headers = httpHeaders,
@@ -361,11 +370,17 @@ private[client] final class NativeHttpClient(
         version = HttpVersion.HTTP_2_0
       )
 
+      encoded = hadSupportedEncoding(response)
+
       decompressedResponse <-
         if config.automaticDecompression then decompressResponse(response)
         else Eru.succeed(response)
 
-      responseBytes <- convertBodyToBytes(decompressedResponse)
+      responseBytes <- convertBodyToBytes(
+        decompressedResponse,
+        if config.automaticDecompression && encoded then config.maxDecompressedBytes else config.maxResponseBytes,
+        if config.automaticDecompression && encoded then "maxDecompressedBytes" else "maxResponseBytes"
+      )
 
     } yield responseBytes
   }
@@ -453,19 +468,27 @@ private[client] final class NativeHttpClient(
         }
 
       response <- HttpParser
-        .parseResponseWithReader(reader)
+        .parseResponseWithReader(reader, maxBodySize = parserBodyLimit)
         .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
         .mapError {
           case _: TimeoutException => HttpError.TimeoutError(s"Read timeout after ${config.requestTimeout}")
+          case _: HttpError.PayloadTooLarge =>
+            bodyTooLarge("maxResponseBytes", config.maxResponseBytes)
           case e: HttpError => e
           case e: Throwable => HttpError.NetworkError(s"Read error: ${e.getMessage}", Some(e))
         }
+
+      encoded = hadSupportedEncoding(response)
 
       decompressedResponse <-
         if config.automaticDecompression then decompressResponse(response)
         else Eru.succeed(response)
 
-      responseBytes <- convertBodyToBytes(decompressedResponse)
+      responseBytes <- convertBodyToBytes(
+        decompressedResponse,
+        if config.automaticDecompression && encoded then config.maxDecompressedBytes else config.maxResponseBytes,
+        if config.automaticDecompression && encoded then "maxDecompressedBytes" else "maxResponseBytes"
+      )
 
     } yield responseBytes
   }
@@ -525,9 +548,28 @@ private[client] final class NativeHttpClient(
       HttpError.ProtocolError(s"HTTP/2 compression error: $msg", "RFC 7541")
     case H2Error.ProtocolViolation(msg, code) =>
       HttpError.ProtocolError(s"HTTP/2 protocol violation ($code): $msg", "RFC 9113")
+    case H2Error.BodyTooLarge(_, size, limit) =>
+      bodyTooLarge("maxResponseBytes", limit, size)
     case H2Error.NetworkError(msg, cause) =>
       HttpError.NetworkError(s"HTTP/2 network error: $msg", cause)
   }
+
+  /** Parser caps are Int; values above Int.MaxValue are enforced when the body is materialized. */
+  private def parserBodyLimit: Int =
+    math.min(config.maxResponseBytes, Int.MaxValue.toLong).toInt
+
+  private def bodyTooLarge(key: String, limit: Long, actual: Long = -1): HttpError =
+    HttpError.NetworkError(
+      if actual >= 0 then s"Response body exceeds $key=$limit bytes (received $actual)"
+      else s"Response body exceeds $key=$limit bytes",
+      None
+    )
+
+  private def decompressionFailure(error: Compression.CompressionError): HttpError =
+    HttpError.NetworkError(
+      s"Decompression failed (maxDecompressedBytes=${config.maxDecompressedBytes}): ${error.message}",
+      None
+    )
 
   /** Automatically decompress response body based on Content-Encoding header.
     *
@@ -559,7 +601,7 @@ private[client] final class NativeHttpClient(
               case Body.Text(text, mediaType, charset) =>
                 val bytes = Bytes.fromString(text, charset)
                 Compression
-                  .decompress(bytes, enc)
+                  .decompress(bytes, enc, config.maxDecompressedBytes)
                   .flatMap { decompressed =>
                     val decompressedText = decompressed.asString(charset)
                     val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
@@ -570,11 +612,11 @@ private[client] final class NativeHttpClient(
                       )
                     )
                   }
-                  .mapError(e => HttpError.NetworkError(s"Decompression failed: ${e.message}", None))
+                  .mapError(decompressionFailure)
 
               case Body.Binary(bytes, mediaType) =>
                 Compression
-                  .decompress(bytes, enc)
+                  .decompress(bytes, enc, config.maxDecompressedBytes)
                   .flatMap { decompressed =>
                     val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
                     val updatedHeaders = response.headers.getFirst(HeaderNames.ContentLength) match {
@@ -595,12 +637,12 @@ private[client] final class NativeHttpClient(
                       )
                     )
                   }
-                  .mapError(e => HttpError.NetworkError(s"Decompression failed: ${e.message}", None))
+                  .mapError(decompressionFailure)
 
               case Body.Stream(chunks, _, mediaType) =>
                 chunks.flatMap { stream =>
                   Compression
-                    .decompressStream(stream, enc)
+                    .decompressStream(stream, enc, config.maxDecompressedBytes)
                     .flatMap { decompressedStream =>
                       val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
                       val updatedHeaders = headersWithoutEncoding.remove(HeaderNames.ContentLength)
@@ -611,8 +653,8 @@ private[client] final class NativeHttpClient(
                         )
                       )
                     }
-                    .mapError(e => HttpError.NetworkError(s"Decompression failed: ${e.message}", None))
-                }.mapError(e => HttpError.NetworkError(e.toString, None))
+                    .mapError(decompressionFailure)
+                }
             }
 
           case None =>
@@ -668,25 +710,66 @@ private[client] final class NativeHttpClient(
       sslChannel
     }.mapError(e => HttpError.NetworkError(s"TLS handshake failed: ${e.getMessage}", Some(e)))
 
-  /** Convert response body to Bytes.
+  private def hadSupportedEncoding(response: Response[Body]): Boolean =
+    response.headers.getFirst(HeaderNames.ContentEncoding).exists { header =>
+      header.value.toLowerCase.trim match {
+        case "gzip" | "deflate" | "br" => true
+        case _ => false
+      }
+    }
+
+  /** Convert response body to Bytes, enforcing the materialization cap.
     *
-    * Handles all body types including streams (chunked transfer encoding). For streams, this
-    * eagerly reads all chunks into memory - use with caution for very large responses.
+    * With automatic decompression enabled, the post-decompression limit applies; otherwise the raw
+    * limit applies. Streams are accumulated with the check on each chunk, before the append.
     */
-  private def convertBodyToBytes(response: Response[Body]): Eru[HttpError, Response[Bytes]] = {
+  private def convertBodyToBytes(
+    response: Response[Body],
+    limit: Long,
+    key: String,
+    enforceMaterialized: Boolean = true
+  ): Eru[HttpError, Response[Bytes]] = {
+
+    def checked(bytes: Bytes): Eru[HttpError, Response[Bytes]] =
+      if bytes.length > limit then Eru.fail(bodyTooLarge(key, limit, bytes.length))
+      else Eru.succeed(response.copy(body = bytes))
+
     response.body match {
       case Body.Empty =>
         Eru.succeed(response.copy(body = Bytes.empty))
       case t: Body.Text =>
-        Eru.succeed(response.copy(body = t.bytes))
+        if enforceMaterialized then checked(t.bytes) else Eru.succeed(response.copy(body = t.bytes))
       case Body.Binary(b, _) =>
-        Eru.succeed(response.copy(body = b))
+        if enforceMaterialized then checked(b) else Eru.succeed(response.copy(body = b))
       case Body.Stream(chunks, _, _) =>
         chunks
-          .flatMap(_.toBytes)
+          .flatMap(stream => collectBounded(stream, limit, key))
           .map(bytes => response.copy(body = bytes))
-          .mapError(e => HttpError.NetworkError(s"Error reading stream body: $e", None))
+          .mapError {
+            case _: HttpError.PayloadTooLarge => bodyTooLarge(key, limit)
+            case e: HttpError => e
+          }
     }
+  }
+
+  /** Collect a chunk stream into Bytes, failing before a chunk would cross the cap. */
+  private def collectBounded(stream: ChunkStream, limit: Long, key: String): Eru[HttpError, Bytes] = {
+    def loop(
+      acc: java.io.ByteArrayOutputStream,
+      total: Long,
+      remaining: ChunkStream
+    ): Eru[HttpError, Bytes] =
+      remaining.pull.flatMap {
+        case None => Eru.succeed(Bytes.fromArray(acc.toByteArray))
+        case Some((chunk, rest)) =>
+          val next = total + chunk.bytes.length
+          if next > limit then Eru.fail(bodyTooLarge(key, limit, next))
+          else {
+            acc.write(chunk.bytes.unsafeArray, 0, chunk.bytes.length)
+            loop(acc, next, rest)
+          }
+      }
+    loop(new java.io.ByteArrayOutputStream(), 0L, stream)
   }
 
   /** Add standard request headers (Host, Connection, Accept-Encoding) in a single TreeMap update.

@@ -376,4 +376,70 @@ class CompressionSpec extends FunSuite {
 
     assertEquals(decompressed.unsafeArray.toSeq, input.toSeq)
   }
+
+  private val bombLimit: Long = 64L * 1024
+
+  private def bomb(encoding: ContentEncoding): Bytes = {
+    val zeros = Bytes.fromArray(new Array[Byte](1024 * 1024))
+    Compression.compress(zeros, encoding).assertSuccess
+  }
+
+  private def assertBombFails(encoding: ContentEncoding, name: String): Unit = {
+    val compressed = bomb(encoding)
+    assert(compressed.length < 4096, s"$name bomb should be small, got ${compressed.length} bytes")
+    val error = Compression.decompress(compressed, encoding, bombLimit).assertFailure
+    assert(error.message.contains("65536"), error.message)
+    assert(error.message.toLowerCase.contains(name.toLowerCase), error.message)
+  }
+
+  test("Compression - gzip bomb fails at the 64 KiB limit") {
+    assertBombFails(ContentEncoding.Gzip, "gzip")
+  }
+
+  test("Compression - deflate bomb fails at the 64 KiB limit") {
+    assertBombFails(ContentEncoding.Deflate, "deflate")
+  }
+
+  test("Compression - brotli bomb fails at the 64 KiB limit") {
+    assume(Compression.isSupported(ContentEncoding.Brotli), "brotli not available on this platform")
+    assertBombFails(ContentEncoding.Brotli, "brotli")
+  }
+
+  test("Compression - decompressed body exactly at the limit passes") {
+    val zeros = Bytes.fromArray(new Array[Byte](bombLimit.toInt))
+    val compressed = Compression.compress(zeros, ContentEncoding.Gzip).assertSuccess
+
+    val decompressed = Compression.decompress(compressed, ContentEncoding.Gzip, bombLimit).assertSuccess
+
+    assertEquals(decompressed.length.toLong, bombLimit)
+  }
+
+  test("Compression - decompressed body one byte over the limit fails") {
+    val zeros = Bytes.fromArray(new Array[Byte](bombLimit.toInt + 1))
+    val compressed = Compression.compress(zeros, ContentEncoding.Gzip).assertSuccess
+
+    val error = Compression.decompress(compressed, ContentEncoding.Gzip, bombLimit).assertFailure
+
+    assert(error.message.contains("65536"), error.message)
+  }
+
+  test("Compression - stream decompression honors the limit") {
+    val zeros = Bytes.fromArray(new Array[Byte](bombLimit.toInt + 1))
+    val compressed = Compression.compress(zeros, ContentEncoding.Gzip).assertSuccess
+
+    val error = Compression
+      .decompressStream(ChunkStream.fromBytes(compressed), ContentEncoding.Gzip, bombLimit)
+      .assertFailure
+
+    assert(error.message.contains("65536"), error.message)
+  }
+
+  test("Compression - two-argument decompress decodes a normal body under the default limit") {
+    val original = testBytes
+    val compressed = Compression.compress(original, ContentEncoding.Gzip).assertSuccess
+
+    val decompressed = Compression.decompress(compressed, ContentEncoding.Gzip).assertSuccess
+
+    assert(decompressed === original)
+  }
 }

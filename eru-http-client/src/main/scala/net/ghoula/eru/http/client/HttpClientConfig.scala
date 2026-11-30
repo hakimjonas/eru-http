@@ -30,6 +30,12 @@ import net.ghoula.eru.http.{ContentEncoding, TlsConfig}
   * @param automaticDecompression
   *   Whether to automatically decompress response bodies based on Content-Encoding header (default:
   *   true)
+  * @param maxResponseBytes
+  *   Maximum raw response body size in bytes, before decompression (default 64 MiB). Content-Length
+  *   bodies are rejected before allocation; chunked bodies are checked as they are read.
+  * @param maxDecompressedBytes
+  *   Maximum decompressed response body size in bytes (default 64 MiB). Separate from
+  *   maxResponseBytes because a compressed input is small while its output can be large.
   * @param tlsConfig
   *   TLS/SSL configuration for HTTPS connections (default: TlsConfig.default with secure settings)
   */
@@ -45,6 +51,8 @@ final case class HttpClientConfig(
   cookieJar: Option[CookieJar] = None,
   acceptEncoding: List[ContentEncoding] = List(ContentEncoding.Gzip, ContentEncoding.Deflate),
   automaticDecompression: Boolean = true,
+  maxResponseBytes: Long = 64L * 1024 * 1024,
+  maxDecompressedBytes: Long = 64L * 1024 * 1024,
   tlsConfig: TlsConfig = TlsConfig.default
 ) {
 
@@ -67,6 +75,16 @@ final case class HttpClientConfig(
     */
   def withAutomaticDecompression(enabled: Boolean): HttpClientConfig =
     copy(automaticDecompression = enabled)
+
+  /** Creates a copy with a modified raw response body cap.
+    */
+  def withMaxResponseBytes(max: Long): HttpClientConfig =
+    copy(maxResponseBytes = max)
+
+  /** Creates a copy with a modified decompressed response body cap.
+    */
+  def withMaxDecompressedBytes(max: Long): HttpClientConfig =
+    copy(maxDecompressedBytes = max)
 
   /** Creates a copy with custom TLS configuration.
     */
