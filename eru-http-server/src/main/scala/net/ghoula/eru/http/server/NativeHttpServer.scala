@@ -1046,13 +1046,9 @@ private[server] final class NativeHttpServer(
       case Right(sslChannel) => Eru.succeed(sslChannel)
       case Left(error) =>
         val detail = Option(error.getMessage).getOrElse(error.getClass.getName)
-        System
-          .getLogger("net.ghoula.eru.http.server.NativeHttpServer")
-          .log(
-            System.Logger.Level.WARNING,
-            s"TLS handshake failed: $detail",
-            error
-          )
+        val logger = System.getLogger("net.ghoula.eru.http.server.NativeHttpServer")
+        logger.log(System.Logger.Level.WARNING, s"TLS handshake failed: $detail")
+        logger.log(System.Logger.Level.DEBUG, s"TLS handshake detail: $detail", error)
         Eru.fail(HttpError.NetworkError(s"TLS handshake failed: $detail", Some(error)))
     }.mapError {
       case _: java.util.concurrent.TimeoutException =>
