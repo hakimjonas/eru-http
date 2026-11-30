@@ -178,7 +178,7 @@ PROXY-protocol + XFF resolution rules:
 | Bounded direct-buffer pool (cap: `maxConnections` × 4 KB) | Enforced | `HttpClientConfig.maxConnections` | `ConnectionPool` |
 | Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `RefContentionStressSpec` |
 | TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | `TlsProtocolDowngradeSpec` |
-| Response-body decompression with size guard | Enforced | (handler) | `CompressionIntegrationSpec` |
+| Bounded response bodies, raw and decompressed (64 MiB each by default) | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes` | `CompressionSpec`, `ResponseSizeLimitSpec` |
 | Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec` redirect tests |
 | Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec` redirect tests |
 
@@ -219,7 +219,6 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
-- Decompression output is unbounded pending a separate fix.
 
 ---
 

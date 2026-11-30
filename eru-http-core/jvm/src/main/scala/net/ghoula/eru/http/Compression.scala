@@ -1,7 +1,7 @@
 package net.ghoula.eru.http
 
 import com.aayushatharva.brotli4j.Brotli4jLoader
-import com.aayushatharva.brotli4j.decoder.Decoder
+import com.aayushatharva.brotli4j.decoder.BrotliInputStream
 import com.aayushatharva.brotli4j.encoder.Encoder
 
 import java.io.*
@@ -15,6 +15,48 @@ import net.ghoula.eru.*
   * includes native libraries for major platforms (Linux, macOS, Windows).
   */
 object Compression {
+
+  /** Default decompression output limit: 64 MiB.
+    *
+    * The two-argument decompression helpers use this value. Callers that trust a larger body pass
+    * an explicit limit, including [[Long.MaxValue]] when they mean unbounded.
+    */
+  val DefaultMaxBytes: Long = 64L * 1024 * 1024
+
+  /** Raised inside a decode loop when the output would cross the caller's limit. */
+  private final class OutputLimitExceeded(val encoding: String, val limit: Long)
+      extends RuntimeException(s"$encoding output exceeds the $limit-byte limit")
+
+  private def decompressionError(encoding: String)(error: Throwable): CompressionError =
+    error match {
+      case limit: OutputLimitExceeded =>
+        CompressionError(
+          limit.getMessage,
+          Some("Pass a larger maxBytes value only for bodies you trust."),
+          None
+        )
+      case other =>
+        CompressionError(
+          s"$encoding decompression failed: ${other.getMessage}",
+          Some(other.getClass.getSimpleName),
+          Some(other)
+        )
+    }
+
+  /** Copy an input stream to Bytes, failing before a chunk crosses `maxBytes`. */
+  private def readBounded(in: InputStream, maxBytes: Long, encoding: String): Bytes = {
+    val out = new ByteArrayOutputStream()
+    val buffer = new Array[Byte](8192)
+    var total = 0L
+    var len = in.read(buffer)
+    while len > 0 do {
+      total += len
+      if total > maxBytes then throw new OutputLimitExceeded(encoding, maxBytes)
+      out.write(buffer, 0, len)
+      len = in.read(buffer)
+    }
+    Bytes.fromArray(out.toByteArray)
+  }
 
   private lazy val brotliAvailable: Boolean =
     probeExecSupport
@@ -79,7 +121,10 @@ object Compression {
     }
   }
 
-  /** Decompresses bytes using the specified encoding.
+  /** Decompresses bytes using the specified encoding, with a 64 MiB output limit.
+    *
+    * This overload delegates to [[decompress(bytes, encoding, maxBytes)]] with [[DefaultMaxBytes]].
+    * Pass a larger limit explicitly, including [[Long.MaxValue]], for bodies you trust.
     *
     * @param bytes
     *   the compressed data
@@ -88,12 +133,30 @@ object Compression {
     * @return
     *   decompressed bytes or an error
     */
-  def decompress(bytes: Bytes, encoding: ContentEncoding): Eru[CompressionError, Bytes] = {
+  def decompress(bytes: Bytes, encoding: ContentEncoding): Eru[CompressionError, Bytes] =
+    decompress(bytes, encoding, DefaultMaxBytes)
+
+  /** Decompresses bytes using the specified encoding and output limit.
+    *
+    * The limit is checked while decoding, before a chunk is appended. A body that would exceed it
+    * fails with a CompressionError naming the encoding and the limit. Identity is not decoded and
+    * is returned unchanged.
+    *
+    * @param bytes
+    *   the compressed data
+    * @param encoding
+    *   the compression encoding used
+    * @param maxBytes
+    *   maximum decompressed size; [[Long.MaxValue]] means unbounded
+    * @return
+    *   decompressed bytes or an error
+    */
+  def decompress(bytes: Bytes, encoding: ContentEncoding, maxBytes: Long): Eru[CompressionError, Bytes] = {
     encoding match {
-      case ContentEncoding.Gzip => decompressGzip(bytes)
-      case ContentEncoding.Deflate => decompressDeflate(bytes)
+      case ContentEncoding.Gzip => decompressGzip(bytes, maxBytes)
+      case ContentEncoding.Deflate => decompressDeflate(bytes, maxBytes)
       case ContentEncoding.Identity => Eru.succeed(bytes)
-      case ContentEncoding.Brotli => decompressBrotli(bytes)
+      case ContentEncoding.Brotli => decompressBrotli(bytes, maxBytes)
       case other =>
         Eru.fail(CompressionError(s"Unsupported decompression encoding: ${other.value}", None))
     }
@@ -130,10 +193,12 @@ object Compression {
     }
   }
 
-  /** Decompresses a chunk stream using the specified encoding.
+  /** Decompresses a chunk stream using the specified encoding, with a 64 MiB output limit.
     *
     * The stream is collected and decompressed as a whole, rather than with incremental streaming
-    * decompression.
+    * decompression. The input collection is bounded by the stream's own framing limit; the output
+    * limit is enforced during decoding. This overload delegates to
+    * [[decompressStream(stream, encoding, maxBytes)]] with [[DefaultMaxBytes]].
     *
     * @param stream
     *   the compressed chunk stream
@@ -145,6 +210,27 @@ object Compression {
   def decompressStream(
     stream: ChunkStream,
     encoding: ContentEncoding
+  ): Eru[CompressionError, ChunkStream] =
+    decompressStream(stream, encoding, DefaultMaxBytes)
+
+  /** Decompresses a chunk stream using the specified encoding and output limit.
+    *
+    * The stream is collected and decompressed as a whole. The limit is checked while decoding, so
+    * the decompressed bytes never exceed it.
+    *
+    * @param stream
+    *   the compressed chunk stream
+    * @param encoding
+    *   the compression encoding used
+    * @param maxBytes
+    *   maximum decompressed size; [[Long.MaxValue]] means unbounded
+    * @return
+    *   decompressed chunk stream or an error
+    */
+  def decompressStream(
+    stream: ChunkStream,
+    encoding: ContentEncoding,
+    maxBytes: Long
   ): Eru[CompressionError, ChunkStream] = {
     encoding match {
       case ContentEncoding.Identity => Eru.succeed(stream)
@@ -152,7 +238,7 @@ object Compression {
         // See compressStream: source failures ride into the output stream as ChunkStream.Fail.
         stream.toBytes.attempt.flatMap {
           case Result.Success(bytes) =>
-            decompress(bytes, encoding).map(decompressed => ChunkStream.fromBytes(decompressed))
+            decompress(bytes, encoding, maxBytes).map(decompressed => ChunkStream.fromBytes(decompressed))
           case Result.Failure(e) =>
             Eru.succeed(ChunkStream.fail(e)) // HttpError only: toBytes cannot fail with CompressionError
         }
@@ -179,29 +265,12 @@ object Compression {
     )
   }
 
-  private def decompressGzip(bytes: Bytes): Eru[CompressionError, Bytes] = {
+  private def decompressGzip(bytes: Bytes, maxBytes: Long): Eru[CompressionError, Bytes] = {
     Eru.effect {
-      val bais = new ByteArrayInputStream(bytes.unsafeArray)
-      val gzipIn = new GZIPInputStream(bais)
-      try {
-        val baos = new ByteArrayOutputStream()
-        val buffer = new Array[Byte](8192)
-        var len = gzipIn.read(buffer)
-        while len > 0 do {
-          baos.write(buffer, 0, len)
-          len = gzipIn.read(buffer)
-        }
-        Bytes.fromArray(baos.toByteArray)
-      } finally {
-        gzipIn.close()
-      }
-    }.mapError(e =>
-      CompressionError(
-        s"GZIP decompression failed: ${e.getMessage}",
-        Some(e.getClass.getSimpleName),
-        Some(e)
-      )
-    )
+      val gzipIn = new GZIPInputStream(new ByteArrayInputStream(bytes.unsafeArray))
+      try readBounded(gzipIn, maxBytes, "gzip")
+      finally gzipIn.close()
+    }.mapError(decompressionError("GZIP"))
   }
 
   /** DEFLATE compression. Drains the deflater in a loop until it reports the stream finished: raw
@@ -239,7 +308,7 @@ object Compression {
     )
   }
 
-  private def decompressDeflate(bytes: Bytes): Eru[CompressionError, Bytes] = {
+  private def decompressDeflate(bytes: Bytes, maxBytes: Long): Eru[CompressionError, Bytes] = {
     Eru.effect {
       val inflater = new Inflater()
       try {
@@ -247,9 +316,12 @@ object Compression {
 
         val baos = new ByteArrayOutputStream()
         val buffer = new Array[Byte](8192)
+        var total = 0L
         while !inflater.finished() do {
           val len = inflater.inflate(buffer)
           if len > 0 then {
+            total += len
+            if total > maxBytes then throw new OutputLimitExceeded("deflate", maxBytes)
             baos.write(buffer, 0, len)
           } else if !inflater.finished() then {
             // No progress and not finished: either the input ran out (truncated stream) or the
@@ -268,13 +340,7 @@ object Compression {
       } finally {
         inflater.end()
       }
-    }.mapError(e =>
-      CompressionError(
-        s"DEFLATE decompression failed: ${e.getMessage}",
-        Some(e.getClass.getSimpleName),
-        Some(e)
-      )
-    )
+    }.mapError(decompressionError("DEFLATE"))
   }
 
   private def compressBrotli(bytes: Bytes): Eru[CompressionError, Bytes] = {
@@ -299,7 +365,7 @@ object Compression {
     }
   }
 
-  private def decompressBrotli(bytes: Bytes): Eru[CompressionError, Bytes] = {
+  private def decompressBrotli(bytes: Bytes, maxBytes: Long): Eru[CompressionError, Bytes] = {
     if !brotliAvailable then {
       Eru.fail(
         CompressionError(
@@ -309,15 +375,10 @@ object Compression {
       )
     } else {
       Eru.effect {
-        val result = Decoder.decompress(bytes.unsafeArray)
-        Bytes.fromArray(result.getDecompressedData)
-      }.mapError(e =>
-        CompressionError(
-          s"Brotli decompression failed: ${e.getMessage}",
-          Some(e.getClass.getSimpleName),
-          Some(e)
-        )
-      )
+        val in = new BrotliInputStream(new ByteArrayInputStream(bytes.unsafeArray))
+        try readBounded(in, maxBytes, "brotli")
+        finally in.close()
+      }.mapError(decompressionError("Brotli"))
     }
   }
 

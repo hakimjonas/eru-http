@@ -66,7 +66,7 @@ val handler: RequestHandler = req =>
         )
       )
   }
-// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x000000008511c000@62ff1795
+// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x0000000037bf4578@55e57152
 ```
 
 `RequestHandler` is a type alias in `net.ghoula.eru.http.server`. The response body is a `Body`: `Body.text`, `Body.binary`, `Body.Empty`, or a streaming `Body.Stream`.
@@ -77,11 +77,11 @@ val handler: RequestHandler = req =>
 
 ```scala
 val server: HttpServer = HttpServer.create(HttpServerConfig.localhost.withPort(0), handler).unsafeRunSync()
-// server: HttpServer = net.ghoula.eru.http.server.NativeHttpServer@503bc05d
+// server: HttpServer = net.ghoula.eru.http.server.NativeHttpServer@3b1448e1
 val address: ServerAddress = server.start.unsafeRunSync()
-// address: ServerAddress = ServerAddress(host = "127.0.0.1", port = 33923)
+// address: ServerAddress = ServerAddress(host = "127.0.0.1", port = 36483)
 println(s"listening on ${address.host}:${address.port}")
-// listening on 127.0.0.1:33923
+// listening on 127.0.0.1:36483
 ```
 
 `HttpServer.scoped(config)(handler) { server => ... }` shuts the server down when the block ends, including on failure. Prefer it over manual `shutdown`.
@@ -103,17 +103,17 @@ val request: Eru[HttpError, String] =
 // request: Eru[HttpError, String] = Chain(
 //   source = MapChain(
 //     source = MapError(
-//       source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000851293a0@368c3e58),
-//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000085166f38@64559ee1
+//       source = Effect(net.ghoula.eru.Eru$$$Lambda/0x0000000037c041e0@46f4d066),
+//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000037c35800@3950f37d
 //     ),
-//     f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000085167308@45336185
+//     f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000037c35bd0@177d5f16
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x00000000851676d8@49abc97a,
+//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000037c38000@dba87bc,
 //       next = End()
 //     ),
-//     g = net.ghoula.eru.http.client.HttpClient$$$Lambda/0x0000000085167ab0@1e0250e9
+//     g = net.ghoula.eru.http.client.HttpClient$$$Lambda/0x0000000037c383d8@6dad118d
 //   )
 // )
 
@@ -134,17 +134,17 @@ val decoded: Eru[HttpError, String] =
 // decoded: Eru[HttpError, String] = Chain(
 //   source = MapChain(
 //     source = MapError(
-//       source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000851293a0@3462499d),
-//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000085166f38@64559ee1
+//       source = Effect(net.ghoula.eru.Eru$$$Lambda/0x0000000037c041e0@170a1911),
+//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000037c35800@3950f37d
 //     ),
-//     f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000085167308@45336185
+//     f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000037c35bd0@177d5f16
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x00000000851676d8@7a3b8e65,
+//       f = net.ghoula.eru.http.client.NativeHttpClient$$$Lambda/0x0000000037c38000@1196d32e,
 //       next = End()
 //     ),
-//     g = net.ghoula.eru.http.client.HttpClient$$$Lambda/0x0000000085167ab0@59a2036a
+//     g = net.ghoula.eru.http.client.HttpClient$$$Lambda/0x0000000037c383d8@78ec287e
 //   )
 // )
 
@@ -168,20 +168,20 @@ val lifecycle: Eru[HttpError, Unit] =
   }
 // lifecycle: Eru[HttpError, Unit] = Chain(
 //   source = MapError(
-//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000851293a0@173211be),
-//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x0000000085129668@2a70de7
+//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x0000000037c041e0@3e028977),
+//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x0000000037c044a8@b6318d2
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x0000000085129c60@4a5db7df,
+//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x0000000037c04aa0@681b7f45,
 //       next = End()
 //     ),
-//     g = repl.MdocSession$MdocApp$$Lambda/0x00000000851c9d88@6e4705a8
+//     g = repl.MdocSession$MdocApp$$Lambda/0x0000000037ce13b0@31c84dfb
 //   )
 // )
 
 lifecycle.unsafeRunSync()
-// bound to 42051
+// bound to 42527
 ```
 
 ## Middleware
@@ -195,7 +195,7 @@ val app: RequestHandler =
     .andThen(Middleware.requestId())
     .andThen(Middleware.errorHandlerDefault)
     .apply(handler)
-// app: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x000000008523cf60@1ceb81ba
+// app: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x0000000037cf9338@29ef0a60
 ```
 
 `Middleware` also provides `compression`, `cors`, `corsPermissive`, `auth`, `bearerAuth`, `loggingSimple`, and `combine`. Use `when`, `forPath`, and `forMethod` to apply a middleware only where it belongs.
@@ -268,7 +268,7 @@ val discoveryHandler: RequestHandler = req =>
         Response(status = StatusCode.NotFound, headers = Headers.empty, body = Body.text("Not Found"))
       )
   }
-// discoveryHandler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x000000008523de00@12e26544
+// discoveryHandler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x0000000037cfa1d8@40afed0f
 
 val discoveredFormats: Option[AcceptQuery] =
   HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(discoveryHandler) { server =>

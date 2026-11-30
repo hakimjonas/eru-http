@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **ACME** — `keyStorePassword` is required and must be non-blank (source-breaking); key files are
   written 0600 in a 0700 directory where POSIX attributes are available.
 - **TLS contexts** — use a DRBG `SecureRandom` instead of the blocking `getInstanceStrong`.
+- **Response size limits** — the two-argument decompression helpers now enforce a 64 MiB output
+  limit; `HttpClientConfig.maxResponseBytes` and `maxDecompressedBytes` bound raw and decompressed
+  response bodies (64 MiB each by default).
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the LICENSE file,
   build metadata, and documentation. LGPL keeps the copyleft protection of the source while
   permitting applications to link and use the libraries without license obligations on
