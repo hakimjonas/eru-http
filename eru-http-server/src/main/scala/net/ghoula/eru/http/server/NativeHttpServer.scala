@@ -639,6 +639,11 @@ private[server] final class NativeHttpServer(
       HttpError.ProtocolError(s"HTTP/2 compression error: $msg", "RFC 7541")
     case H2Error.SettingsError(msg) =>
       HttpError.ProtocolError(s"HTTP/2 settings error: $msg", "RFC 9113 Section 6.5")
+    case H2Error.BodyTooLarge(streamId, size, limit) =>
+      HttpError.ProtocolError(
+        s"HTTP/2 stream $streamId body exceeds $limit bytes (received $size)",
+        "RFC 9113"
+      )
     case H2Error.NetworkError(msg, cause) =>
       HttpError.NetworkError(s"HTTP/2 network error: $msg", cause)
   }

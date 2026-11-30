@@ -63,6 +63,7 @@ class H2IntegrationSpec extends FunSuite {
           .flatMap(text => Eru.succeed(Body.text(s"""{"echoed": "$text"}""")))
       else if path == "/get" then Eru.succeed(Body.text(s"""{"url": "https://localhost$path"}"""))
       else if path == "/large" then Eru.succeed(Body.text(("x" * 1100) + s"""{"gzipped": true, "path": "$path"}"""))
+      else if path == "/huge" then Eru.succeed(Body.text("x" * (128 * 1024)))
       else Eru.succeed(Body.text("ok"))
     bodyE.map(body => Response.ok(body))
   }
@@ -167,5 +168,25 @@ class H2IntegrationSpec extends FunSuite {
     }
 
     testProgram.assertSuccess
+  }
+
+  test("HTTP/2 - response body over maxResponseBytes fails before assembly") {
+    val testProgram = withH2Server() { (host, port, clientConfig) =>
+      for {
+        uri <- parseUri(s"https://$host:$port/huge")
+        outcome <- clientSend(
+          clientConfig.withMaxResponseBytes(64L * 1024),
+          Request.get(uri)
+        ).attempt
+      } yield outcome
+    }
+
+    testProgram.assertSuccess match {
+      case Result.Failure(HttpError.NetworkError(message, _)) =>
+        assert(message.contains("maxResponseBytes"), message)
+        assert(message.contains("65536"), message)
+      case Result.Failure(other) => fail(s"expected a network error, got $other")
+      case Result.Success(response) => fail(s"expected the body cap to fail, got ${response.status}")
+    }
   }
 }

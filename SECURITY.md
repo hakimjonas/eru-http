@@ -219,6 +219,8 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
+- A trusted response interceptor can install an in-memory body that bypasses the materialization
+  cap; a compressed stream it installs is output-capped but not raw-capped.
 
 ---
 

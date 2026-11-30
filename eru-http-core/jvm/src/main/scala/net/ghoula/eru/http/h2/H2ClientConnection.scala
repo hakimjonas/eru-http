@@ -38,6 +38,7 @@ final class H2ClientConnection private (
   /** Pending body chunks for streams (accumulated before END_STREAM). */
   private val pendingBodyChunks =
     new java.util.concurrent.ConcurrentHashMap[Int, scala.collection.mutable.ArrayBuffer[Array[Byte]]]()
+  private val pendingBodySizes = new java.util.concurrent.ConcurrentHashMap[Int, java.lang.Long]()
 
   /** Completed responses ready to be retrieved (headers, optional body). */
   private val completedResponses =
@@ -300,10 +301,15 @@ final class H2ClientConnection private (
     * @return
     *   Eru effect with headers and optional body
     */
-  def receiveResponse(streamId: Int): Eru[H2Error, (List[(String, String)], Option[Array[Byte]])] = {
+  def receiveResponse(
+    streamId: Int,
+    maxBodyBytes: Long = Long.MaxValue
+  ): Eru[H2Error, (List[(String, String)], Option[Array[Byte]])] = {
     Option(completedResponses.remove(streamId)) match {
+      case Some((_, Some(body))) if body.length.toLong > maxBodyBytes =>
+        Eru.fail(H2Error.BodyTooLarge(streamId, body.length.toLong, maxBodyBytes))
       case Some(response) => Eru.succeed(response)
-      case None => receiveResponseFromNetwork(streamId)
+      case None => receiveResponseFromNetwork(streamId, maxBodyBytes)
     }
   }
 
@@ -312,18 +318,39 @@ final class H2ClientConnection private (
     * Buffers responses for other streams that arrive first.
     */
   private def receiveResponseFromNetwork(
-    targetStreamId: Int
+    targetStreamId: Int,
+    maxBodyBytes: Long
   ): Eru[H2Error, (List[(String, String)], Option[Array[Byte]])] = {
     def loop(): Eru[H2Error, (List[(String, String)], Option[Array[Byte]])] = {
       readFrame().flatMap { frame =>
-        processFrameForMultiplexing(frame, targetStreamId).flatMap {
-          case Some(response) => Eru.succeed(response)
-          case None => loop()
+        checkFrameSize(frame, maxBodyBytes).flatMap { _ =>
+          processFrameForMultiplexing(frame, targetStreamId).flatMap {
+            case Some(response) => Eru.succeed(response)
+            case None => loop()
+          }
         }
       }
     }
     loop()
   }
+
+  /** Reject a DATA frame before its payload is buffered.
+    *
+    * The limit is per stream, including streams buffered for a future receiveResponse call. The
+    * client does not multiplex requests today, so this also bounds the connection in practice; a
+    * hostile server can still open several streams each just under the limit, which a
+    * per-connection cap would address.
+    */
+  private def checkFrameSize(frame: H2ParsedFrame, maxBodyBytes: Long): Eru[H2Error, Unit] =
+    frame match {
+      case data: DataFrame =>
+        val streamId = data.streamId
+        val previous = Option(pendingBodySizes.get(streamId)).map(_.longValue()).getOrElse(0L)
+        val next = previous + data.data.length
+        if next > maxBodyBytes then Eru.fail(H2Error.BodyTooLarge(streamId, next, maxBodyBytes))
+        else Eru.effectTotal(pendingBodySizes.put(streamId, java.lang.Long.valueOf(next))).map(_ => ())
+      case _ => Eru.unit
+    }
 
   /** Process a frame, handling multiplexing by buffering responses for non-target streams.
     *
@@ -399,6 +426,7 @@ final class H2ClientConnection private (
 
                     val headersList = Option(pendingHeaders.remove(sid)).getOrElse(Nil)
                     pendingBodyChunks.remove(sid)
+                    pendingBodySizes.remove(sid)
 
                     val response = (headersList, Some(body))
                     if sid == targetStreamId then {

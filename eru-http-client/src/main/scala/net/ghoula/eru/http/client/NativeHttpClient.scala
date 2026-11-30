@@ -310,7 +310,7 @@ private[client] final class NativeHttpClient(
       )
 
       (responseHeaders, responseBody) <- h2conn
-        .receiveResponse(expectedStreamId)
+        .receiveResponse(expectedStreamId, config.maxResponseBytes)
         .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
         .mapError {
           case _: TimeoutException => HttpError.TimeoutError(s"H2 response timeout after ${config.requestTimeout}")
@@ -548,6 +548,8 @@ private[client] final class NativeHttpClient(
       HttpError.ProtocolError(s"HTTP/2 compression error: $msg", "RFC 7541")
     case H2Error.ProtocolViolation(msg, code) =>
       HttpError.ProtocolError(s"HTTP/2 protocol violation ($code): $msg", "RFC 9113")
+    case H2Error.BodyTooLarge(_, size, limit) =>
+      bodyTooLarge("maxResponseBytes", limit, size)
     case H2Error.NetworkError(msg, cause) =>
       HttpError.NetworkError(s"HTTP/2 network error: $msg", cause)
   }
@@ -763,7 +765,7 @@ private[client] final class NativeHttpClient(
           val next = total + chunk.bytes.length
           if next > limit then Eru.fail(bodyTooLarge(key, limit, next))
           else {
-            acc.write(chunk.bytes.unsafeArray)
+            acc.write(chunk.bytes.unsafeArray, 0, chunk.bytes.length)
             loop(acc, next, rest)
           }
       }
