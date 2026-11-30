@@ -190,7 +190,7 @@ lazy val root = (project in file("."))
     ),
 
     /* Documentation commands. */
-    addCommandAlias("docs", "docs/mdoc"),
+    addCommandAlias("docs", "docs/mdoc; docs/docsCopyRoot"),
     addCommandAlias("docsWatch", "docs/mdoc --watch"),
     addCommandAlias("checkExamples", "examples/compile"),
 
@@ -263,6 +263,12 @@ lazy val examples = (project in file("examples"))
   )
   .dependsOn(coreJVM % "compile->compile;test->test", client, server)
 
+/* Copy the generated documentation to the repository root. Kept separate from
+ * docs/mdoc so the copy runs after the mdoc process has finished writing; a
+ * copy chained directly after the task used to read the previous generation.
+ */
+lazy val docsCopyRoot = taskKey[Unit]("Copy generated docs from mdocOut to the repository root.")
+
 /* Documentation validation (mdoc). Code samples in docs-src are compiled
  * against the real API; mdoc fails the build if any sample drifts.
  */
@@ -273,6 +279,9 @@ lazy val docs = project
   .settings(
     name := "eru-http-docs",
     publish / skip := true,
+    /* Run mdoc server-side. The default client-side run returns before the
+     * mdoc process writes its output, so a chained copy reads stale files. */
+    Compile / runMain / clientSide := false,
     /* mdoc depends on Undertow for its --watch browser preview, which this build never uses
      * (docs are verified with plain `sbt docs/mdoc`). Excluding it drops two flagged CVEs from
      * the resolved dependency graph; re-add if watch-mode preview is ever wanted.
@@ -281,11 +290,12 @@ lazy val docs = project
     mdocIn := file("docs-src"),
     mdocOut := (ThisBuild / baseDirectory).value / "eru-http-docs" / "target" / "mdoc",
     mdocVariables := Map(
-      "VERSION" -> version.value,
+      /* The version a reader is told to depend on is the tagged version, not
+       * the dynver snapshot suffix produced on an untagged or dirty commit. */
+      "VERSION" -> version.value.takeWhile(_ != '+'),
       "SCALA_VERSION" -> scalaVersion.value
     ),
-    mdoc := {
-      val result: Unit = mdoc.evaluated
+    docsCopyRoot := Def.uncached {
       val baseDir = (ThisBuild / baseDirectory).value
       val mdocOutputDir = mdocOut.value
 
@@ -304,13 +314,12 @@ lazy val docs = project
       rootFiles.foreach { fileName =>
         val source = mdocOutputDir / fileName
         val target = baseDir / fileName
-        if (source.exists()) {
-          IO.copyFile(source, target)
-          streams.value.log.info(s"Copied $fileName to project root")
+        if (!source.exists()) {
+          sys.error(s"Missing generated documentation: $source. Run docs/mdoc before docsCopyRoot.")
         }
+        IO.copyFile(source, target)
+        streams.value.log.info(s"Copied $fileName to project root")
       }
-
-      result
     }
   )
 
