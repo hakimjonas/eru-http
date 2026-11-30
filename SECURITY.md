@@ -23,7 +23,15 @@ surface. Each defense is listed with:
 | Hostname verification on client | Enforced | `TlsConfig.verifyHostname` (default `true`) | Client TLS path | RFC 9110 §4.3.4 |
 | SNI + ALPN (`h2`, `http/1.1`) | Enforced | (automatic) | `H2IntegrationSpec` | RFC 7301, 6066 |
 | TLS handshake timeout | Enforced (default 10s) | `HttpServerConfig.tlsHandshakeTimeout` | `TlsHandshakeTimeoutSpec` | — (Slowloris-over-TLS) |
-| TLS 1.3 hybrid key exchange (X25519MLKEM768) | Enforced by runtime default (JDK 25.0.5+) | none; JVM property `jdk.tls.namedGroups` | `PostQuantumKeyExchangeSpec` | JDK-8314323 / JEP 527 |
+| TLS 1.3 hybrid key exchange (X25519MLKEM768) | Enforced by runtime default (JDK 25.0.5+) | `TlsConfig.namedGroups`, honored by `HttpServerConfig`, `HttpClientConfig`, and `WebSocketClientConfig` (JVM property `jdk.tls.namedGroups` remains a fallback) | `PostQuantumKeyExchangeSpec` | JDK-8314323 / JEP 527 |
+
+### ACME key material
+
+`AcmeConfig.keyStorePassword` is required; there is no default, so the generated PKCS12 keystores
+and PEM private keys are never protected by a published password. Key files are created with mode
+0600 and their directory with mode 0700 where POSIX attributes are available. The ACME account key
+is ECDSA P-256 with JWS ES256. `AcmeConfig.staging` defaults to true; production issuance is
+opt-in.
 
 ---
 
@@ -212,6 +220,43 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
 - Decompression output is unbounded pending a separate fix.
+
+---
+
+## Assumption lifetime
+
+As surveyed 2026-11-30.
+
+| Primitive | Where it is used | Swap path | Time to swap |
+|---|---|---|---|
+| X25519 + ML-KEM-768 | TLS 1.3 key exchange; default on JDK 25.0.5+ | `TlsConfig.namedGroups` or the JDK floor | minutes |
+| ECDSA P-256 | ACME account key, JWS ES256, CSR | `AcmeClient.generateKeyPair` | one release |
+| ECDSA or RSA chains | certificate authentication | certificate authority support; operator action | months, external |
+| AES-256-GCM, ChaCha20-Poly1305 | TLS record layer | `TlsConfig.cipherSuites` or `jdk.tls.disabledAlgorithms` | minutes |
+| SHA-256/384, HMAC, HKDF | TLS 1.3 key schedule, HPACK, cookies | JVM security properties | one JDK update |
+
+The watch list, each entry naming the action it forces:
+
+- A published factoring result for RSA-2048, or an ECDLP result for secp256r1 or X25519: change
+  `TlsConfig.namedGroups`, the certificate chain, or the JDK floor.
+- A break of ML-KEM-768 or ML-DSA-65 below NIST level 1: move to the next NIST parameter set in
+  the JDK floor.
+- Public CA issuance of ML-DSA certificates: add the hybrid certificate path and reissue chains.
+- A SunJSSE advisory touching the hybrid path: advance the runtime patch pin.
+- A change to the default named groups in 25.0.x: re-run the capability probe and re-survey this
+  table.
+- A Lean-verified claim against a deployed primitive: re-derive that primitive's swap path.
+- Any publication that reorders factoring or ECDLP difficulty: re-survey this table.
+
+---
+
+## Runtime patch policy
+
+Pinned jobs use an exact three-part version and advance only after the weekly `jdk-latest` canary
+is green on that version. Advisories naming SunJSSE or `java.security` skip the soak once the
+canary is green. The consumer floor stays 25.0.5 regardless of the build patch because
+`-release:25` fixes the class file version. Four-part Adoptium releases such as 25.0.5.1 cannot be
+pinned, so the canary may run ahead of the pin.
 
 ---
 

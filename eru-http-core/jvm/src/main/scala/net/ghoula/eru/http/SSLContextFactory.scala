@@ -21,6 +21,28 @@ import javax.net.ssl.{KeyManagerFactory, SSLContext, TrustManager, X509TrustMana
   */
 object SSLContextFactory {
 
+  /** Shared secure random source.
+    *
+    * `SecureRandom.getInstanceStrong` selects the platform "strong" algorithm, which on Linux can
+    * be NativePRNGBlocking and stall context creation when the entropy pool is drained, as in a
+    * fresh container. DRBG is NIST SP 800-90A and is seeded from the platform source; it does not
+    * block.
+    */
+  private[http] lazy val rng: SecureRandom = SecureRandom.getInstance("DRBG")
+
+  private val hybridWarningEmitted = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /** Emit the missing-hybrid-group warning once per JVM at WARNING. */
+  private def warnIfHybridMissing(): Unit =
+    if !TlsCapabilities.hybridKeyExchange && hybridWarningEmitted.compareAndSet(false, true) then {
+      System
+        .getLogger("net.ghoula.eru.http.SSLContextFactory")
+        .log(
+          System.Logger.Level.WARNING,
+          TlsCapabilities.missingHybridWarning(TlsCapabilities.runtimeVersion)
+        )
+    }
+
   /** Create an SSLContext for client connections.
     *
     * The Java SSLContext API requires null to mean "use defaults", so a null trust manager array
@@ -34,6 +56,7 @@ object SSLContextFactory {
     *   if context creation fails
     */
   def createClientContext(config: TlsConfig): SSLContext = {
+    warnIfHybridMissing()
     val context = SSLContext.getInstance(contextProtocol(config))
 
     // scalafix:off DisableSyntax.null
@@ -41,7 +64,7 @@ object SSLContextFactory {
       if config.trustAll then Array(TrustAllTrustManager)
       else null
 
-    context.init(null, trustManagers, SecureRandom.getInstanceStrong)
+    context.init(null, trustManagers, rng)
     // scalafix:on DisableSyntax.null
     context
   }
@@ -74,6 +97,7 @@ object SSLContextFactory {
     *   if keystore loading or context creation fails
     */
   def createServerContext(config: TlsConfig): SSLContext = {
+    warnIfHybridMissing()
     val keyStorePath = config.keyStorePath.getOrElse(
       throw new IllegalArgumentException("keyStorePath is required for server TLS configuration")
     )
@@ -88,7 +112,7 @@ object SSLContextFactory {
 
     val context = SSLContext.getInstance(contextProtocol(config))
     // scalafix:off DisableSyntax.null
-    context.init(keyManagerFactory.getKeyManagers, null, SecureRandom.getInstanceStrong)
+    context.init(keyManagerFactory.getKeyManagers, null, rng)
     // scalafix:on DisableSyntax.null
     context
   }

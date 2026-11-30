@@ -18,7 +18,9 @@ libraryDependencies ++= Seq(
 
 ## Requirements
 
-JDK 25.0.5 or later. 25.0.5 enables TLS 1.3 hybrid key exchange (X25519MLKEM768) by default.
+The artifact loads on JDK 25.0.0 or later. Hybrid key exchange (X25519MLKEM768) and the October
+2026 CPU fixes require JDK 25.0.5 or later; `TlsCapabilities.hybridKeyExchange` reports the runtime
+capability programmatically.
 
 eru-http builds against Scala 3.9.0.
 
@@ -43,7 +45,7 @@ val handler: RequestHandler = req =>
       body = Body.text(s"hello from ${req.uri.path}")
     )
   )
-// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x00000000a2c4c4f0@13dc741f
+// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x00000000852684f0@50efdf96
 
 val program: Eru[HttpError, Unit] =
   HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
@@ -55,15 +57,15 @@ val program: Eru[HttpError, Unit] =
   }
 // program: Eru[HttpError, Unit] = Chain(
 //   source = MapError(
-//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000a2b8bef0@77bd9402),
-//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x00000000a2b8c1b8@37c40660
+//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000851293a0@348e7ca8),
+//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x0000000085129668@2a70de7
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x00000000a2b8c7b0@575f2160,
+//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x0000000085129c60@5a24cf9c,
 //       next = End()
 //     ),
-//     g = net.ghoula.eru.Eru$$Lambda/0x00000000a2bd40f0@3b113156
+//     g = net.ghoula.eru.Eru$$Lambda/0x00000000851de0c8@50ef8406
 //   )
 // )
 

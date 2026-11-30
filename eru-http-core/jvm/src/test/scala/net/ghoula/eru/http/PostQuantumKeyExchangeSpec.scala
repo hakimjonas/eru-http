@@ -4,19 +4,7 @@ import munit.FunSuite
 
 import java.net.InetSocketAddress
 import java.nio.channels.{ServerSocketChannel, SocketChannel}
-import java.nio.file.{Files, Path}
-import java.security.SecureRandom
-import javax.net.ssl.{
-  KeyManager,
-  SSLContext,
-  SSLContextSpi,
-  SSLEngine,
-  SSLParameters,
-  SSLServerSocketFactory,
-  SSLSessionContext,
-  SSLSocketFactory,
-  TrustManager
-}
+import java.nio.file.Files
 
 /** Verifies that TLS 1.3 hybrid post-quantum key exchange (X25519MLKEM768) is available and used.
   *
@@ -43,11 +31,15 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
       serverSocket.bind(new InetSocketAddress("localhost", 0)): Unit
       val port = serverSocket.socket().getLocalPort
 
-      val serverContext = pinnedContext(createServerContext(keyStorePath, password), hybridGroup)
-      val clientContext = pinnedContext(
-        SSLContextFactory.createClientContext(TlsConfig.tls13Only.copy(trustAll = true)),
-        hybridGroup
+      val serverConfig = TlsConfig(
+        protocols = List(TlsVersion.TLSv1_3),
+        keyStorePath = Some(keyStorePath.toString),
+        keyStorePassword = Some(password),
+        namedGroups = Some(List(hybridGroup))
       )
+      val clientConfig = TlsConfig.tls13Only.copy(trustAll = true, namedGroups = Some(List(hybridGroup)))
+      val serverContext = SSLContextFactory.createServerContext(serverConfig)
+      val clientContext = SSLContextFactory.createClientContext(clientConfig)
 
       @volatile var serverProtocol = ""
       @volatile var serverError: Option[Throwable] = None
@@ -55,7 +47,13 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
       val serverThread = new Thread(() => {
         try {
           val clientSocket = serverSocket.accept()
-          val serverSsl = SSLSocketChannel.server(clientSocket, serverContext, SSLSocketChannel.Http2Protocols)
+          val serverSsl = SSLSocketChannel.server(
+            clientSocket,
+            serverContext,
+            SSLSocketChannel.Http2Protocols,
+            protocols = serverConfig.protocols,
+            namedGroups = serverConfig.namedGroups
+          )
           serverSsl.readTimeoutMillis = 10000
           serverSsl.doHandshake()
           serverProtocol = serverSsl.getApplicationProtocol
@@ -73,7 +71,9 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
         "localhost",
         port,
         verifyHostname = false,
-        alpnProtocols = SSLSocketChannel.Http2Protocols
+        alpnProtocols = SSLSocketChannel.Http2Protocols,
+        protocols = clientConfig.protocols,
+        namedGroups = clientConfig.namedGroups
       )
 
       try {
@@ -103,11 +103,14 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
       serverSocket.bind(new InetSocketAddress("localhost", 0)): Unit
       val port = serverSocket.socket().getLocalPort
 
-      val serverContext = createServerContext(keyStorePath, password)
-      val clientContext = pinnedContext(
-        SSLContextFactory.createClientContext(TlsConfig.tls13Only.copy(trustAll = true)),
-        classicalGroup
+      val serverConfig = TlsConfig(
+        protocols = List(TlsVersion.TLSv1_3),
+        keyStorePath = Some(keyStorePath.toString),
+        keyStorePassword = Some(password)
       )
+      val clientConfig = TlsConfig.tls13Only.copy(trustAll = true, namedGroups = Some(List(classicalGroup)))
+      val serverContext = SSLContextFactory.createServerContext(serverConfig)
+      val clientContext = SSLContextFactory.createClientContext(clientConfig)
 
       @volatile var serverProtocol = ""
       @volatile var serverError: Option[Throwable] = None
@@ -115,7 +118,13 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
       val serverThread = new Thread(() => {
         try {
           val clientSocket = serverSocket.accept()
-          val serverSsl = SSLSocketChannel.server(clientSocket, serverContext, SSLSocketChannel.Http2Protocols)
+          val serverSsl = SSLSocketChannel.server(
+            clientSocket,
+            serverContext,
+            SSLSocketChannel.Http2Protocols,
+            protocols = serverConfig.protocols,
+            namedGroups = serverConfig.namedGroups
+          )
           serverSsl.readTimeoutMillis = 10000
           serverSsl.doHandshake()
           serverProtocol = serverSsl.getApplicationProtocol
@@ -133,7 +142,9 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
         "localhost",
         port,
         verifyHostname = false,
-        alpnProtocols = SSLSocketChannel.Http2Protocols
+        alpnProtocols = SSLSocketChannel.Http2Protocols,
+        protocols = clientConfig.protocols,
+        namedGroups = clientConfig.namedGroups
       )
 
       try {
@@ -155,6 +166,19 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
     }
   }
 
+  test("unknown named group is rejected at connection setup") {
+    val config = TlsConfig.tls13Only.copy(namedGroups = Some(List("NoSuchGroup")))
+    val context = SSLContextFactory.createClientContext(config)
+    val socket = SocketChannel.open()
+    try {
+      val error = intercept[IllegalArgumentException] {
+        SSLSocketChannel.client(socket, context, "localhost", 443, namedGroups = config.namedGroups)
+      }
+      assert(error.getMessage.contains("NoSuchGroup"), error.getMessage)
+      assert(error.getMessage.contains("Supported named groups"), error.getMessage)
+    } finally socket.close()
+  }
+
   /** Fails with the runtime requirement when the default engine lacks the hybrid group. */
   private def requireHybridKeyExchange(): Unit = {
     val context = SSLContextFactory.createClientContext(TlsConfig.tls13Only)
@@ -168,59 +192,4 @@ class PostQuantumKeyExchangeSpec extends FunSuite {
       s"X25519MLKEM768 must be in the default named groups; $runtimeRequirement. Got: ${groups.mkString(", ")}"
     )
   }
-
-  private def createServerContext(keyStorePath: Path, password: String): SSLContext =
-    SSLContextFactory.createServerContext(
-      TlsConfig(
-        protocols = List(TlsVersion.TLSv1_3),
-        keyStorePath = Some(keyStorePath.toString),
-        keyStorePassword = Some(password)
-      )
-    )
-
-  private def pinnedContext(delegate: SSLContext, group: String): SSLContext =
-    new GroupPinnedContext(delegate, Array(group))
 }
-
-/** SSLContextSpi that sets a fixed named-group list on every engine it creates.
-  *
-  * SSLSocketChannel's factories create their own engine, so the restriction is injected at context
-  * level: the factories read the engine's SSLParameters, which already carry the pinned groups, and
-  * write them back unchanged.
-  */
-private final class GroupPinnedSpi(delegate: SSLContext, groups: Array[String]) extends SSLContextSpi {
-
-  private def pin(engine: SSLEngine): SSLEngine = {
-    val parameters = engine.getSSLParameters
-    parameters.setNamedGroups(groups)
-    engine.setSSLParameters(parameters)
-    engine
-  }
-
-  override protected def engineInit(
-    keyManagers: Array[KeyManager],
-    trustManagers: Array[TrustManager],
-    secureRandom: SecureRandom
-  ): Unit = delegate.init(keyManagers, trustManagers, secureRandom)
-
-  override protected def engineGetClientSessionContext(): SSLSessionContext = delegate.getClientSessionContext
-
-  override protected def engineGetServerSessionContext(): SSLSessionContext = delegate.getServerSessionContext
-
-  override protected def engineCreateSSLEngine(): SSLEngine = pin(delegate.createSSLEngine())
-
-  override protected def engineCreateSSLEngine(host: String, port: Int): SSLEngine =
-    pin(delegate.createSSLEngine(host, port))
-
-  override protected def engineGetSocketFactory(): SSLSocketFactory = delegate.getSocketFactory
-
-  override protected def engineGetServerSocketFactory(): SSLServerSocketFactory = delegate.getServerSocketFactory
-
-  override protected def engineGetDefaultSSLParameters(): SSLParameters =
-    pin(delegate.createSSLEngine()).getSSLParameters
-
-  override protected def engineGetSupportedSSLParameters(): SSLParameters = delegate.getSupportedSSLParameters
-}
-
-private final class GroupPinnedContext(delegate: SSLContext, groups: Array[String])
-    extends SSLContext(new GroupPinnedSpi(delegate, groups), delegate.getProvider, delegate.getProtocol)

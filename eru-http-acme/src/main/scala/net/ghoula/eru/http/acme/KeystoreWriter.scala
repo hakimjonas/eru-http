@@ -1,11 +1,62 @@
 package net.ghoula.eru.http.acme
 
-import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.KeyPair
 import java.security.KeyStore
 import java.security.cert.X509Certificate
+
+/** POSIX-aware creation of private directories and key files.
+  *
+  * Mode 0700 for the directory and 0600 for key material where the file store supports POSIX
+  * attributes; plain creation elsewhere.
+  */
+private[acme] object SecureFiles {
+
+  private val DirectoryPermissions = PosixFilePermissions.fromString("rwx------")
+  private val FilePermissions = PosixFilePermissions.fromString("rw-------")
+
+  /** Nearest existing ancestor, so the file-store probe works before the directory is created. */
+  private def existingAncestor(path: Path): Path = {
+    def loop(current: Path): Path =
+      if Files.exists(current) then current
+      else Option(current.getParent).map(loop).getOrElse(current)
+    loop(path)
+  }
+
+  private def supportsPosix(path: Path): Boolean =
+    Files.getFileStore(existingAncestor(path)).supportsFileAttributeView("posix")
+
+  /** Create `dir`, and any missing parents, with mode 0700 where POSIX attributes are available. */
+  def createDirectories(dir: Path): Unit =
+    if supportsPosix(dir) then {
+      Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(DirectoryPermissions)): Unit
+      Files.setPosixFilePermissions(dir, DirectoryPermissions): Unit
+    } else Files.createDirectories(dir): Unit
+
+  /** Write a private key file with mode 0600 where POSIX attributes are available. */
+  def writePrivateString(path: Path, content: String): Unit =
+    writePrivate(path, content.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+
+  /** Write private key bytes with mode 0600 where POSIX attributes are available. */
+  def writePrivateBytes(path: Path, content: Array[Byte]): Unit =
+    writePrivate(path, content)
+
+  private def writePrivate(path: Path, content: Array[Byte]): Unit =
+    if supportsPosix(path) then {
+      if Files.exists(path) then Files.setPosixFilePermissions(path, FilePermissions): Unit
+      else Files.createFile(path, PosixFilePermissions.asFileAttribute(FilePermissions)): Unit
+      Files.write(
+        path,
+        content,
+        java.nio.file.StandardOpenOption.TRUNCATE_EXISTING,
+        java.nio.file.StandardOpenOption.WRITE
+      ): Unit
+    } else {
+      Files.write(path, content): Unit
+    }
+}
 
 /** Builds and persists the PKCS12 keystore `TlsConfig` consumes.
   *
@@ -57,13 +108,11 @@ object KeystoreWriter {
     scala.util.Try {
       val primary = cert.domains.headOption.getOrElse("server")
       val dir = storePath.resolve(primary)
-      Files.createDirectories(dir)
+      SecureFiles.createDirectories(dir)
 
       val p12Path = dir.resolve(s"$primary.p12")
       val p12 = buildPkcs12(cert, password)
-      val out = new FileOutputStream(p12Path.toFile)
-      try out.write(p12)
-      finally out.close()
+      SecureFiles.writePrivateBytes(p12Path, p12)
 
       val chainPem = Pem.encodeChain(cert.chain) match {
         case Right(pem) => pem
@@ -72,7 +121,7 @@ object KeystoreWriter {
       val (keyPem, _) = Pem.encodeKeyPair(cert.keyPair)
       Files.writeString(dir.resolve("cert.pem"), chainPem)
       Files.writeString(dir.resolve("chain.pem"), chainPem)
-      Files.writeString(dir.resolve("key.pem"), keyPem)
+      SecureFiles.writePrivateString(dir.resolve("key.pem"), keyPem)
       p12Path
     }.toEither.left.map {
       case err: AcmeError => err

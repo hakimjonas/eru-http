@@ -11,6 +11,15 @@ The build uses sbt 2.1.2, Scala @SCALA_VERSION@, and JDK 25.
 - `sbt testAll` — run every test suite (sbt 2 caches test runs; `testAll` forces them)
 - `sbt docs` — compile and run the documentation samples in `docs-src/` with mdoc, then copy the generated files to the repository root
 
+## Documentation
+
+`sbt docs` compiles the samples in `docs-src/` and copies the generated files to the repository
+root. The version in the generated dependency snippets comes from git tags; a shallow clone has no
+tags, so `sbt docs` writes `0.0.0` into those files. Use a full clone when regenerating docs.
+Regenerating also rewrites the REPL identity hashes and the ephemeral port in `README.md` and
+`QUICKSTART.md`; those hunks are noise. `sbt docsWatch` serves the preview without copying to the
+root, so run `sbt docs` before committing.
+
 ## Workflow
 
 1. Branch from `main`.

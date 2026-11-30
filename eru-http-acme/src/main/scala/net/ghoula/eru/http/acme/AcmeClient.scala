@@ -346,9 +346,10 @@ object AcmeClient {
           )
         else {
           val keyPair = generateKeyPair()
-          Files.createDirectories(path.getParent)
+          val parent = Option(path.getParent).getOrElse(Path.of("."))
+          SecureFiles.createDirectories(parent)
           val (privatePem, publicPem) = Pem.encodeKeyPair(keyPair)
-          Files.writeString(path, privatePem)
+          SecureFiles.writePrivateString(path, privatePem)
           Files.writeString(publicPath, publicPem)
           Right(keyPair)
         }

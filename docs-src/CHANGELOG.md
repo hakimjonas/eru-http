@@ -7,10 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `TlsConfig.namedGroups` — an optional JSSE named-group allowlist, honored by
+  `HttpServerConfig`, `HttpClientConfig`, and `WebSocketClientConfig`. Unknown names, and a runtime
+  that exposes no named groups, throw `IllegalArgumentException` at connection setup.
+- `TlsCapabilities` — `hybridKeyExchange`, `runtimeVersion`, and the one-time warning text emitted
+  by `SSLContextFactory` on runtimes without X25519MLKEM768.
+- `SECURITY.md` — assumption inventory and runtime patch policy.
+
 ### Changed
 
 - **Runtime** — minimum runtime is JDK 25.0.5 or later. TLS 1.3 hybrid post-quantum key exchange
   (X25519MLKEM768) is on by default. No API change.
+- **TLS configuration** — an unknown cipher suite or named-group name throws
+  `IllegalArgumentException` at connection setup instead of falling back silently;
+  `TlsConfig.cipherSuites = Some(Nil)` still means the JVM defaults.
+- **ACME** — `keyStorePassword` is required and must be non-blank (source-breaking); key files are
+  written 0600 in a 0700 directory where POSIX attributes are available.
+- **TLS contexts** — use a DRBG `SecureRandom` instead of the blocking `getInstanceStrong`.
 - **License** — moved from GPL-3.0-or-later to LGPL-3.0-or-later across the LICENSE file,
   build metadata, and documentation. LGPL keeps the copyleft protection of the source while
   permitting applications to link and use the libraries without license obligations on

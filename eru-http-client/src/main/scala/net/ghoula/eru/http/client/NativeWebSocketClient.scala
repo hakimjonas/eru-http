@@ -101,7 +101,8 @@ private[client] final class NativeWebSocketClient(
         verifyHostname = tlsConfig.verifyHostname,
         alpnProtocols = SSLSocketChannel.Http1Protocols,
         protocols = tlsConfig.protocols,
-        cipherSuites = tlsConfig.cipherSuites
+        cipherSuites = tlsConfig.cipherSuites,
+        namedGroups = tlsConfig.namedGroups
       )
       sslChannel.doHandshake()
       sslChannel

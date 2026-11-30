@@ -20,7 +20,15 @@ import net.ghoula.eru.http.client.HttpClient
   *   val accountKey = AcmeClient.generateKeyPair()
   *   val responder  = AcmeHttp01.create(accountKey)
   *   val provisioner = AcmeProvisioner
-  *     .start(AcmeConfig(List("api.example.com"), "ops@example.com", storePath = Path.of("/var/lib/acme")), responder)
+  *     .start(
+  *       AcmeConfig(
+  *         List("api.example.com"),
+  *         "ops@example.com",
+  *         storePath = Path.of("/var/lib/acme"),
+  *         keyStorePassword = "<choose-one>"
+  *       ),
+  *       responder
+  *     )
   *     .assertSuccess
   *
   *   // port 80: serve the http-01 challenges
