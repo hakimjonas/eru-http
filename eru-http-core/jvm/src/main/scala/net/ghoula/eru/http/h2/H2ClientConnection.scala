@@ -510,6 +510,7 @@ final class H2ClientConnection private (
       case rst: RstStreamFrame =>
         pendingHeaders.remove(rst.streamId)
         pendingBodyChunks.remove(rst.streamId)
+        pendingBodySizes.remove(rst.streamId)
         Eru.succeed(None)
 
       case _ =>
