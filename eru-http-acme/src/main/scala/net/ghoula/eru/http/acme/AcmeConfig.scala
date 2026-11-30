@@ -18,7 +18,8 @@ import java.nio.file.Path
   * @param storePath
   *   directory where the account key, issued material, and PKCS12 keystores are persisted
   * @param keyStorePassword
-  *   password for the generated PKCS12 keystores
+  *   password for the generated PKCS12 keystores. Required: no default is provided because a
+  *   published default password would protect the key material with a known secret.
   * @param renewBefore
   *   renew a certificate when its remaining validity drops below this duration (default 30 days;
   *   Let's Encrypt certificates live 90 days)
@@ -36,13 +37,14 @@ final case class AcmeConfig(
   staging: Boolean = true,
   directoryUrl: Option[String] = None,
   storePath: Path,
-  keyStorePassword: String = "changeit",
+  keyStorePassword: String,
   renewBefore: java.time.Duration = java.time.Duration.ofDays(30),
   renewalCheckInterval: java.time.Duration = java.time.Duration.ofHours(12),
   http01Port: Int = 80
 ) derives CanEqual {
 
   require(domains.nonEmpty, "at least one domain is required")
+  require(keyStorePassword.trim.nonEmpty, "keyStorePassword must not be empty")
 
   /** The ACME directory URL this config resolves to. */
   def resolvedDirectoryUrl: String = directoryUrl.getOrElse {

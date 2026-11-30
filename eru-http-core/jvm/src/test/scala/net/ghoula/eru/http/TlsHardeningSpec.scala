@@ -2,6 +2,10 @@ package net.ghoula.eru.http
 
 import munit.FunSuite
 
+import java.net.InetSocketAddress
+import java.nio.channels.{ServerSocketChannel, SocketChannel}
+import java.nio.file.Files
+
 /** Unit tests for TLS protocol and cipher hardening.
   *
   * These tests verify that TlsConfig values flow through SSLContextFactory and SSLSocketChannel
@@ -12,8 +16,8 @@ import munit.FunSuite
   *     parameters because SSLContext.getInstance semantics vary by JDK; the real restriction
   *     happens at the SSLEngine level.
   *   - TLS 1.3 suites carry no explicit key-exchange name; only TLS 1.2 suites must use ECDHE.
-  *   - The cipher intersection with the engine's supported set must be non-empty on any modern JDK
-  *     (every JDK 17+ supports at least one of TLS_AES_128_GCM_SHA256 / TLS_AES_256_GCM_SHA384).
+  *   - The hardened cipher list must be fully supported by the engine; an unsupported entry fails
+  *     at connection setup instead of being dropped.
   */
 class TlsHardeningSpec extends FunSuite {
 
@@ -86,30 +90,18 @@ class TlsHardeningSpec extends FunSuite {
     assert(suites.contains("TLS_CHACHA20_POLY1305_SHA256"), "Should include TLS 1.3 ChaCha20")
   }
 
-  test("SSLSocketChannel.client applies cipher restriction — filters to supported intersection") {
+  test("default cipher list is fully supported by the engine") {
     val ctx = SSLContextFactory.createClientContext(TlsConfig.default)
     val engine = ctx.createSSLEngine("localhost", 443)
     engine.setUseClientMode(true)
 
     val supported = engine.getSupportedCipherSuites.toSet
-    val intersection = TlsConfig.defaultCipherSuites.filter(supported.contains).toArray
+    val unsupported = TlsConfig.defaultCipherSuites.filterNot(supported.contains)
 
     assert(
-      intersection.nonEmpty,
-      s"JDK must support at least one of our hardened ciphers. Supported: ${supported.take(5).mkString(",")}"
+      unsupported.isEmpty,
+      s"JDK must support every hardened cipher. Unsupported: ${unsupported.mkString(", ")}"
     )
-
-    val params = engine.getSSLParameters
-    params.setCipherSuites(intersection)
-    engine.setSSLParameters(params)
-
-    val enabled = engine.getEnabledCipherSuites.toSet
-    enabled.foreach { cipher =>
-      assert(
-        TlsConfig.defaultCipherSuites.contains(cipher),
-        s"Enabled cipher $cipher is not in our allowlist"
-      )
-    }
   }
 
   test("TlsConfig.cipherSuites = None uses hardened defaults") {
@@ -121,5 +113,110 @@ class TlsHardeningSpec extends FunSuite {
     val custom = List("TLS_AES_256_GCM_SHA384")
     val config = TlsConfig(cipherSuites = Some(custom))
     assertEquals(config.cipherSuites, Some(custom))
+  }
+
+  test("SSLContextFactory uses a DRBG SecureRandom and builds contexts") {
+    assertEquals(SSLContextFactory.rng.getAlgorithm, "DRBG")
+    assertEquals(SSLContextFactory.createClientContext(TlsConfig.tls13Only).getProtocol, "TLSv1.3")
+
+    val (keyStorePath, password) = TestKeystores.generateSelfSignedKeystore()
+    try {
+      val server = SSLContextFactory.createServerContext(
+        TlsConfig(
+          protocols = List(TlsVersion.TLSv1_3),
+          keyStorePath = Some(keyStorePath.toString),
+          keyStorePassword = Some(password)
+        )
+      )
+      assertEquals(server.getProtocol, "TLSv1.3")
+    } finally Files.deleteIfExists(keyStorePath): Unit
+  }
+
+  test("unknown cipher suite is rejected at connection setup") {
+    val socket = SocketChannel.open()
+    try {
+      val error = intercept[IllegalArgumentException] {
+        SSLSocketChannel.client(
+          socket,
+          SSLContextFactory.createClientContext(TlsConfig.default),
+          "localhost",
+          443,
+          cipherSuites = Some(List("TLS_NO_SUCH_SUITE"))
+        )
+      }
+      assert(error.getMessage.contains("TLS_NO_SUCH_SUITE"), error.getMessage)
+      assert(error.getMessage.contains("Supported cipher suites"), error.getMessage)
+    } finally socket.close()
+  }
+
+  test("cipherSuites = Some(Nil) keeps the JVM default suites") {
+    val (keyStorePath, password) = TestKeystores.generateSelfSignedKeystore()
+    /* A CBC suite outside the hardened allowlist. The server enables only this suite; a client
+     * restricted to TlsConfig.defaultCipherSuites could not negotiate it, so a completed handshake
+     * proves the client kept its full JVM default list. */
+    val cbcSuite = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"
+
+    try {
+      val serverSocket = ServerSocketChannel.open()
+      serverSocket.bind(new InetSocketAddress("localhost", 0)): Unit
+      val port = serverSocket.socket().getLocalPort
+
+      val serverConfig = TlsConfig(
+        protocols = List(TlsVersion.TLSv1_2),
+        keyStorePath = Some(keyStorePath.toString),
+        keyStorePassword = Some(password),
+        cipherSuites = Some(List(cbcSuite))
+      )
+      val clientConfig = TlsConfig(
+        protocols = List(TlsVersion.TLSv1_2),
+        trustAll = true,
+        cipherSuites = Some(Nil)
+      )
+      val serverContext = SSLContextFactory.createServerContext(serverConfig)
+      val clientContext = SSLContextFactory.createClientContext(clientConfig)
+
+      @volatile var serverError: Option[Throwable] = None
+      val serverThread = new Thread(() => {
+        try {
+          val socket = serverSocket.accept()
+          val server = SSLSocketChannel.server(
+            socket,
+            serverContext,
+            SSLSocketChannel.Http1Protocols,
+            protocols = serverConfig.protocols,
+            cipherSuites = serverConfig.cipherSuites
+          )
+          server.readTimeoutMillis = 10000
+          server.doHandshake()
+          server.close()
+        } catch {
+          case error: Throwable => serverError = Some(error)
+        }
+      })
+      serverThread.start()
+
+      val clientSocket = SocketChannel.open(new InetSocketAddress("localhost", port))
+      val client = SSLSocketChannel.client(
+        clientSocket,
+        clientContext,
+        "localhost",
+        port,
+        verifyHostname = false,
+        alpnProtocols = SSLSocketChannel.Http1Protocols,
+        protocols = clientConfig.protocols,
+        cipherSuites = clientConfig.cipherSuites
+      )
+
+      try {
+        client.readTimeoutMillis = 10000
+        client.doHandshake()
+        serverThread.join(15000)
+        serverError.foreach(error => throw error)
+      } finally {
+        client.close()
+        serverSocket.close()
+        serverThread.join(15000)
+      }
+    } finally Files.deleteIfExists(keyStorePath): Unit
   }
 }

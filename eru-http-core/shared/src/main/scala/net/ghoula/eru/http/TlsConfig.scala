@@ -85,8 +85,17 @@ enum TlsVersion {
   * @param cipherSuites
   *   Optional explicit allowlist of cipher suite names. When None, a hardened default list is
   *   applied (AEAD-only for TLS 1.2, three of the five TLS 1.3 suites from RFC 8446 Section 9.1;
-  *   the two AES-CCM suites are excluded). When Some, only the listed suites are enabled. Set to
-  *   Some(Nil) to fall back to JVM defaults (not recommended).
+  *   the two AES-CCM suites are excluded). When Some, every listed suite must be supported by the
+  *   runtime; an unsupported name throws IllegalArgumentException at connection setup. Set to
+  *   Some(Nil) to fall back to JVM defaults (not recommended). The default list is fixed and
+  *   asserted fully supported by the build (`TlsHardeningSpec`, "default cipher list is fully
+  *   supported by the engine"), so a provider missing a suite fails at setup rather than
+  *   negotiating a weaker one.
+  * @param namedGroups
+  *   Optional JSSE named-group allowlist (for example `x25519`, `secp256r1`, `X25519MLKEM768`).
+  *   None and Some(Nil) both mean the JVM default list. On JDK 25.0.5 and later the default list
+  *   puts X25519MLKEM768 first. Pinning one group removes the fallback to the others. An unknown
+  *   name throws IllegalArgumentException at connection setup.
   */
 final case class TlsConfig(
   enabled: Boolean = true,
@@ -95,7 +104,8 @@ final case class TlsConfig(
   verifyHostname: Boolean = true,
   keyStorePath: Option[String] = None,
   keyStorePassword: Option[String] = None,
-  cipherSuites: Option[List[String]] = None
+  cipherSuites: Option[List[String]] = None,
+  namedGroups: Option[List[String]] = None
 )
 
 object TlsConfig {

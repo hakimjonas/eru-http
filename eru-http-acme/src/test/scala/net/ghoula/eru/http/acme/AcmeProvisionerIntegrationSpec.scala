@@ -238,6 +238,7 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
         contactEmail = "ops@example.com",
         directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
         storePath = storePath,
+        keyStorePassword = "test-keystore-password",
         renewalCheckInterval = java.time.Duration.ofHours(24) // must not fire during the test
       )
       AcmeProvisioner.start(config, responder).assertSuccess
@@ -253,12 +254,12 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
     val tlsConfig = p.tlsConfig
     val p12Path = Path.of(tlsConfig.keyStorePath.get)
     assert(Files.exists(p12Path), s"keystore missing at $p12Path")
-    assertEquals(tlsConfig.keyStorePassword, Some("changeit"))
+    assertEquals(tlsConfig.keyStorePassword, Some("test-keystore-password"))
 
     // The keystore loads with the JDK and carries the stub-issued chain under the domain alias.
     val keyStore = KeyStore.getInstance("PKCS12")
     val in = Files.newInputStream(p12Path)
-    try keyStore.load(in, "changeit".toCharArray)
+    try keyStore.load(in, "test-keystore-password".toCharArray)
     finally in.close()
     assert(keyStore.containsAlias("issued.example.com"))
     val chain = keyStore.getCertificateChain("issued.example.com")
@@ -268,11 +269,19 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
       case other => fail(s"expected X509Certificate, got ${other.getClass.getName}")
     }
     assertEquals(leaf.getSubjectX500Principal.getName, "CN=issued.example.com")
-    assert(Option(keyStore.getKey("issued.example.com", "changeit".toCharArray)).isDefined)
+    assert(Option(keyStore.getKey("issued.example.com", "test-keystore-password".toCharArray)).isDefined)
 
     // PEM copies exist alongside the keystore.
     assert(Files.exists(p12Path.getParent.resolve("cert.pem")))
     assert(Files.exists(p12Path.getParent.resolve("key.pem")))
+
+    if Files.getFileStore(p12Path.getParent).supportsFileAttributeView("posix") then {
+      def mode(path: Path): String =
+        java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+      assertEquals(mode(p12Path.getParent), "rwx------", "keystore directory must be 0700")
+      assertEquals(mode(p12Path), "rw-------", "PKCS12 keystore must be 0600")
+      assertEquals(mode(p12Path.getParent.resolve("key.pem")), "rw-------", "private key PEM must be 0600")
+    }
 
     // The responder saw and registered the challenge key authorization.
     val responderSnapshot = p.responder.snapshot
@@ -289,6 +298,7 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
       contactEmail = "ops@example.com",
       directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
       storePath = storePath,
+      keyStorePassword = "test-keystore-password",
       renewalCheckInterval = java.time.Duration.ofHours(24)
     )
 
@@ -326,5 +336,20 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
     val unknown = Uri.parse("http://localhost:80/.well-known/acme-challenge/nope").assertSuccess
     val missing = handler(Request.get(unknown)).assertSuccess
     assertEquals(missing.status, StatusCode.NotFound)
+  }
+
+  test("AcmeClient: account key material is private on POSIX") {
+    val root = Files.createTempDirectory("acme-key-mode")
+    assume(Files.getFileStore(root).supportsFileAttributeView("posix"), "POSIX file attributes unavailable")
+
+    val dir = root.resolve("nested")
+    val keyPath = dir.resolve("account.pem")
+    AcmeClient.loadOrCreateKey(keyPath, "account key").assertSuccess
+
+    def mode(path: Path): String =
+      java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+
+    assertEquals(mode(dir), "rwx------", "key directory must be 0700")
+    assertEquals(mode(keyPath), "rw-------", "private key must be 0600")
   }
 }

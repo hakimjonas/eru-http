@@ -1014,27 +1014,55 @@ private[server] final class NativeHttpServer(
     socket: SocketChannel,
     ctx: SSLContext,
     preRead: Array[Byte]
-  ): Eru[HttpError, SSLSocketChannel] =
-    Eru.effect {
-      val tlsConfig = config.tlsConfig.getOrElse(TlsConfig.default)
-      val alpnProtocols =
-        if config.enableHttp2 then SSLSocketChannel.Http2Protocols else SSLSocketChannel.Http1Protocols
-      val sslChannel = SSLSocketChannel.server(
-        socket,
-        ctx,
-        alpnProtocols,
-        protocols = tlsConfig.protocols,
-        cipherSuites = tlsConfig.cipherSuites,
-        preRead = preRead
-      )
-      sslChannel.doHandshake()
-      sslChannel
-    }.timeout(java.time.Duration.ofMillis(config.tlsHandshakeTimeout.toMillis)).mapError {
+  ): Eru[HttpError, SSLSocketChannel] = {
+    /* The handshake failure is captured as a value inside the timed effect. Eru's timeout wraps a
+     * failing effect in a defect, which bypasses mapError and the caller's finalizer, leaving the
+     * socket open until the peer times out. Keeping the effect successful preserves the error
+     * channel and the connection cleanup. */
+    val timed = Eru
+      .effect[Either[Throwable, SSLSocketChannel]] {
+        val tlsConfig = config.tlsConfig.getOrElse(TlsConfig.default)
+        val alpnProtocols =
+          if config.enableHttp2 then SSLSocketChannel.Http2Protocols else SSLSocketChannel.Http1Protocols
+        try {
+          val sslChannel = SSLSocketChannel.server(
+            socket,
+            ctx,
+            alpnProtocols,
+            protocols = tlsConfig.protocols,
+            cipherSuites = tlsConfig.cipherSuites,
+            namedGroups = tlsConfig.namedGroups,
+            preRead = preRead
+          )
+          sslChannel.doHandshake()
+          Right(sslChannel)
+        } catch {
+          case scala.util.control.NonFatal(error) => Left(error)
+        }
+      }
+      .timeout(java.time.Duration.ofMillis(config.tlsHandshakeTimeout.toMillis))
+
+    timed.flatMap {
+      case Right(sslChannel) => Eru.succeed(sslChannel)
+      case Left(error) =>
+        val detail = Option(error.getMessage).getOrElse(error.getClass.getName)
+        System
+          .getLogger("net.ghoula.eru.http.server.NativeHttpServer")
+          .log(
+            System.Logger.Level.WARNING,
+            s"TLS handshake failed: $detail",
+            error
+          )
+        Eru.fail(HttpError.NetworkError(s"TLS handshake failed: $detail", Some(error)))
+    }.mapError {
       case _: java.util.concurrent.TimeoutException =>
         HttpError.TimeoutError(s"TLS handshake timeout after ${config.tlsHandshakeTimeout}")
-      case e: Throwable =>
-        HttpError.NetworkError(s"TLS handshake failed: ${e.getMessage}", Some(e))
+      case httpError: HttpError => httpError
+      case error: Throwable =>
+        val detail = Option(error.getMessage).getOrElse(error.getClass.getName)
+        HttpError.NetworkError(s"TLS handshake failed: $detail", Some(error))
     }
+  }
 
   /** Send a 429 Too Many Requests response with `Retry-After` + `X-RateLimit-*` headers.
     *

@@ -661,7 +661,8 @@ private[client] final class NativeHttpClient(
         verifyHostname = config.tlsConfig.verifyHostname,
         alpnProtocols = alpnProtocols,
         protocols = config.tlsConfig.protocols,
-        cipherSuites = config.tlsConfig.cipherSuites
+        cipherSuites = config.tlsConfig.cipherSuites,
+        namedGroups = config.tlsConfig.namedGroups
       )
       sslChannel.doHandshake()
       sslChannel

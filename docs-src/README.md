@@ -18,7 +18,9 @@ libraryDependencies ++= Seq(
 
 ## Requirements
 
-JDK 25.0.5 or later. 25.0.5 enables TLS 1.3 hybrid key exchange (X25519MLKEM768) by default.
+The artifact loads on JDK 25.0.0 or later. Hybrid key exchange (X25519MLKEM768) and the October
+2026 CPU fixes require JDK 25.0.5 or later; `TlsCapabilities.hybridKeyExchange` reports the runtime
+capability programmatically.
 
 eru-http builds against Scala @SCALA_VERSION@.
 

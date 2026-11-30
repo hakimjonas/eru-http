@@ -458,6 +458,8 @@ object SSLSocketChannel {
     *   TLS protocol versions to enable, in preference order
     * @param cipherSuites
     *   Explicit cipher suite allowlist; None applies the TlsConfig default list
+    * @param namedGroups
+    *   JSSE named-group allowlist; None and an empty list leave the JVM defaults
     * @return
     *   SSLSocketChannel ready for handshake
     */
@@ -470,6 +472,7 @@ object SSLSocketChannel {
     alpnProtocols: Array[String] = Http2Protocols,
     protocols: List[TlsVersion] = List(TlsVersion.TLSv1_3, TlsVersion.TLSv1_2),
     cipherSuites: Option[List[String]] = None,
+    namedGroups: Option[List[String]] = None,
     preRead: Array[Byte] = Array.empty
   ): SSLSocketChannel = {
     val engine = context.createSSLEngine(host, port)
@@ -478,6 +481,8 @@ object SSLSocketChannel {
     val params = engine.getSSLParameters
 
     applyProtocols(params, protocols)
+
+    applyNamedGroups(context, params, namedGroups)
 
     applyCipherSuites(engine, params, cipherSuites)
 
@@ -509,6 +514,8 @@ object SSLSocketChannel {
     *   TLS protocol versions to enable, in preference order
     * @param cipherSuites
     *   Explicit cipher suite allowlist; None applies the TlsConfig default list
+    * @param namedGroups
+    *   JSSE named-group allowlist; None and an empty list leave the JVM defaults
     * @return
     *   SSLSocketChannel ready for handshake
     */
@@ -518,6 +525,7 @@ object SSLSocketChannel {
     alpnProtocols: Array[String] = Http2Protocols,
     protocols: List[TlsVersion] = List(TlsVersion.TLSv1_3, TlsVersion.TLSv1_2),
     cipherSuites: Option[List[String]] = None,
+    namedGroups: Option[List[String]] = None,
     preRead: Array[Byte] = Array.empty
   ): SSLSocketChannel = {
     val engine = context.createSSLEngine()
@@ -526,6 +534,8 @@ object SSLSocketChannel {
     val params = engine.getSSLParameters
 
     applyProtocols(params, protocols)
+
+    applyNamedGroups(context, params, namedGroups)
 
     applyCipherSuites(engine, params, cipherSuites)
 
@@ -552,14 +562,42 @@ object SSLSocketChannel {
     }
   }
 
-  /** Apply cipher suite restrictions, intersecting with what the engine actually supports.
+  /** Validate and apply the named-group allowlist.
     *
-    * Using setEnabledCipherSuites with a suite the JVM doesn't support throws
-    * IllegalArgumentException. We filter to the intersection so unsupported suites are silently
-    * dropped (e.g. a JVM compiled without ChaCha20 won't fail, it just uses AES-GCM).
+    * `SSLParameters.setNamedGroups` stores an unknown name without complaint and the handshake then
+    * stalls until a read timeout fires. Validate every requested name against the context's
+    * supported set, case-insensitively, and fail at connection setup instead.
+    */
+  private def applyNamedGroups(
+    context: SSLContext,
+    params: javax.net.ssl.SSLParameters,
+    namedGroups: Option[List[String]]
+  ): Unit =
+    namedGroups match {
+      case Some(requested) if requested.nonEmpty =>
+        val supported = Option(context.getSupportedSSLParameters.getNamedGroups).map(_.toList).getOrElse(Nil)
+        if supported.isEmpty then {
+          throw new IllegalArgumentException(
+            "The runtime does not expose named groups; leave TlsConfig.namedGroups at None."
+          )
+        }
+        val supportedLower = supported.map(_.toLowerCase(java.util.Locale.ROOT)).toSet
+        val unknown = requested.filterNot(name => supportedLower.contains(name.toLowerCase(java.util.Locale.ROOT)))
+        if unknown.nonEmpty then {
+          throw new IllegalArgumentException(
+            s"Unsupported named group(s): ${unknown.mkString(", ")}. Supported named groups: ${supported.mkString(", ")}"
+          )
+        }
+        params.setNamedGroups(requested.toArray)
+      case _ => ()
+    }
+
+  /** Apply cipher suite restrictions. A non-empty allowlist must be fully supported.
     *
-    * If the intersection is empty, the JVM defaults are left in place: better to succeed with
-    * default hardening than fail the handshake entirely; operators can investigate via logs.
+    * Using setEnabledCipherSuites with a suite the JVM does not support throws
+    * IllegalArgumentException. Filtering unsupported entries out silently turns a configuration
+    * mistake into a weaker connection, so an unsupported name fails at connection setup instead.
+    * Some(Nil) leaves the JVM defaults in place.
     */
   private def applyCipherSuites(
     engine: javax.net.ssl.SSLEngine,
@@ -569,10 +607,13 @@ object SSLSocketChannel {
     val requested = cipherSuites.getOrElse(TlsConfig.defaultCipherSuites)
     if requested.nonEmpty then {
       val supported = engine.getSupportedCipherSuites.toSet
-      val intersection = requested.filter(supported.contains).toArray
-      if intersection.nonEmpty then {
-        params.setCipherSuites(intersection)
+      val unsupported = requested.filterNot(supported.contains)
+      if unsupported.nonEmpty then {
+        throw new IllegalArgumentException(
+          s"Unsupported cipher suite(s): ${unsupported.mkString(", ")}. Supported cipher suites: ${engine.getSupportedCipherSuites.mkString(", ")}"
+        )
       }
+      params.setCipherSuites(requested.toArray)
     }
   }
 }
