@@ -10,13 +10,17 @@ The modules are published to Maven Central:
 
 ```scala
 libraryDependencies ++= Seq(
-  "net.ghoula" %% "eru-http-core" % "1.0.0-alpha",
-  "net.ghoula" %% "eru-http-client" % "1.0.0-alpha",
-  "net.ghoula" %% "eru-http-server" % "1.0.0-alpha"
+  "net.ghoula" %% "eru-http-core" % "1.0.0-alpha.8",
+  "net.ghoula" %% "eru-http-client" % "1.0.0-alpha.8",
+  "net.ghoula" %% "eru-http-server" % "1.0.0-alpha.8"
 )
 ```
 
-eru-http builds against Scala 3.8.4 on JDK 25.
+## Requirements
+
+JDK 25.0.5 or later. 25.0.5 enables TLS 1.3 hybrid key exchange (X25519MLKEM768) by default.
+
+eru-http builds against Scala 3.9.0.
 
 ## Quick start
 
@@ -39,7 +43,7 @@ val handler: RequestHandler = req =>
       body = Body.text(s"hello from ${req.uri.path}")
     )
   )
-// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x0000000048a20400@19e0a3d3
+// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x00000000a2c4c4f0@13dc741f
 
 val program: Eru[HttpError, Unit] =
   HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
@@ -51,15 +55,15 @@ val program: Eru[HttpError, Unit] =
   }
 // program: Eru[HttpError, Unit] = Chain(
 //   source = MapError(
-//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000488e5980@7d81c1e2),
-//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x00000000488e5c48@26eb653c
+//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x00000000a2b8bef0@77bd9402),
+//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x00000000a2b8c1b8@37c40660
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x00000000488e6240@56f96660,
+//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x00000000a2b8c7b0@575f2160,
 //       next = End()
 //     ),
-//     g = net.ghoula.eru.Eru$$Lambda/0x0000000048931ad0@3b7eb7a1
+//     g = net.ghoula.eru.Eru$$Lambda/0x00000000a2bd40f0@3b113156
 //   )
 // )
 
@@ -86,7 +90,7 @@ Streaming bodies are `ChunkStream` values with backpressure, shared by client an
 
 ## Status
 
-eru-http is at version 1.0.0-alpha. The API may change before 1.0.0.
+eru-http is at version 1.0.0-alpha.8. The API may change before 1.0.0.
 
 ## Contributing
 

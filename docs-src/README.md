@@ -16,7 +16,11 @@ libraryDependencies ++= Seq(
 )
 ```
 
-eru-http builds against Scala @SCALA_VERSION@ on JDK 25.
+## Requirements
+
+JDK 25.0.5 or later. 25.0.5 enables TLS 1.3 hybrid key exchange (X25519MLKEM768) by default.
+
+eru-http builds against Scala @SCALA_VERSION@.
 
 ## Quick start
 

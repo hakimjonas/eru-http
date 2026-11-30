@@ -23,6 +23,28 @@ surface. Each defense is listed with:
 | Hostname verification on client | Enforced | `TlsConfig.verifyHostname` (default `true`) | Client TLS path | RFC 9110 §4.3.4 |
 | SNI + ALPN (`h2`, `http/1.1`) | Enforced | (automatic) | `H2IntegrationSpec` | RFC 7301, 6066 |
 | TLS handshake timeout | Enforced (default 10s) | `HttpServerConfig.tlsHandshakeTimeout` | `TlsHandshakeTimeoutSpec` | — (Slowloris-over-TLS) |
+| TLS 1.3 hybrid key exchange (X25519MLKEM768) | Enforced by runtime default (JDK 25.0.5+) | none; JVM property `jdk.tls.namedGroups` | `PostQuantumKeyExchangeSpec` | JDK-8314323 / JEP 527 |
+
+---
+
+## Post-quantum boundary
+
+JDK 25.0.5 enables the X25519MLKEM768 hybrid group by default and lists it as the most preferred
+group (JDK-8314323, which implements JEP 527).
+
+Hybrid key exchange protects the TLS 1.3 session key against harvest-now-decrypt-later: the
+session key is derived from X25519 and ML-KEM-768, so recovering it requires breaking both.
+
+What the default does not cover:
+
+- Certificate signatures remain ECDSA or RSA. A recorded handshake can be authenticated later if
+  the certificate's signature algorithm is broken, independently of the key exchange.
+- TLS 1.2 peers negotiate classical groups only; X25519MLKEM768 requires TLS 1.3.
+- As of 2026-11-30, no published result breaks RSA-2048, ECDLP, ML-KEM, or ML-DSA. The 2026
+  AI-assisted results target RSA-1024 and proposals outside the NIST set (HAWK, LOCKER, ROLLO,
+  SBC-VOLE).
+- Named-group control is not exposed yet. `SSLSocketChannel` uses the JVM default group list;
+  exposing the list is tracked for the next increment.
 
 ---
 
@@ -173,13 +195,23 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 | Advisory class | Verdict | Notes |
 |---|---|---|
-| CVE-2026-42055 — PROXY v2 buffer overflow | Mitigated | `ProxyProtocol` bounds the declared payload at 1 KB and reads exactly; hostile specs pin truncated and oversized payloads (`ProxyProtocolIntegrationSpec`). |
+| CVE-2026-42055 — nginx upstream HTTP/2 proxying heap overflow | Mitigated | Heap overflow in nginx's upstream HTTP/2 proxying path (`proxy_http_version 2` with `proxy_set_body`). eru-http has no upstream proxy module; the PROXY v2 parser bounds the declared payload at 1 KB and reads exactly (`ProxyProtocolIntegrationSpec`). |
 | CVE-2026-42926 — HTTP/2 request injection | Mitigated | H2 header values go through `HeaderValue.parse` (CR/LF rejected); `:scheme` restricted to http/https; control characters in `:path`/`:authority` rejected by `Uri.parse` (RFC 3986 §2). Pinned by `H2ValidationSpec`. |
 | CVE-2026-28753 — auth header injection | Mitigated | All auth/CORS middleware writes headers through validated setters; CR/LF-bearing CORS origins fail response construction (`MiddlewareSpec`). |
+| CVE-2026-83376 — JSSE | Fixed by the runtime floor 25.0.5 | October 2026 Oracle CPU, CVSS 3.7. Every pinned job sets `java-version: '25.0.5'`. |
+| CVE-2026-83374 — `java.security` | Fixed by the runtime floor 25.0.5 | October 2026 Oracle CPU, CVSS 5.9. Every pinned job sets `java-version: '25.0.5'`. |
 | CVE-2025-23419 — TLS session reuse | Not applicable | One SSLContext per listener (single identity, no second vhost to confuse); the client keys pooled TLS sessions by host:port and JSSE only resumes sessions for the same peer. `verifyHostname=false` is opt-in, testing-only. |
 | CVE-2026-42530 / HTTP/3 CVEs | Not applicable | No HTTP/3 implementation as of 1.0.0; a QUIC transport is planned for after the first stable release (see MANIFESTO.md). |
 | CVE-2026-60005, CVE-2026-56434, CVE-2026-9256, CVE-2026-42945, mp4/charset/resolver classes | Not applicable | No such modules; JVM memory safety. |
 | CVE-2013-4547 / §7.3 class — absolute-form request targets | Handled per spec | Accepted and normalized per RFC 9112 §3.2.2: the received Host is ignored and replaced with the request-target's authority; a missing Host still answers 400. Pinned by `RequestValidateSpec` and `HttpParserSpec`. |
+
+---
+
+## Documented gaps
+
+- Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
+- The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
+- Decompression output is unbounded pending a separate fix.
 
 ---
 
