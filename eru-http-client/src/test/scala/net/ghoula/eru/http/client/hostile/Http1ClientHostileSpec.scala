@@ -394,4 +394,36 @@ class Http1ClientHostileSpec extends HostileTestBase {
       val _ = failure(send(port), "oversized Location")
     }
   }
+
+  test("chunked Transfer-Encoding with Content-Length is rejected") {
+    requireHostileMode()
+    RawHttp1Server.withServer { conn =>
+      conn.write(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n" +
+          "5\r\nhello\r\n0\r\n\r\n"
+      )
+    } { port =>
+      failure(send(port), "TE and Content-Length") match {
+        case HttpError.ProtocolError(message, _) =>
+          assert(
+            message.toLowerCase.contains("transfer-encoding") || message.toLowerCase.contains("content-length"),
+            message
+          )
+        case other => fail(s"expected TE+CL to be rejected, got $other")
+      }
+    }
+  }
+
+  test("a transfer coding other than chunked is rejected") {
+    requireHostileMode()
+    RawHttp1Server.withServer { conn =>
+      conn.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\ngarbage")
+    } { port =>
+      failure(send(port), "non-chunked TE") match {
+        case HttpError.ProtocolError(message, _) =>
+          assert(message.toLowerCase.contains("transfer-encoding"), message)
+        case other => fail(s"expected a non-chunked transfer coding to be rejected, got $other")
+      }
+    }
+  }
 }

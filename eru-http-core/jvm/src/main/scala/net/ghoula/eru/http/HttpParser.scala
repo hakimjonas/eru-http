@@ -401,6 +401,8 @@ object HttpParser {
     maxBodySize: Int
   ): Eru[HttpError, Body] = {
     val contentLengths = headers.get(HeaderNames.ContentLength).getOrElse(Nil)
+    val transferEncodings = headers.get(HeaderNames.TransferEncoding).getOrElse(Nil)
+
     if contentLengths.size > 1 then
       Eru.fail(
         HttpError.ProtocolError(
@@ -408,37 +410,52 @@ object HttpParser {
           "RFC 9112 Section 6.3"
         )
       )
-    else
-      headers.getFirst(HeaderNames.TransferEncoding) match {
-        case Some(te) if te.value.toLowerCase.contains("chunked") =>
-          readChunkedBodyBuffered(reader, maxBodySize)
+    else if transferEncodings.nonEmpty then {
+      val codings = transferEncodings.flatMap(_.value.split(",").map(_.trim.toLowerCase).filter(_.nonEmpty))
 
-        case _ =>
-          headers.getFirst(HeaderNames.ContentLength) match {
-            case Some(cl) =>
-              parseContentLength(cl.value).flatMap { length =>
-                if length == 0 then {
-                  Eru.succeed(Body.Empty)
-                } else if length > maxBodySize.toLong then {
-                  Eru.fail(HttpError.PayloadTooLarge(length, maxBodySize))
-                } else {
-                  Eru.effect {
-                    val bytes = reader.readBytes(length.toInt)
-                    Body.Binary(Bytes.fromArray(bytes), None): Body
-                  }.mapError {
-                    // The reader's socket-level deadline fired mid-body: typed so the request loop
-                    // can answer 408 while the channel is still open.
-                    case e: java.net.SocketTimeoutException =>
-                      HttpError.TimeoutError(s"Request body timeout: ${e.getMessage}")
-                    case e: Exception =>
-                      HttpError.NetworkError(s"Error reading body: ${e.getMessage}", Some(e))
-                  }
-                }
-              }
-
-            case None =>
+      // RFC 9112 Section 6.1: Transfer-Encoding overrides Content-Length, and a message with both
+      // is suspect. This client supports exactly one coding, chunked; anything else would leave the
+      // body length undetermined, and a Content-Length alongside it is a request-smuggling shape.
+      if codings != List("chunked") then
+        Eru.fail(
+          HttpError.ProtocolError(
+            s"Unsupported Transfer-Encoding: ${transferEncodings.map(_.value).mkString(", ")}; only chunked is supported",
+            "RFC 9112 Section 6.1"
+          )
+        )
+      else if contentLengths.nonEmpty then
+        Eru.fail(
+          HttpError.ProtocolError(
+            "Both Transfer-Encoding and Content-Length are present",
+            "RFC 9112 Section 6.1"
+          )
+        )
+      else readChunkedBodyBuffered(reader, maxBodySize)
+    } else
+      contentLengths.headOption match {
+        case Some(cl) =>
+          parseContentLength(cl.value).flatMap { length =>
+            if length == 0 then {
               Eru.succeed(Body.Empty)
+            } else if length > maxBodySize.toLong then {
+              Eru.fail(HttpError.PayloadTooLarge(length, maxBodySize))
+            } else {
+              Eru.effect {
+                val bytes = reader.readBytes(length.toInt)
+                Body.Binary(Bytes.fromArray(bytes), None): Body
+              }.mapError {
+                // The reader's socket-level deadline fired mid-body: typed so the request loop
+                // can answer 408 while the channel is still open.
+                case e: java.net.SocketTimeoutException =>
+                  HttpError.TimeoutError(s"Request body timeout: ${e.getMessage}")
+                case e: Exception =>
+                  HttpError.NetworkError(s"Error reading body: ${e.getMessage}", Some(e))
+              }
+            }
           }
+
+        case None =>
+          Eru.succeed(Body.Empty)
       }
   }
 

@@ -83,4 +83,14 @@ class CookieJarHostileSpec extends HostileTestBase {
     jar.add(uri, cookie).assertSuccess
     assertEquals(jar.getCookies(uri).assertSuccess, Nil)
   }
+
+  test("a cookie for a common two-level public suffix is not stored") {
+    requireHostileMode()
+    val jar = CookieJar.inMemory.assertSuccess
+    val uri = Uri.parse("http://example.co.uk/").assertSuccess
+    val cookie = Cookie.parseSetCookie("c=3; Domain=.co.uk").assertSuccess
+
+    jar.add(uri, cookie).assertSuccess
+    assertEquals(jar.getCookies(uri).assertSuccess, Nil)
+  }
 }

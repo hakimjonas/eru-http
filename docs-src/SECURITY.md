@@ -224,6 +224,9 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 - A trusted response interceptor can install a `Body.Stream`; it is bounded by
   `maxResponseBytes` when collected, but the decompression output cap is not re-applied to an
   installed stream.
+- The cookie jar rejects a `Domain` attribute that does not match the request host, single-label
+  suffixes, and a short deny-list of common two-level suffixes. It does not bundle the full Public
+  Suffix List, so an unlisted multi-label suffix can still be set.
 
 ---
 
