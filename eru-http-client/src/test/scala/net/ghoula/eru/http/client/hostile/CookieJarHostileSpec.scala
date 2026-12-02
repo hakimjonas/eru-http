@@ -1,0 +1,62 @@
+package net.ghoula.eru.http.client.hostile
+
+import net.ghoula.eru.*
+import net.ghoula.eru.http.*
+import net.ghoula.eru.http.client.*
+import net.ghoula.eru.http.client.TestHelpers.*
+import net.ghoula.eru.http.hostile.HostileTestBase
+
+/** Adversarial cookie storage: a server can grow the client jar without bound.
+  *
+  * The jar has no count, per-cookie size, or total-byte limit. This test records the current
+  * behaviour (all cookies retained) so the gap is visible. The fix needs a limit with a user-facing
+  * default and a config key; it is proposed in the round report rather than hard-coded here.
+  */
+class CookieJarHostileSpec extends HostileTestBase {
+
+  given EruRuntime = EruRuntime.shared
+
+  override def afterAll(): Unit = {
+    try EruRuntime.shared.cleanup()
+    catch { case _: Exception => () }
+    super.afterAll()
+  }
+
+  test("a server can store hundreds of large cookies without eviction") {
+    requireHostileMode()
+    val cookieCount = 250
+
+    RawHttp1Server.withServer { conn =>
+      val cookies = (1 to cookieCount)
+        .map(i => s"Set-Cookie: c$i=${"v" * 120}; Path=/\r\n")
+        .mkString
+      conn.write(
+        "HTTP/1.1 200 OK\r\n" +
+          s"Content-Length: 2\r\n$cookies" +
+          "\r\nok"
+      )
+    } { port =>
+      val jar = CookieJar.inMemory.assertSuccess
+      val uri = Uri.parse(s"http://localhost:$port/").assertSuccess
+      val config = HttpClientConfig.default.copy(cookieJar = Some(jar))
+
+      val outcome = HttpClient
+        .scoped(config) { client =>
+          client.send(Request.get(uri)).attempt
+        }
+        .assertSuccess
+
+      outcome match {
+        case Result.Success(response) => assertEquals(response.status.value, 200)
+        case Result.Failure(error) => fail(s"the cookie response failed: $error")
+      }
+
+      val stored = jar.getCookies(uri).assertSuccess
+      assertEquals(
+        stored.size,
+        cookieCount,
+        "unbounded jar: every distinct (domain, path, name) is retained with no eviction"
+      )
+    }
+  }
+}

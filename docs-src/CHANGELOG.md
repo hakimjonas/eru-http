@@ -48,6 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pushed streams.
 - **Client response caps** — a `Body.Text` or `Body.Binary` installed by a response interceptor is
   checked against `maxResponseBytes` before decoding.
+- **HTTP/2 client frames** — a header block split across CONTINUATION frames is assembled, and a
+  frame interleaved between HEADERS and CONTINUATION is a connection `PROTOCOL_ERROR`. Peer
+  SETTINGS and PING floods are bounded at 50 and 20 per 10 seconds; a frame larger than the
+  advertised `maxFrameSize`, or a header list larger than `maxHeaderListSize`, is rejected.
+- **HTTP/1.1 client** — interim 1xx responses are skipped before the final response, capped at 10;
+  bytes left in the reader after a response body fail the request instead of desyncing the next
+  keep-alive request.
 
 ## [1.0.0-alpha.2] - 2026-09
 
