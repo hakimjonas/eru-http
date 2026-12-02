@@ -15,6 +15,9 @@ object HttpParser {
   private val COLON = ":"
   private val MAX_HEADERS_SIZE = 64 * 1024
 
+  /** Cap on interim (1xx) responses a server may send before the final response. */
+  private val MaxInterimResponses = 10
+
   /** Pre-parsed header names for the most common HTTP headers, interned once so the header-name
     * lookup avoids per-request allocation.
     */
@@ -188,12 +191,30 @@ object HttpParser {
     reader: BufferedSocketReader,
     maxBodySize: Int = Int.MaxValue
   ): Eru[HttpError, Response[Body]] = {
-    for {
-      statusLine <- readLineBuffered(reader)
-      (version, status, _) <- parseStatusLine(statusLine)
-      headers <- readHeadersBuffered(reader)
-      body <- readBodyBuffered(reader, headers, maxBodySize)
-    } yield Response(status, headers, body, version)
+    def readFinal(interimSeen: Int): Eru[HttpError, Response[Body]] =
+      for {
+        statusLine <- readLineBuffered(reader)
+        (version, status, _) <- parseStatusLine(statusLine)
+        headers <- readHeadersBuffered(reader)
+        response <-
+          if status.isInformational && status.value != 101 then {
+            // RFC 9110 Section 15.2: interim responses precede the final one. 101 switches
+            // protocols and is not followed by a normal response on this connection.
+            if interimSeen >= MaxInterimResponses then
+              Eru.fail(
+                HttpError.ProtocolError(
+                  s"Too many interim responses (more than $MaxInterimResponses) before the final response",
+                  "RFC 9110 Section 15.2"
+                )
+              )
+            else readFinal(interimSeen + 1)
+          } else {
+            readBodyBuffered(reader, headers, maxBodySize)
+              .map(body => Response(status, headers, body, version))
+          }
+      } yield response
+
+    readFinal(0)
   }
 
   /** Parse HTTP request line: "GET /path HTTP/1.1"

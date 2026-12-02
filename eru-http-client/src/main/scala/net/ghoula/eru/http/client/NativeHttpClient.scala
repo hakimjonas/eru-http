@@ -497,6 +497,18 @@ private[client] final class NativeHttpClient(
         if config.automaticDecompression && encoded then "maxDecompressedBytes" else "maxResponseBytes"
       )
 
+      // A response ends at its declared body. Bytes left in the reader belong to no message;
+      // reusing this connection would feed them to the next response parse (RFC 9112 Section 6).
+      _ <-
+        if reader.hasBufferedData then
+          Eru.fail(
+            HttpError.ProtocolError(
+              "Unexpected bytes after the response body; the connection cannot be reused",
+              "RFC 9112 Section 6"
+            )
+          )
+        else Eru.unit
+
     } yield responseBytes
   }
 
