@@ -189,7 +189,8 @@ object HttpParser {
     */
   def parseResponseWithReader(
     reader: BufferedSocketReader,
-    maxBodySize: Int = Int.MaxValue
+    maxBodySize: Int = Int.MaxValue,
+    requestMethod: Option[Method] = None
   ): Eru[HttpError, Response[Body]] = {
     def readFinal(interimSeen: Int): Eru[HttpError, Response[Body]] =
       for {
@@ -208,6 +209,8 @@ object HttpParser {
                 )
               )
             else readFinal(interimSeen + 1)
+          } else if isBodyless(requestMethod, status) then {
+            Eru.succeed(Response(status, headers, Body.Empty, version))
           } else {
             readBodyBuffered(reader, headers, maxBodySize)
               .map(body => Response(status, headers, body, version))
@@ -216,6 +219,12 @@ object HttpParser {
 
     readFinal(0)
   }
+
+  /** RFC 9110 Section 6.4.1: a HEAD response, 204, and 304 never carry a body, regardless of
+    * Content-Length or Transfer-Encoding.
+    */
+  private def isBodyless(requestMethod: Option[Method], status: StatusCode): Boolean =
+    requestMethod.contains(Method.HEAD) || status.value == 204 || status.value == 304
 
   /** Parse HTTP request line: "GET /path HTTP/1.1"
     *
@@ -259,7 +268,15 @@ object HttpParser {
     } else {
       for {
         version <- parseHttpVersion(parts(0))
-        statusCode <- StatusCode(parts(1).toInt).mapError(HttpError.InvalidStatusCode.apply)
+        statusCode <- parts(1).toIntOption match {
+          case Some(code) => StatusCode(code).mapError(HttpError.InvalidStatusCode.apply)
+          case None =>
+            Eru.fail(
+              HttpError.InvalidResponse(
+                InvalidResponse(s"Non-numeric status code: ${parts(1)}", "RFC 9112 Section 4")
+              )
+            )
+        }
         reason = if parts.length == 3 then parts(2) else ""
       } yield (version, statusCode, reason)
     }
@@ -383,37 +400,46 @@ object HttpParser {
     headers: Headers,
     maxBodySize: Int
   ): Eru[HttpError, Body] = {
-    headers.getFirst(HeaderNames.TransferEncoding) match {
-      case Some(te) if te.value.toLowerCase.contains("chunked") =>
-        readChunkedBodyBuffered(reader, maxBodySize)
+    val contentLengths = headers.get(HeaderNames.ContentLength).getOrElse(Nil)
+    if contentLengths.size > 1 then
+      Eru.fail(
+        HttpError.ProtocolError(
+          s"Multiple Content-Length values: ${contentLengths.map(_.value).mkString(", ")}",
+          "RFC 9112 Section 6.3"
+        )
+      )
+    else
+      headers.getFirst(HeaderNames.TransferEncoding) match {
+        case Some(te) if te.value.toLowerCase.contains("chunked") =>
+          readChunkedBodyBuffered(reader, maxBodySize)
 
-      case _ =>
-        headers.getFirst(HeaderNames.ContentLength) match {
-          case Some(cl) =>
-            parseContentLength(cl.value).flatMap { length =>
-              if length == 0 then {
-                Eru.succeed(Body.Empty)
-              } else if length > maxBodySize.toLong then {
-                Eru.fail(HttpError.PayloadTooLarge(length, maxBodySize))
-              } else {
-                Eru.effect {
-                  val bytes = reader.readBytes(length.toInt)
-                  Body.Binary(Bytes.fromArray(bytes), None): Body
-                }.mapError {
-                  // The reader's socket-level deadline fired mid-body: typed so the request loop
-                  // can answer 408 while the channel is still open.
-                  case e: java.net.SocketTimeoutException =>
-                    HttpError.TimeoutError(s"Request body timeout: ${e.getMessage}")
-                  case e: Exception =>
-                    HttpError.NetworkError(s"Error reading body: ${e.getMessage}", Some(e))
+        case _ =>
+          headers.getFirst(HeaderNames.ContentLength) match {
+            case Some(cl) =>
+              parseContentLength(cl.value).flatMap { length =>
+                if length == 0 then {
+                  Eru.succeed(Body.Empty)
+                } else if length > maxBodySize.toLong then {
+                  Eru.fail(HttpError.PayloadTooLarge(length, maxBodySize))
+                } else {
+                  Eru.effect {
+                    val bytes = reader.readBytes(length.toInt)
+                    Body.Binary(Bytes.fromArray(bytes), None): Body
+                  }.mapError {
+                    // The reader's socket-level deadline fired mid-body: typed so the request loop
+                    // can answer 408 while the channel is still open.
+                    case e: java.net.SocketTimeoutException =>
+                      HttpError.TimeoutError(s"Request body timeout: ${e.getMessage}")
+                    case e: Exception =>
+                      HttpError.NetworkError(s"Error reading body: ${e.getMessage}", Some(e))
+                  }
                 }
               }
-            }
 
-          case None =>
-            Eru.succeed(Body.Empty)
-        }
-    }
+            case None =>
+              Eru.succeed(Body.Empty)
+          }
+      }
   }
 
   /** Parse Content-Length value, rejecting invalid or negative values. */

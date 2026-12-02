@@ -23,7 +23,6 @@ class H2PhantomDataSpec extends FunSuite {
       try {
         val connection = H2ClientConnection.connect(clientSsl).assertSuccess
         val streamId = connection.sendRequest("GET", "/", "localhost").assertSuccess
-        handle.signalRequestSent()
 
         connection.receiveResponse(streamId, 1024).attempt.unsafeRunSync() match {
           case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
@@ -53,7 +52,6 @@ class H2PhantomDataSpec extends FunSuite {
       try {
         val connection = H2ClientConnection.connect(clientSsl).assertSuccess
         val streamId = connection.sendRequest("GET", "/", "localhost").assertSuccess
-        handle.signalRequestSent()
 
         connection.receiveResponse(streamId, 1024).attempt.unsafeRunSync() match {
           case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>

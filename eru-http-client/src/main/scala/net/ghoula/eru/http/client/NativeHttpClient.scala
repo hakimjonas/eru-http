@@ -144,12 +144,57 @@ private[client] final class NativeHttpClient(
       }
 
       result <-
-        if config.followRedirects && response.status.isRedirection && redirectCount < config.maxRedirects then {
+        if config.followRedirects && isRedirect(response.status) && redirectCount < config.maxRedirects then {
           handleRedirect(request, response, redirectCount)
         } else {
           Eru.succeed(response)
         }
     } yield result
+
+  /** Statuses that name a new location. 304 is a cache validation result, not a redirect. */
+  private def isRedirect(status: StatusCode): Boolean =
+    status == StatusCode.MovedPermanently ||
+      status == StatusCode.Found ||
+      status == StatusCode.SeeOther ||
+      status == StatusCode.TemporaryRedirect ||
+      status == StatusCode.PermanentRedirect
+
+  /** RFC 9113 Section 8.3: exactly one `:status`, pseudo-headers before regular fields, only known
+    * pseudo-headers, and lowercase field names.
+    */
+  private def validateH2ResponseHeaders(headers: List[(String, String)]): Eru[HttpError, Unit] = {
+    val pseudoHeaders = headers.takeWhile(_._1.startsWith(":"))
+    val regularHeaders = headers.drop(pseudoHeaders.length)
+    val statusCount = headers.count(_._1 == ":status")
+
+    if regularHeaders.exists(_._1.startsWith(":")) then
+      Eru.fail(HttpError.ProtocolError("Pseudo-header after a regular header", "RFC 9113 Section 8.3"))
+    else if statusCount != 1 then
+      Eru.fail(
+        HttpError
+          .ProtocolError(s"Expected exactly one :status pseudo-header, got $statusCount", "RFC 9113 Section 8.3.2")
+      )
+    else {
+      val unknownPseudoHeaders = pseudoHeaders.map(_._1).filterNot(_ == ":status")
+      val uppercaseNames = regularHeaders.map(_._1).filter(_.exists(_.isUpper))
+
+      if unknownPseudoHeaders.nonEmpty then
+        Eru.fail(
+          HttpError.ProtocolError(
+            s"Unknown pseudo-header(s): ${unknownPseudoHeaders.mkString(", ")}",
+            "RFC 9113 Section 8.3"
+          )
+        )
+      else if uppercaseNames.nonEmpty then
+        Eru.fail(
+          HttpError.ProtocolError(
+            s"Uppercase header name(s): ${uppercaseNames.mkString(", ")}",
+            "RFC 9113 Section 8.2.1"
+          )
+        )
+      else Eru.unit
+    }
+  }
 
   /** Execute a single HTTP request using connection pooling.
     *
@@ -340,6 +385,8 @@ private[client] final class NativeHttpClient(
           )
         else Eru.unit
 
+      _ <- validateH2ResponseHeaders(responseHeaders)
+
       statusValue <- Eru.fromOption(
         responseHeaders.find(_._1 == ":status").map(_._2),
         HttpError.ProtocolError("Missing :status pseudo-header in HTTP/2 response", "RFC 9113 Section 8.3.2")
@@ -475,7 +522,7 @@ private[client] final class NativeHttpClient(
         }
 
       response <- HttpParser
-        .parseResponseWithReader(reader, maxBodySize = parserBodyLimit)
+        .parseResponseWithReader(reader, maxBodySize = parserBodyLimit, requestMethod = Some(request.method))
         .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
         .mapError {
           case _: TimeoutException => HttpError.TimeoutError(s"Read timeout after ${config.requestTimeout}")
@@ -900,6 +947,26 @@ private[client] final class NativeHttpClient(
         HttpError.ProtocolError("Redirect response missing Location header", "RFC 9110 Section 15.4")
       )
       newUri <- originalRequest.uri.resolve(locationHeader).mapError(HttpError.InvalidUri.apply)
+
+      _ <- {
+        val scheme = newUri.scheme.map(_.toLowerCase)
+        val originalScheme = originalRequest.uri.scheme.map(_.toLowerCase)
+        if !scheme.exists(s => s == "http" || s == "https") then
+          Eru.fail(
+            HttpError.ProtocolError(
+              s"Redirect to a non-HTTP scheme: ${newUri.scheme.getOrElse("")}",
+              "RFC 9110 Section 10.2.2"
+            )
+          )
+        else if originalScheme.contains("https") && scheme.contains("http") then
+          Eru.fail(
+            HttpError.ProtocolError(
+              "Refusing to follow a redirect from https to http",
+              "RFC 9110 Section 10.2.2"
+            )
+          )
+        else Eru.unit
+      }
 
       newRequest =
         if originalRequest.method == Method.QUERY && response.status == StatusCode.SeeOther then Request.get(newUri)

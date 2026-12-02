@@ -122,11 +122,17 @@ private[client] final class InMemoryCookieJar(
       )
       val key = CookieKey(effectiveDomain, effectivePath, cookie.name)
 
+      val host = uri.host.getOrElse("")
+      val domainAllowed = cookie.domain.forall { domain =>
+        val bare = domain.stripPrefix(".").toLowerCase
+        bare.contains(".") && (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
+      }
+
       val bytes = normalizedCookie.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length +
         normalizedCookie.value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
 
       this.synchronized {
-        if bytes <= maxCookieBytes && maxCookiesPerDomain > 0 && maxTotalCookies > 0 then {
+        if domainAllowed && bytes <= maxCookieBytes && maxCookiesPerDomain > 0 && maxTotalCookies > 0 then {
           val replaced = Option(cookies.remove(key)).isDefined
 
           if !replaced then {

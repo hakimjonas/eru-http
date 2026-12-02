@@ -460,6 +460,28 @@ final class H2ClientConnection private (
     }
   }
 
+  /** Assemble the response for a stream that has reached END_STREAM: initial headers + body. */
+  private def completeResponse(
+    sid: Int,
+    targetStreamId: Int
+  ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
+    val chunks = Option(pendingBodyChunks.remove(sid)).map(_.toList).getOrElse(Nil)
+    val totalSize = chunks.map(_.length).sum
+    val body = new Array[Byte](totalSize)
+    var offset = 0
+    chunks.foreach { chunk =>
+      System.arraycopy(chunk, 0, body, offset, chunk.length)
+      offset += chunk.length
+    }
+
+    val headersList = Option(pendingHeaders.remove(sid)).getOrElse(Nil)
+    pendingBodySizes.remove(sid)
+
+    val response = (headersList, Some(body))
+    if sid == targetStreamId then Eru.succeed(Some(response))
+    else storeCompleted(sid, response)
+  }
+
   /** Process a frame, handling multiplexing by buffering responses for non-target streams.
     *
     * @return
@@ -511,6 +533,34 @@ final class H2ClientConnection private (
             H2ErrorCode.ProtocolError
           )
         )
+
+      case headers: HeadersFrame if pendingHeaders.containsKey(headers.streamId) =>
+        // A HEADERS frame after the initial header block is either an informational response or
+        // the trailer section. Trailers have no :status; informational blocks do.
+        val buffer = ByteBuffer.wrap(headers.headerBlock)
+        connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
+          val headerList = decoded.map { case (name, value, _) => (name, value) }
+          headerList.find(_._1 == ":status") match {
+            case Some((":status", value)) if value.startsWith("1") =>
+              Eru.succeed(None)
+            case Some(_) =>
+              Eru.fail(
+                H2Error.ProtocolViolation(
+                  s"Second final header block on stream ${headers.streamId}",
+                  H2ErrorCode.ProtocolError
+                )
+              )
+            case None =>
+              if headers.isEndStream then completeResponse(headers.streamId, targetStreamId)
+              else
+                Eru.fail(
+                  H2Error.ProtocolViolation(
+                    s"Trailer block on stream ${headers.streamId} without END_STREAM",
+                    H2ErrorCode.ProtocolError
+                  )
+                )
+          }
+        }
 
       case headers: HeadersFrame if headers.streamId % 2 == 0 =>
         // A server can only open a stream with PUSH_PROMISE (RFC 9113 Section 8.4), and this
@@ -565,24 +615,7 @@ final class H2ClientConnection private (
 
                 stream.receiveData(data.isEndStream).flatMap { _ =>
                   if data.isEndStream then {
-                    val totalSize = chunks.map(_.length).sum
-                    val body = new Array[Byte](totalSize)
-                    var offset = 0
-                    chunks.foreach { chunk =>
-                      System.arraycopy(chunk, 0, body, offset, chunk.length)
-                      offset += chunk.length
-                    }
-
-                    val headersList = Option(pendingHeaders.remove(sid)).getOrElse(Nil)
-                    pendingBodyChunks.remove(sid)
-                    pendingBodySizes.remove(sid)
-
-                    val response = (headersList, Some(body))
-                    if sid == targetStreamId then {
-                      Eru.succeed(Some(response))
-                    } else {
-                      storeCompleted(sid, response)
-                    }
+                    completeResponse(sid, targetStreamId)
                   } else {
                     val increment = data.data.length
                     val connWindowUpdate = H2FrameCodec.windowUpdateFrame(0, increment)
@@ -635,7 +668,14 @@ final class H2ClientConnection private (
         }
 
       case windowUpdate: WindowUpdateFrame =>
-        if windowUpdate.streamId == 0 then {
+        if windowUpdate.windowSizeIncrement == 0 then
+          Eru.fail(
+            H2Error.ProtocolViolation(
+              "WINDOW_UPDATE with a zero increment",
+              H2ErrorCode.ProtocolError
+            )
+          )
+        else if windowUpdate.streamId == 0 then {
           connection.replenishConnectionSendWindow(windowUpdate.windowSizeIncrement).map(_ => None)
         } else {
           connection

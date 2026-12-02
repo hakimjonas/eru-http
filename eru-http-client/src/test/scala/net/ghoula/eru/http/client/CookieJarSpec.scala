@@ -380,4 +380,31 @@ class CookieJarSpec extends FunSuite {
 
     jar.clear().assertSuccess
   }
+
+  test("CookieJar - enforces per-domain and per-cookie bounds") {
+    val jar = CookieJar.inMemory(2, 16, 100).assertSuccess
+    val uri = Uri.parse("http://example.com/").assertSuccess
+
+    jar.add(uri, Cookie("a", "1")).assertSuccess
+    jar.add(uri, Cookie("b", "2")).assertSuccess
+    jar.add(uri, Cookie("c", "3")).assertSuccess
+
+    assertEquals(jar.getCookies(uri).assertSuccess.map(_.name).sorted, List("b", "c"))
+
+    jar.add(uri, Cookie("huge", "v" * 20)).assertSuccess
+    assertEquals(jar.getCookies(uri).assertSuccess.map(_.name).sorted, List("b", "c"))
+  }
+
+  test("CookieJar - total bound evicts the oldest across domains") {
+    val jar = CookieJar.inMemory(10, 100, 2).assertSuccess
+    val one = Uri.parse("http://example.com/").assertSuccess
+    val two = Uri.parse("http://other.com/").assertSuccess
+
+    jar.add(one, Cookie("a", "1")).assertSuccess
+    jar.add(two, Cookie("b", "2")).assertSuccess
+    jar.add(one, Cookie("c", "3")).assertSuccess
+
+    assertEquals(jar.getCookies(one).assertSuccess.map(_.name), List("c"))
+    assertEquals(jar.getCookies(two).assertSuccess.map(_.name), List("b"))
+  }
 }

@@ -59,7 +59,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error instead of restarting assembly and discarding the fragments already received.
 - **Cookie jar** — bounded to 180 cookies per domain, 4096 bytes per cookie, and 3000 cookies
   total; expired entries are removed first, then the oldest are evicted, and a cookie that does not
-  fit is dropped. `CookieJar.inMemory(...)` accepts explicit bounds.
+  fit is dropped. `CookieJar.inMemory(...)` accepts explicit bounds. A `Domain` attribute that does
+  not match the request host, or names a public suffix such as `.com`, is not stored.
+- **HTTP/1.1 responses** — HEAD, 204, and 304 responses are bodyless regardless of
+  `Content-Length`; duplicate `Content-Length` values, non-numeric status codes, and bytes after a
+  body are rejected. Only 301, 302, 303, 307, and 308 are followed; 304 is returned, and redirects
+  to a non-HTTP scheme or from https to http are refused.
+- **HTTP/2 responses** — a trailer section completes the response with the initial headers and
+  body; a server `SETTINGS_ENABLE_PUSH`, an unknown pseudo-header, a pseudo-header after a regular
+  field, a duplicate `:status`, or an uppercase field name is a connection error; a zero
+  `WINDOW_UPDATE` increment is rejected.
 
 ## [1.0.0-alpha.2] - 2026-09
 

@@ -41,6 +41,20 @@ object RawWebSocketServer {
 
     def sendContinuation(text: String, fin: Boolean): Unit =
       sendFrame(0x0, text.getBytes(StandardCharsets.UTF_8), fin)
+
+    /** A deliberately masked server-to-client text frame (a protocol violation). */
+    def sendMaskedText(text: String): Unit = {
+      val payload = text.getBytes(StandardCharsets.UTF_8)
+      val key = Array[Byte](1, 2, 3, 4)
+      val masked = payload.indices.map(i => (payload(i) ^ key(i % 4)).toByte).toArray
+      val bytes = new ByteArrayOutputStream()
+      bytes.write(0x81)
+      bytes.write(0x80 | payload.length)
+      bytes.write(key, 0, key.length)
+      bytes.write(masked, 0, masked.length)
+      out.write(bytes.toByteArray)
+      out.flush()
+    }
   }
 
   def withServer[A](script: Connection => Unit)(client: Int => A): A = {

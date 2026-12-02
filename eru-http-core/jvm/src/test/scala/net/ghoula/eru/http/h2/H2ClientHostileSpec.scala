@@ -51,10 +51,30 @@ class H2ClientHostileSpec extends HostileTestBase {
       try {
         val conn = H2ClientConnection.connect(channel, settings).assertSuccess
         conn.sendRequest("GET", "/", "localhost").assertSuccess
-        handle.signalRequestSent()
         body(conn, handle)
       } finally channel.close()
     }
+
+  private def headerBlock(headers: List[(String, String)]): Array[Byte] = {
+    val encoder = HpackEncoder()
+    val buffer = ByteBuffer.allocate(4096)
+    val _ = encoder.encode(headers, buffer).assertSuccess
+    buffer.flip()
+    val block = new Array[Byte](buffer.remaining)
+    buffer.get(block)
+    block
+  }
+
+  private def rawFrame(frameType: Byte, flags: Byte, streamId: Int, payload: Array[Byte]): Array[Byte] = {
+    val header = new Array[Byte](H2Frame.HeaderSize)
+    header(0) = ((payload.length >>> 16) & 0xff).toByte
+    header(1) = ((payload.length >>> 8) & 0xff).toByte
+    header(2) = (payload.length & 0xff).toByte
+    header(3) = frameType
+    header(4) = flags
+    header(8) = (streamId & 0xff).toByte
+    header ++ payload
+  }
 
   test("DATA after END_STREAM is rejected and produces no response") {
     requireHostileMode()
@@ -238,6 +258,120 @@ class H2ClientHostileSpec extends HostileTestBase {
       conn.sendRequest("GET", "/", "localhost").attempt.unsafeRunSync() match {
         case Result.Failure(H2Error.ConnectionError(H2ErrorCode.RefusedStream, _)) => ()
         case other => fail(s"expected a new stream after GOAWAY to be refused, got $other")
+      }
+    }
+  }
+
+  test("response trailers complete the response with the initial headers and body") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, headerBlock(List(("x-trailer", "v"))), endStream = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.Ok((headers, Some(body))) =>
+          assert(headers.exists(_._1 == ":status"), s"initial headers lost: $headers")
+          assertEquals(new String(body, "UTF-8"), "body")
+        case other => fail(s"expected the initial headers and body across trailers, got $other")
+      }
+    }
+  }
+
+  test("server SETTINGS with ENABLE_PUSH is rejected") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.settings(List(SettingsEntry(H2Frame.SettingsParam.EnablePush, 1)))
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("ENABLE_PUSH"), message)
+        case other => fail(s"expected ENABLE_PUSH from a server to be rejected, got $other")
+      }
+    }
+  }
+
+  test("server SETTINGS with an out-of-range initial window is rejected") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.settings(List(SettingsEntry(H2Frame.SettingsParam.InitialWindowSize, -1)))
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(_: H2Error.SettingsError) => ()
+        case other => fail(s"expected an invalid initial window to be rejected, got $other")
+      }
+    }
+  }
+
+  test("server SETTINGS with a max frame below 16384 is rejected") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.settings(List(SettingsEntry(H2Frame.SettingsParam.MaxFrameSize, 100)))
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(_: H2Error.SettingsError) => ()
+        case other => fail(s"expected an invalid max frame size to be rejected, got $other")
+      }
+    }
+  }
+
+  test("WINDOW_UPDATE with a zero increment is rejected") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.send(rawFrame(0x08, 0, 0, Array[Byte](0, 0, 0, 0)))
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("WINDOW_UPDATE"), message)
+        case other => fail(s"expected a zero WINDOW_UPDATE to be rejected, got $other")
+      }
+    }
+  }
+
+  test("WINDOW_UPDATE on a closed stream is ignored") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = true)
+      wire.windowUpdate(1, 10)
+      wire.headers(3, status200, endStream = true)
+    } { (conn, _) =>
+      val second = conn.sendRequest("GET", "/", "localhost").assertSuccess
+      receive(conn, 1) match {
+        case Outcome.Ok(_) => ()
+        case other => fail(s"expected the first response, got $other")
+      }
+      receive(conn, second) match {
+        case Outcome.Ok((headers, _)) =>
+          assert(headers.exists(_._1 == ":status"), s"expected a response on the new stream, got $headers")
+        case other => fail(s"expected a closed-stream WINDOW_UPDATE to be ignored, got $other")
+      }
+    }
+  }
+
+  test("DATA padding that consumes the payload is rejected") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.send(rawFrame(0x0, 0x8, 1, Array[Byte](4, 'a', 'b', 'c')))
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, _)) =>
+          assert(message.contains("Padding"), message)
+        case other => fail(s"expected invalid DATA padding to be rejected, got $other")
+      }
+    }
+  }
+
+  test("unknown frame types are ignored") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.send(rawFrame(0x0b, 0, 0, Array.emptyByteArray))
+      wire.headers(1, status200, endStream = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.Ok((headers, _)) =>
+          assert(headers.exists(_._1 == ":status"), s"unknown frame broke the response: $headers")
+        case other => fail(s"expected an unknown frame to be ignored, got $other")
       }
     }
   }

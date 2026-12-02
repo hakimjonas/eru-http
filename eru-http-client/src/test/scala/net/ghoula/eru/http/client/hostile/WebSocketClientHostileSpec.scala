@@ -97,4 +97,103 @@ class WebSocketClientHostileSpec extends HostileTestBase {
         .assertSuccess
     }
   }
+
+  test("a control frame interleaved during fragmentation resumes assembly") {
+    requireHostileMode()
+    RawWebSocketServer.withServer { conn =>
+      conn.sendTextFragment("hello", fin = false)
+      conn.sendFrame(0x9, "p".getBytes("UTF-8"), fin = true)
+      conn.sendContinuation(" world", fin = true)
+    } { port =>
+      val uri = Uri.parse(s"ws://localhost:$port/").assertSuccess
+
+      WebSocketClient
+        .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+          for {
+            message <- conn.receive()
+            _ <- Eru.effectTotal {
+              message match {
+                case WebSocketMessage.Text(text) => assertEquals(text, "hello world")
+                case other => fail(s"expected the resumed message, got $other")
+              }
+            }
+          } yield ()
+        }
+        .assertSuccess
+    }
+  }
+
+  test("an invalid close code is rejected") {
+    requireHostileMode()
+    RawWebSocketServer.withServer { conn =>
+      // 1005 is reserved and must not appear on the wire (RFC 6455 Section 7.4.1).
+      conn.sendFrame(0x8, Array[Byte](0x03, 0xed.toByte), fin = true)
+    } { port =>
+      val uri = Uri.parse(s"ws://localhost:$port/").assertSuccess
+
+      WebSocketClient
+        .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+          for {
+            outcome <- conn.receive().attempt
+            _ <- Eru.effectTotal {
+              outcome match {
+                case Result.Failure(WebSocketError.ProtocolViolation(message, _)) =>
+                  assert(message.toLowerCase.contains("close code"), message)
+                case other => fail(s"expected an invalid close code to be rejected, got $other")
+              }
+            }
+          } yield ()
+        }
+        .assertSuccess
+    }
+  }
+
+  test("a close reason that is not UTF-8 is rejected") {
+    requireHostileMode()
+    RawWebSocketServer.withServer { conn =>
+      // Close code 1000 with a reason of two invalid UTF-8 bytes.
+      conn.sendFrame(0x8, Array[Byte](0x03, 0xe8.toByte, 0xff.toByte, 0xfe.toByte), fin = true)
+    } { port =>
+      val uri = Uri.parse(s"ws://localhost:$port/").assertSuccess
+
+      WebSocketClient
+        .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+          for {
+            outcome <- conn.receive().attempt
+            _ <- Eru.effectTotal {
+              outcome match {
+                case Result.Failure(WebSocketError.ProtocolViolation(message, _)) =>
+                  assert(message.toLowerCase.contains("utf-8"), message)
+                case other => fail(s"expected an invalid close reason to be rejected, got $other")
+              }
+            }
+          } yield ()
+        }
+        .assertSuccess
+    }
+  }
+
+  test("a masked server frame is rejected") {
+    requireHostileMode()
+    RawWebSocketServer.withServer { conn =>
+      conn.sendMaskedText("hello")
+    } { port =>
+      val uri = Uri.parse(s"ws://localhost:$port/").assertSuccess
+
+      WebSocketClient
+        .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+          for {
+            outcome <- conn.receive().attempt
+            _ <- Eru.effectTotal {
+              outcome match {
+                case Result.Failure(WebSocketError.ProtocolViolation(message, _)) =>
+                  assert(message.toLowerCase.contains("mask"), message)
+                case other => fail(s"expected a masked server frame to be rejected, got $other")
+              }
+            }
+          } yield ()
+        }
+        .assertSuccess
+    }
+  }
 }

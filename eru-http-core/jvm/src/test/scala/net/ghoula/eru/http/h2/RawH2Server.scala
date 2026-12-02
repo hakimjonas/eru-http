@@ -47,12 +47,8 @@ object RawH2Server {
   final class Handle private[RawH2Server] (
     val port: Int,
     val sslContext: SSLContext,
-    private[RawH2Server] val requestSent: CountDownLatch,
     private[RawH2Server] val closeRequested: CountDownLatch
   ) {
-
-    /** Release the server to drain the request and run the script. */
-    def signalRequestSent(): Unit = requestSent.countDown()
 
     /** Ask the server to close the TLS connection. */
     def close(): Unit = closeRequested.countDown()
@@ -85,7 +81,7 @@ object RawH2Server {
       serverSocket.bind(new InetSocketAddress("localhost", 0)): Unit
       val port = serverSocket.socket().getLocalPort
       val sslContext = createSSLContext(keystorePath, password)
-      val handle = new Handle(port, sslContext, new CountDownLatch(1), new CountDownLatch(1))
+      val handle = new Handle(port, sslContext, new CountDownLatch(1))
       @volatile var serverError: Option[Throwable] = None
 
       val serverThread = new Thread(() => {
@@ -103,11 +99,9 @@ object RawH2Server {
           val wire = new WireImpl(serverSsl)
           wire.settings()
 
-          if !handle.requestSent.await(5, TimeUnit.SECONDS) then
-            throw new IllegalStateException("client did not signal its request within 5s")
-
-          // Drain the client's SETTINGS ACK and request HEADERS before the script writes. A close
-          // with unread client data sends RST, which can discard the frames the test just sent.
+          // Wait for the client's request HEADERS (draining the SETTINGS ACK on the way) before
+          // the script writes. A close with unread client data sends RST, which can discard the
+          // frames the test just sent.
           var sawRequest = false
           while !sawRequest do {
             val frame = readFrameBytes(serverSsl)
@@ -127,7 +121,6 @@ object RawH2Server {
       val result =
         try client(handle)
         finally {
-          handle.signalRequestSent()
           handle.close()
           serverThread.join(10000)
           serverSocket.close()

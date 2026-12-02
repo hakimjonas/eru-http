@@ -61,4 +61,26 @@ class CookieJarHostileSpec extends HostileTestBase {
       assert(!stored.exists(_.name == "c1"), "the oldest cookies must be evicted first")
     }
   }
+
+  test("a cookie for an unrelated domain is not stored") {
+    requireHostileMode()
+    val jar = CookieJar.inMemory.assertSuccess
+    val origin = Uri.parse("http://example.com/").assertSuccess
+    val other = Uri.parse("http://other.com/").assertSuccess
+    val cookie = Cookie.parseSetCookie("a=1; Domain=other.com").assertSuccess
+
+    jar.add(origin, cookie).assertSuccess
+    assertEquals(jar.getCookies(origin).assertSuccess, Nil)
+    assertEquals(jar.getCookies(other).assertSuccess, Nil, "the cookie must not be stored for its own domain either")
+  }
+
+  test("a cookie for a public suffix is not stored") {
+    requireHostileMode()
+    val jar = CookieJar.inMemory.assertSuccess
+    val uri = Uri.parse("http://example.com/").assertSuccess
+    val cookie = Cookie.parseSetCookie("b=2; Domain=.com").assertSuccess
+
+    jar.add(uri, cookie).assertSuccess
+    assertEquals(jar.getCookies(uri).assertSuccess, Nil)
+  }
 }

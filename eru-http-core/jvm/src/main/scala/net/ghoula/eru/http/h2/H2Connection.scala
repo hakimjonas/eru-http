@@ -294,43 +294,54 @@ final class H2Connection private (
     *   Eru effect that succeeds if valid
     */
   def applyPeerSettings(entries: List[SettingsEntry]): Eru[H2Error, Unit] = {
-    for {
-      oldSettings <- peerSettingsRef.get
-      oldInitialWindowSize = oldSettings.initialWindowSize
-      _ = h2log(s"applyPeerSettings: entries=$entries, oldInitialWindowSize=$oldInitialWindowSize")
+    val peerSentEnablePush =
+      isClient && entries.exists(_.id == H2Frame.SettingsParam.EnablePush)
 
-      newSettings <- oldSettings.withEntries(entries)
-      _ <- peerSettingsRef.set(newSettings)
+    if peerSentEnablePush then
+      Eru.fail(
+        H2Error.ProtocolViolation(
+          "Server sent SETTINGS_ENABLE_PUSH; RFC 9113 Section 6.5.2 allows only clients to send it",
+          H2ErrorCode.ProtocolError
+        )
+      )
+    else
+      for {
+        oldSettings <- peerSettingsRef.get
+        oldInitialWindowSize = oldSettings.initialWindowSize
+        _ = h2log(s"applyPeerSettings: entries=$entries, oldInitialWindowSize=$oldInitialWindowSize")
 
-      newInitialWindowSize = newSettings.initialWindowSize
-      delta = newInitialWindowSize - oldInitialWindowSize
-      _ = h2log(s"applyPeerSettings: newInitialWindowSize=$newInitialWindowSize, delta=$delta")
-      _ <-
-        if delta != 0 then {
-          streamsRef.get.flatMap { streams =>
-            h2log(s"applyPeerSettings: adjusting ${streams.size} streams by delta=$delta")
-            Eru.foreach(streams.values.toList) { stream =>
-              stream.state.flatMap { state =>
-                h2log(s"  stream ${stream.streamId}: state=$state, isActive=${state.isActive}")
-                if state.isActive then {
-                  stream.sendWindow.flatMap { oldWindow =>
-                    stream.replenishSendWindow(delta).attempt.flatMap {
-                      case Result.Success(newWindow) =>
-                        h2log(s"  stream ${stream.streamId}: window $oldWindow -> $newWindow")
-                        Eru.succeed(())
-                      case Result.Failure(err) =>
-                        h2log(s"  stream ${stream.streamId}: replenish failed: $err")
-                        Eru.succeed(())
+        newSettings <- oldSettings.withEntries(entries)
+        _ <- peerSettingsRef.set(newSettings)
+
+        newInitialWindowSize = newSettings.initialWindowSize
+        delta = newInitialWindowSize - oldInitialWindowSize
+        _ = h2log(s"applyPeerSettings: newInitialWindowSize=$newInitialWindowSize, delta=$delta")
+        _ <-
+          if delta != 0 then {
+            streamsRef.get.flatMap { streams =>
+              h2log(s"applyPeerSettings: adjusting ${streams.size} streams by delta=$delta")
+              Eru.foreach(streams.values.toList) { stream =>
+                stream.state.flatMap { state =>
+                  h2log(s"  stream ${stream.streamId}: state=$state, isActive=${state.isActive}")
+                  if state.isActive then {
+                    stream.sendWindow.flatMap { oldWindow =>
+                      stream.replenishSendWindow(delta).attempt.flatMap {
+                        case Result.Success(newWindow) =>
+                          h2log(s"  stream ${stream.streamId}: window $oldWindow -> $newWindow")
+                          Eru.succeed(())
+                        case Result.Failure(err) =>
+                          h2log(s"  stream ${stream.streamId}: replenish failed: $err")
+                          Eru.succeed(())
+                      }
                     }
+                  } else {
+                    Eru.unit
                   }
-                } else {
-                  Eru.unit
                 }
               }
             }
-          }
-        } else Eru.unit
-    } yield ()
+          } else Eru.unit
+      } yield ()
   }
 
   /** Mark that our SETTINGS have been acknowledged. */
