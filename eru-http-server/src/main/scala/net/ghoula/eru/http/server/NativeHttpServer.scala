@@ -1020,10 +1020,13 @@ private[server] final class NativeHttpServer(
     ctx: SSLContext,
     preRead: Array[Byte]
   ): Eru[HttpError, SSLSocketChannel] = {
-    /* The handshake failure is captured as a value inside the timed effect. Eru's timeout wraps a
-     * failing effect in a defect, which bypasses mapError and the caller's finalizer, leaving the
-     * socket open until the peer times out. Keeping the effect successful preserves the error
-     * channel and the connection cleanup. */
+    /* The handshake failure is captured as a value inside the timed effect. Before eru
+     * 1.0.0-alpha.8 a Throwable failing a timed effect was delivered as a defect, which bypassed
+     * mapError and the caller's finalizer and left the socket open until the peer timed out.
+     * 1.0.0-alpha.8 delivers the raced Throwable through the error channel (#59), so that failure
+     * mode is fixed. The Either capture stays as an explicit boundary: the handshake failure is
+     * classified here, where the exception is in hand, rather than relying on the runtime's
+     * Throwable-to-error-channel rule. */
     val timed = Eru
       .effect[Either[Throwable, SSLSocketChannel]] {
         val tlsConfig = config.tlsConfig.getOrElse(TlsConfig.default)
