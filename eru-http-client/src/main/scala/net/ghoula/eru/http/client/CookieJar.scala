@@ -127,7 +127,7 @@ private[client] final class InMemoryCookieJar(
 
       this.synchronized {
         if bytes <= maxCookieBytes && maxCookiesPerDomain > 0 && maxTotalCookies > 0 then {
-          val replaced = cookies.remove(key) != null
+          val replaced = Option(cookies.remove(key)).isDefined
 
           if !replaced then {
             evictExpired()
