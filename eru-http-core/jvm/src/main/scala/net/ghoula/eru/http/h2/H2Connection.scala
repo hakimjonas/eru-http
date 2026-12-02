@@ -494,7 +494,20 @@ final class H2Connection private (
     *   Eru effect with decoded headers
     */
   def decodeHeaders(buffer: java.nio.ByteBuffer): Eru[HpackError, List[(String, String, Boolean)]] = {
-    hpackDecoder.decode(buffer)
+    hpackDecoder.decode(buffer).flatMap { headers =>
+      // RFC 9113 Section 6.5.2: SETTINGS_MAX_HEADER_LIST_SIZE is the bound we advertised. The
+      // decoder has no bound of its own, so reject an oversized list before returning it.
+      val size = headers.foldLeft(0L) { (total, field) =>
+        total + field._1.length.toLong + field._2.length.toLong + 32L
+      }
+      if size > localSettings.maxHeaderListSize then
+        Eru.fail(
+          HpackError.HeaderError(
+            s"Header list size $size exceeds maxHeaderListSize ${localSettings.maxHeaderListSize}"
+          )
+        )
+      else Eru.succeed(headers)
+    }
   }
 
   /** Get a snapshot of connection state for debugging. */
