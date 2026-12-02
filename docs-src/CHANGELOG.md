@@ -55,6 +55,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **HTTP/1.1 client** — interim 1xx responses are skipped before the final response, capped at 10;
   bytes left in the reader after a response body fail the request instead of desyncing the next
   keep-alive request.
+- **WebSocket client** — a second non-final data frame during a fragmented message is a protocol
+  error instead of restarting assembly and discarding the fragments already received.
+- **Cookie jar** — bounded to 180 cookies per domain, 4096 bytes per cookie, and 3000 cookies
+  total; expired entries are removed first, then the oldest are evicted, and a cookie that does not
+  fit is dropped. `CookieJar.inMemory(...)` accepts explicit bounds.
 
 ## [1.0.0-alpha.2] - 2026-09
 

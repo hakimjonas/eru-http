@@ -44,6 +44,32 @@ class WebSocketClientHostileSpec extends HostileTestBase {
     }
   }
 
+  test("a second non-final data frame mid-fragmentation is a protocol error") {
+    requireHostileMode()
+    RawWebSocketServer.withServer { conn =>
+      conn.sendTextFragment("hello", fin = false)
+      conn.sendTextFragment("world", fin = false)
+      conn.sendContinuation("!", fin = true)
+    } { port =>
+      val uri = Uri.parse(s"ws://localhost:$port/").assertSuccess
+
+      WebSocketClient
+        .scoped(uri, WebSocketClientConfig.default, Headers.empty) { conn =>
+          for {
+            outcome <- conn.receive().attempt
+            _ <- Eru.effectTotal {
+              outcome match {
+                case Result.Failure(WebSocketError.ProtocolViolation(message, _)) =>
+                  assert(message.toLowerCase.contains("continuation"), message)
+                case other => fail(s"expected a protocol error for a second data frame, got $other")
+              }
+            }
+          } yield ()
+        }
+        .assertSuccess
+    }
+  }
+
   test("an inbound frame over maxFrameSize is bounded by maxMessageSize, not maxFrameSize") {
     // maxFrameSize is documented as the outbound fragmentation size (WebSocketClientConfig), so an
     // inbound frame is bounded only by the remaining maxMessageSize budget. An inbound frame cap

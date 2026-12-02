@@ -306,10 +306,28 @@ object WebSocketFrameParser {
           }
 
         case (_, rawPayload) if rawPayload.opcode == WebSocketOpcode.Text =>
-          loop(Some(WebSocketOpcode.Text), rawPayload.data)
+          firstOpcode match {
+            case None => loop(Some(WebSocketOpcode.Text), rawPayload.data)
+            case Some(_) =>
+              Eru.fail(
+                WebSocketError.ProtocolViolation(
+                  "Received non-continuation data frame while expecting continuation",
+                  WebSocketCloseCode.ProtocolError
+                )
+              )
+          }
 
         case (frame: WebSocketFrame.Binary, _) =>
-          loop(Some(WebSocketOpcode.Binary), frame.payload.unsafeArray)
+          firstOpcode match {
+            case None => loop(Some(WebSocketOpcode.Binary), frame.payload.unsafeArray)
+            case Some(_) =>
+              Eru.fail(
+                WebSocketError.ProtocolViolation(
+                  "Received non-continuation data frame while expecting continuation",
+                  WebSocketCloseCode.ProtocolError
+                )
+              )
+          }
 
         case (frame: WebSocketFrame.Continuation, _) =>
           firstOpcode match {
@@ -561,10 +579,28 @@ object WebSocketFrameParser {
           }
 
         case (_, rawPayload) if rawPayload.opcode == WebSocketOpcode.Text =>
-          loop(Some(WebSocketOpcode.Text), rawPayload.data)
+          firstOpcode match {
+            case None => loop(Some(WebSocketOpcode.Text), rawPayload.data)
+            case Some(_) =>
+              Eru.fail(
+                WebSocketError.ProtocolViolation(
+                  "Received non-continuation data frame while expecting continuation",
+                  WebSocketCloseCode.ProtocolError
+                )
+              )
+          }
 
         case (frame: WebSocketFrame.Binary, _) =>
-          loop(Some(WebSocketOpcode.Binary), frame.payload.unsafeArray)
+          firstOpcode match {
+            case None => loop(Some(WebSocketOpcode.Binary), frame.payload.unsafeArray)
+            case Some(_) =>
+              Eru.fail(
+                WebSocketError.ProtocolViolation(
+                  "Received non-continuation data frame while expecting continuation",
+                  WebSocketCloseCode.ProtocolError
+                )
+              )
+          }
 
         case (frame: WebSocketFrame.Continuation, _) =>
           firstOpcode match {

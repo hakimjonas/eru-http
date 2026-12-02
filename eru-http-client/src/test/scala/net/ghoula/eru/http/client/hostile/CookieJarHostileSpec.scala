@@ -54,9 +54,11 @@ class CookieJarHostileSpec extends HostileTestBase {
       val stored = jar.getCookies(uri).assertSuccess
       assertEquals(
         stored.size,
-        cookieCount,
-        "unbounded jar: every distinct (domain, path, name) is retained with no eviction"
+        InMemoryCookieJar.DefaultMaxCookiesPerDomain,
+        "the jar keeps at most 180 cookies per domain"
       )
+      assert(stored.exists(_.name == s"c$cookieCount"), "the newest cookie must be retained")
+      assert(!stored.exists(_.name == "c1"), "the oldest cookies must be evicted first")
     }
   }
 }
