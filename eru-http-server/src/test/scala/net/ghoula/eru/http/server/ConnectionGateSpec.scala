@@ -5,7 +5,12 @@ import munit.FunSuite
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.Socket
+import java.util.logging.Handler
+import java.util.logging.Level
+import java.util.logging.LogRecord
+import java.util.logging.Logger
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 import net.ghoula.eru.*
@@ -73,6 +78,15 @@ class ConnectionGateSpec extends FunSuite {
     val in = new BufferedReader(new InputStreamReader(s.getInputStream))
     Option(in.readLine()).map(_.split(" ", 3)(1).toInt)
   }.toOption.flatten
+
+  /** Collects the records a JUL logger publishes; the logger calls `publish` synchronously. */
+  private final class CapturingHandler extends Handler {
+    private val captured = new java.util.concurrent.ConcurrentLinkedQueue[LogRecord]()
+    override def publish(record: LogRecord): Unit = { captured.add(record); () }
+    override def flush(): Unit = ()
+    override def close(): Unit = ()
+    def records: List[LogRecord] = captured.iterator().asScala.toList
+  }
 
   test("gateWithBound - a timed gate failure is a typed HttpError and the acceptor keeps serving") {
     // The gate's failure shape: the composition gateWithBound uses. gateConnection's mapError makes
@@ -147,5 +161,51 @@ class ConnectionGateSpec extends FunSuite {
         s"a defect escaped the connection gate: $exits"
       )
     } finally server.shutdown.assertSuccess
+  }
+
+  test("gateWithBound - a gate failure logs exactly one warning") {
+    val logger = Logger.getLogger("net.ghoula.eru.http.server.NativeHttpServer")
+    val capture = new CapturingHandler
+    logger.addHandler(capture)
+
+    val config = HttpServerConfig.localhost
+      .withPort(0)
+      .withProxyProtocolMode(ProxyProtocolMode.Required)
+      .copy(acceptorThreads = 1, proxyHandshakeTimeout = 250.millis)
+
+    val server = HttpServer.create(config, handler).assertSuccess
+    val address = server.start.assertSuccess
+
+    try {
+      val stalled = new Socket(address.host, address.port)
+      try {
+        stalled.getOutputStream.write(signature)
+        stalled.getOutputStream.flush()
+        stalled.setSoTimeout(5000)
+        val outcome = Try(stalled.getInputStream.read())
+        assert(
+          outcome.isFailure || outcome.toOption.contains(-1),
+          s"stalled gate socket was not closed by the server: $outcome"
+        )
+      } finally Try(stalled.close()): Unit
+
+      // The gate logs before it closes the socket, so the client observing the close means the
+      // record has been published.
+      val warnings = capture.records.filter { record =>
+        record.getLevel == Level.WARNING && Option(record.getMessage).exists(_.startsWith("Connection gate failed: "))
+      }
+      assertEquals(warnings.size, 1, s"expected exactly one gate warning, got: ${warnings.map(_.getMessage)}")
+      assert(
+        warnings.head.getMessage.startsWith("Connection gate failed: java.util.concurrent.TimeoutException"),
+        warnings.head.getMessage
+      )
+      assert(
+        Option(warnings.head.getThrown).isEmpty,
+        "the throwable must be logged at DEBUG, not WARNING"
+      )
+    } finally {
+      logger.removeHandler(capture)
+      server.shutdown.assertSuccess
+    }
   }
 }

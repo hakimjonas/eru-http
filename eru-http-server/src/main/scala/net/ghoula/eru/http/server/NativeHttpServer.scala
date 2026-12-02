@@ -373,7 +373,20 @@ private[server] final class NativeHttpServer(
         .attempt
         .flatMap {
           case Result.Success(gate) => Eru.succeed(gate)
-          case Result.Failure(_) =>
+          case Result.Failure(error) =>
+            val logger = System.getLogger("net.ghoula.eru.http.server.NativeHttpServer")
+            val detail = error match {
+              case throwable: Throwable =>
+                s"${throwable.getClass.getName}: ${Option(throwable.getMessage).getOrElse(throwable.getClass.getSimpleName)}"
+              case httpError: HttpError =>
+                s"${httpError.getClass.getSimpleName}: ${httpError.message}"
+            }
+            logger.log(System.Logger.Level.WARNING, s"Connection gate failed: $detail")
+            val throwable = error match {
+              case t: Throwable => t
+              case httpError: HttpError => httpError.toException
+            }
+            logger.log(System.Logger.Level.DEBUG, "Connection gate failure detail", throwable)
             Eru.effect {
               try socket.close()
               catch { case _: Exception => () }

@@ -75,4 +75,49 @@ class TlsNamedGroupsSpec extends FunSuite {
       }
     } finally Files.deleteIfExists(keyStorePath): Unit
   }
+
+  test("HttpClient completes a request when client and server share a named group") {
+    val (keyStorePath, password) = TestKeystores.generateSelfSignedKeystore()
+
+    try {
+      val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text("ok")))
+      val serverConfig = HttpServerConfig.localhost
+        .withPort(0)
+        .withTls(
+          TlsConfig(
+            protocols = List(TlsVersion.TLSv1_3),
+            keyStorePath = Some(keyStorePath.toString),
+            keyStorePassword = Some(password),
+            namedGroups = Some(List("secp384r1"))
+          )
+        )
+      val clientConfig = HttpClientConfig.default.copy(
+        tlsConfig = TlsConfig.insecure.copy(
+          protocols = List(TlsVersion.TLSv1_3),
+          namedGroups = Some(List("secp384r1"))
+        )
+      )
+
+      val outcome = HttpServer
+        .scoped(serverConfig)(handler) { server =>
+          for {
+            address <- server.start
+            result <- HttpClient.scoped(clientConfig) { client =>
+              for {
+                uri <- Uri
+                  .parse(s"https://localhost:${address.port}/")
+                  .mapError(error => HttpError.InvalidUri(error))
+                result <- client.send(Request.get(uri)).attempt
+              } yield result
+            }
+          } yield result
+        }
+        .assertSuccess
+
+      outcome match {
+        case Result.Success(response) => assertEquals(response.status, StatusCode.Ok)
+        case Result.Failure(other) => fail(s"the shared named group must complete the request, got $other")
+      }
+    } finally Files.deleteIfExists(keyStorePath): Unit
+  }
 }
