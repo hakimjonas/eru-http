@@ -303,7 +303,7 @@ final class H2ClientConnection private (
     */
   def receiveResponse(
     streamId: Int,
-    maxBodyBytes: Long = Long.MaxValue
+    maxBodyBytes: Long
   ): Eru[H2Error, (List[(String, String)], Option[Array[Byte]])] = {
     Option(completedResponses.remove(streamId)) match {
       case Some((_, Some(body))) if body.length.toLong > maxBodyBytes =>
@@ -352,6 +352,34 @@ final class H2ClientConnection private (
       case _ => Eru.unit
     }
 
+  /** Buffer a completed response for a stream other than the current target.
+    *
+    * The map is bounded by the client's advertised `maxConcurrentStreams`. A peer that completes
+    * more responses than that without the caller consuming them fails the connection instead of
+    * growing the map without limit.
+    */
+  private def storeCompleted(
+    sid: Int,
+    response: (List[(String, String)], Option[Array[Byte]])
+  ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
+    val limit = connection.localSettings.maxConcurrentStreams
+    val exceeded = completedResponses.synchronized {
+      if completedResponses.size >= limit then true
+      else {
+        completedResponses.put(sid, response)
+        false
+      }
+    }
+    if exceeded then
+      Eru.fail(
+        H2Error.ConnectionError(
+          H2ErrorCode.EnhanceYourCalm,
+          Some(s"Completed response buffer exceeded $limit entries")
+        )
+      )
+    else Eru.succeed(None)
+  }
+
   /** Process a frame, handling multiplexing by buffering responses for non-target streams.
     *
     * @return
@@ -375,8 +403,7 @@ final class H2ClientConnection private (
                 if sid == targetStreamId then {
                   Eru.succeed(Some(response))
                 } else {
-                  completedResponses.put(sid, response)
-                  Eru.succeed(None)
+                  storeCompleted(sid, response)
                 }
               } else {
                 pendingHeaders.put(sid, headerList)
@@ -389,32 +416,27 @@ final class H2ClientConnection private (
 
       case data: DataFrame =>
         val sid = data.streamId
-        connection.consumeConnectionReceiveWindow(data.data.length).flatMap { _ =>
-          connection
-            .getStream(sid)
-            .flatMap { maybeStream =>
-              maybeStream match {
-                case Some(stream) => stream.consumeReceiveWindow(data.data.length).map(_ => ())
-                case None => Eru.unit
-              }
-            }
-            .flatMap { _ =>
-              val chunks = Option(pendingBodyChunks.get(sid)).getOrElse {
-                val newChunks = scala.collection.mutable.ArrayBuffer[Array[Byte]]()
-                pendingBodyChunks.put(sid, newChunks)
-                newChunks
-              }
-              chunks += data.data
-
-              connection
-                .getStream(sid)
-                .flatMap { maybeStream =>
-                  maybeStream match {
-                    case Some(stream) => stream.receiveData(data.isEndStream).map(_ => ())
-                    case None => Eru.unit
-                  }
+        // RFC 9113 Section 5.1: DATA on an idle stream is a connection error. A peer-initiated
+        // stream the client never opened must not be able to create buffering state.
+        connection.getStream(sid).flatMap {
+          case None =>
+            Eru.fail(
+              H2Error.ProtocolViolation(
+                s"DATA frame on unknown stream $sid",
+                H2ErrorCode.ProtocolError
+              )
+            )
+          case Some(stream) =>
+            connection.consumeConnectionReceiveWindow(data.data.length).flatMap { _ =>
+              stream.consumeReceiveWindow(data.data.length).flatMap { _ =>
+                val chunks = Option(pendingBodyChunks.get(sid)).getOrElse {
+                  val newChunks = scala.collection.mutable.ArrayBuffer[Array[Byte]]()
+                  pendingBodyChunks.put(sid, newChunks)
+                  newChunks
                 }
-                .flatMap { _ =>
+                chunks += data.data
+
+                stream.receiveData(data.isEndStream).flatMap { _ =>
                   if data.isEndStream then {
                     val totalSize = chunks.map(_.length).sum
                     val body = new Array[Byte](totalSize)
@@ -432,8 +454,7 @@ final class H2ClientConnection private (
                     if sid == targetStreamId then {
                       Eru.succeed(Some(response))
                     } else {
-                      completedResponses.put(sid, response)
-                      Eru.succeed(None)
+                      storeCompleted(sid, response)
                     }
                   } else {
                     val increment = data.data.length
@@ -442,20 +463,13 @@ final class H2ClientConnection private (
                     writeFrame(connWindowUpdate).flatMap { _ =>
                       writeFrame(streamWindowUpdate).flatMap { _ =>
                         connection.replenishConnectionReceiveWindow(increment).flatMap { _ =>
-                          connection
-                            .getStream(sid)
-                            .flatMap { maybeStream =>
-                              maybeStream match {
-                                case Some(stream) => stream.replenishReceiveWindow(increment).map(_ => ())
-                                case None => Eru.unit
-                              }
-                            }
-                            .map(_ => None)
+                          stream.replenishReceiveWindow(increment).map(_ => None)
                         }
                       }
                     }
                   }
                 }
+              }
             }
         }
 

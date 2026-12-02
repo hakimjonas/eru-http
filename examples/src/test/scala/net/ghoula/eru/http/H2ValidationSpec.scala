@@ -85,7 +85,7 @@ class H2ValidationSpec extends FunSuite {
             val (status, _, _) = sendRawH2(testPort) { conn =>
               conn
                 .sendRequest("QUERY", "/search", authority, headers = Nil, body = Some("hello".getBytes("US-ASCII")))
-                .flatMap(id => conn.receiveResponse(id).map((id, _)))
+                .flatMap(id => conn.receiveResponse(id, 8L * 1024 * 1024).map((id, _)))
             }
             assertEquals(status, 400, s"QUERY without Content-Type must be rejected with 400, got $status")
           }
@@ -116,7 +116,7 @@ class H2ValidationSpec extends FunSuite {
             val (status, _, _) = sendRawH2(testPort) { conn =>
               conn
                 .sendRequest("GET", "/x", authority, headers = Nil, body = Some("boom".getBytes("US-ASCII")))
-                .flatMap(id => conn.receiveResponse(id).map((id, _)))
+                .flatMap(id => conn.receiveResponse(id, 8L * 1024 * 1024).map((id, _)))
             }
             assertEquals(status, 400, s"GET with a body must be rejected with 400, got $status")
           }
@@ -153,7 +153,7 @@ class H2ValidationSpec extends FunSuite {
                   headers = List(("content-type", "text/plain")),
                   body = Some("hello".getBytes("US-ASCII"))
                 )
-                .flatMap(id => conn.receiveResponse(id).map((id, _)))
+                .flatMap(id => conn.receiveResponse(id, 8L * 1024 * 1024).map((id, _)))
             }
             assertEquals(status, 200, s"valid QUERY must still work, got $status")
           }
@@ -185,7 +185,7 @@ class H2ValidationSpec extends FunSuite {
             val (status, _, _) = sendRawH2(testPort) { conn =>
               conn
                 .sendRequest("GET", maliciousPath, authority)
-                .flatMap(id => conn.receiveResponse(id).map((id, _)))
+                .flatMap(id => conn.receiveResponse(id, 8L * 1024 * 1024).map((id, _)))
             }
             assertEquals(status, 400, s"control characters in :path must be rejected, got $status")
           }
@@ -216,7 +216,7 @@ class H2ValidationSpec extends FunSuite {
             val (status, _, _) = sendRawH2(testPort) { conn =>
               conn
                 .sendRequest("GET", "/x", authority, scheme = "ftp")
-                .flatMap(id => conn.receiveResponse(id).map((id, _)))
+                .flatMap(id => conn.receiveResponse(id, 8L * 1024 * 1024).map((id, _)))
             }
             assertEquals(status, 400, s"invalid :scheme must be rejected, got $status")
           }

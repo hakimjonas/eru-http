@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel, so `attempt`, `mapError`, and `ensure` observe it; defects have a first-class
   `Eru.defect` path. No API change in this project.
 
+### Fixed
+
+- **HTTP/2 client** — a DATA frame on a stream the client never opened is a connection
+  `PROTOCOL_ERROR` (RFC 9113 Section 5.1); the completed-response buffer is capped at
+  `maxConcurrentStreams`. A hostile server can no longer grow client memory with phantom streams.
+- **Client response caps** — a `Body.Text` or `Body.Binary` installed by a response interceptor is
+  checked against `maxResponseBytes` before decoding.
+
 ## [1.0.0-alpha.2] - 2026-09
 
 Ecosystem findings from the melian work (`ecosystem-findings-from-melian.md`), items 1-8. Adds a

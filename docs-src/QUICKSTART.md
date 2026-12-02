@@ -28,7 +28,7 @@ given runtime: EruRuntime = EruRuntime.create()
 
 A server is a function from `Request[Body]` to `Eru[HttpError, Response[Body]]`. Route by method and path, and build responses with the `Response` constructor or its factories.
 
-```scala mdoc
+```scala mdoc:silent
 import net.ghoula.eru.http.server.*
 
 val handler: RequestHandler = req =>
@@ -74,7 +74,7 @@ val handler: RequestHandler = req =>
 
 `HttpServer.create` builds a server; `start` binds the port and returns the bound address. Port 0 asks the OS for an ephemeral port.
 
-```scala mdoc
+```scala mdoc:silent
 val server: HttpServer = HttpServer.create(HttpServerConfig.localhost.withPort(0), handler).unsafeRunSync()
 val address: ServerAddress = server.start.unsafeRunSync()
 println(s"listening on ${address.host}:${address.port}")
@@ -86,7 +86,7 @@ println(s"listening on ${address.host}:${address.port}")
 
 `HttpClient.scoped { client => ... }` acquires a client, runs the block, and releases the connection pool when the block ends.
 
-```scala mdoc
+```scala mdoc:silent
 import net.ghoula.eru.http.client.*
 
 val request: Eru[HttpError, String] =
@@ -102,7 +102,7 @@ println(request.unsafeRunSync())
 
 `client.send` returns the raw `Response[Bytes]`. `client.execute[Body, String]` decodes the body with a `BodyDecoder`.
 
-```scala mdoc
+```scala mdoc:silent
 val decoded: Eru[HttpError, String] =
   HttpClient.scoped { client =>
     for {
@@ -118,7 +118,7 @@ println(decoded.unsafeRunSync())
 
 Keep the `HttpServer` value when you need to shut it down manually. `shutdown` stops accepting connections, closes client sockets, and interrupts in-flight handlers, awaiting their cleanup bounded by `gracefulShutdownTimeout`.
 
-```scala mdoc
+```scala mdoc:silent
 val lifecycle: Eru[HttpError, Unit] =
   HttpServer.create(HttpServerConfig.localhost.withPort(0), handler).flatMap { server =>
     for {
@@ -136,7 +136,7 @@ lifecycle.unsafeRunSync()
 
 Middleware wraps a handler. Composition runs left to right, outermost first.
 
-```scala mdoc
+```scala mdoc:silent
 val app: RequestHandler =
   Middleware
     .logging(println)
@@ -175,7 +175,7 @@ val _: Request[Body] = queryRequest.validate.unsafeRunSync()
 
 A resource can advertise the query media types it accepts with the `Accept-Query` response field, and the client can discover them with one OPTIONS probe:
 
-```scala mdoc
+```scala mdoc:silent
 val discoveryHandler: RequestHandler = req =>
   req.method match {
     case Method.OPTIONS =>

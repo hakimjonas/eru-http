@@ -51,8 +51,9 @@ What the default does not cover:
 - As of 2026-11-30, no published result breaks RSA-2048, ECDLP, ML-KEM, or ML-DSA. The 2026
   AI-assisted results target RSA-1024 and proposals outside the NIST set (HAWK, LOCKER, ROLLO,
   SBC-VOLE).
-- Named-group control is not exposed yet. `SSLSocketChannel` uses the JVM default group list;
-  exposing the list is tracked for the next increment.
+- Named-group control is exposed through `TlsConfig.namedGroups` and honoured by
+  `HttpServerConfig`, `HttpClientConfig`, and `WebSocketClientConfig`; an unknown name throws at
+  connection setup. When the field is unset, the JVM default group list applies.
 
 ---
 
@@ -219,8 +220,9 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
-- A trusted response interceptor can install an in-memory body that bypasses the materialization
-  cap; a compressed stream it installs is output-capped but not raw-capped.
+- A trusted response interceptor can install a `Body.Stream`; it is bounded by
+  `maxResponseBytes` when collected, but the decompression output cap is not re-applied to an
+  installed stream.
 
 ---
 
