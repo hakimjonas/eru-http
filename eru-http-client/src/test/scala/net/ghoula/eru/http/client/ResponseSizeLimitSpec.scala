@@ -103,4 +103,44 @@ class ResponseSizeLimitSpec extends FunSuite {
       case other => fail(s"expected a network error, got $other")
     }
   }
+
+  test("Client - an oversized interceptor body over maxResponseBytes fails") {
+    val oversized = Body.Text("x" * (128 * 1024))
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text("ok")))
+    val config = HttpClientConfig.default
+      .withAutomaticDecompression(false)
+      .withMaxResponseBytes(64L * 1024)
+    val interceptor: ResponseInterceptor = response => Eru.succeed(response.copy(body = oversized))
+
+    val (sendOutcome, executeOutcome) = HttpServer
+      .scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
+        for {
+          address <- server.start
+          outcomes <- HttpClient.scoped(config) { client =>
+            for {
+              uri <- Uri
+                .parse(s"http://localhost:${address.port}/")
+                .mapError(error => HttpError.InvalidUri(error))
+              sendOutcome <- client.withResponseInterceptor(interceptor).send(Request.get(uri)).attempt
+              executeOutcome <- client
+                .withResponseInterceptor(interceptor)
+                .execute[Body, String](Request.get(uri))
+                .attempt
+            } yield (sendOutcome, executeOutcome)
+          }
+        } yield outcomes
+      }
+      .assertSuccess
+
+    def assertOversized[A](label: String, outcome: Result[HttpError, A]): Unit =
+      outcome match {
+        case Result.Failure(HttpError.NetworkError(message, _)) =>
+          assert(message.contains("maxResponseBytes"), s"$label: $message")
+          assert(message.contains("65536"), s"$label: $message")
+        case other => fail(s"$label: expected a maxResponseBytes failure, got $other")
+      }
+
+    assertOversized("send", sendOutcome)
+    assertOversized("execute", executeOutcome)
+  }
 }

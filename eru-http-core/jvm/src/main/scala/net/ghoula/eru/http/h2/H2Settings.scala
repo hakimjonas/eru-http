@@ -25,6 +25,10 @@ final case class H2Settings private (
   maxHeaderListSize: Int
 ) {
 
+  /** Return a copy with `SETTINGS_ENABLE_PUSH` set. Used by the client to advertise push disabled.
+    */
+  private[h2] def withEnablePush(enabled: Boolean): H2Settings = copy(enablePush = enabled)
+
   /** Apply a sequence of SETTINGS entries received from the peer. Returns a new, updated
     * `H2Settings` or fails with a typed `H2Error` on the first invalid entry. Pure — does not
     * mutate this instance.

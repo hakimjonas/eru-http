@@ -85,6 +85,23 @@ class TlsNamedGroupsSpec extends FunSuite {
     } finally Files.deleteIfExists(keyStorePath): Unit
   }
 
+  test("HttpServer completes a handshake when server and client share a named group") {
+    val (keyStorePath, password) = TestKeystores.generateSelfSignedKeystore()
+
+    try {
+      val outcome = HttpServer
+        .scoped(serverConfig(keyStorePath, password, List("x25519")))(handler) { server =>
+          for {
+            address <- server.start
+            result <- Eru.succeed(attemptHandshake(address.port, Some(List("x25519"))))
+          } yield result
+        }
+        .assertSuccess
+
+      assertEquals(outcome, Right(()))
+    } finally Files.deleteIfExists(keyStorePath): Unit
+  }
+
   test("a bad named group does not kill the acceptor") {
     val (keyStorePath, password) = TestKeystores.generateSelfSignedKeystore()
 

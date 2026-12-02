@@ -117,7 +117,7 @@ ThisBuild / Test / javaOptions ++=
   Option(System.getProperty("hostile")).map(v => s"-Dhostile=$v").toList
 
 /* Eru dependency version (published to Maven Central). */
-val eruVersion = "1.0.0-alpha.5"
+val eruVersion = "1.0.0-alpha.8"
 
 /* Custom clean task. */
 lazy val cleanAll = taskKey[Unit]("Clean all target directories including all subprojects")

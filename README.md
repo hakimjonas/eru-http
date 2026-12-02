@@ -45,7 +45,6 @@ val handler: RequestHandler = req =>
       body = Body.text(s"hello from ${req.uri.path}")
     )
   )
-// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x000000003850c4f0@4333e024
 
 val program: Eru[HttpError, Unit] =
   HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
@@ -55,22 +54,8 @@ val program: Eru[HttpError, Unit] =
       response <- HttpClient.scoped { client => client.send(Request.get(uri)) }
     } yield println(s"${response.status.value} ${response.body.asString(Charset.UTF8)}")
   }
-// program: Eru[HttpError, Unit] = Chain(
-//   source = MapError(
-//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x000000003844d628@2752c0ce),
-//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x000000003844d8f0@925b227
-//   ),
-//   cont = Compose(
-//     first = Step(
-//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x000000003844dee8@7552373f,
-//       next = End()
-//     ),
-//     g = net.ghoula.eru.Eru$$Lambda/0x00000000384960c8@669475b
-//   )
-// )
 
 program.unsafeRunSync()
-// 200 hello from /greeting
 ```
 
 ## Design

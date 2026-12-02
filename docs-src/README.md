@@ -28,7 +28,7 @@ eru-http builds against Scala @SCALA_VERSION@.
 
 The following program starts a server on an ephemeral port, sends it a request with the client, and prints the response. This sample is compiled and executed by mdoc against the published API, so it reflects the current signatures.
 
-```scala mdoc
+```scala mdoc:silent
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
 import net.ghoula.eru.http.client.*

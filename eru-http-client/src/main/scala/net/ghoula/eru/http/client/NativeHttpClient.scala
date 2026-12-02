@@ -50,6 +50,14 @@ private[client] final class NativeHttpClient(
         resp.flatMap(interceptor)
       }
 
+      _ <- interceptedResponse.body match {
+        case t: Body.Text if t.bytes.length > config.maxResponseBytes =>
+          Eru.fail(bodyTooLarge("maxResponseBytes", config.maxResponseBytes, t.bytes.length))
+        case Body.Binary(b, _) if b.length > config.maxResponseBytes =>
+          Eru.fail(bodyTooLarge("maxResponseBytes", config.maxResponseBytes, b.length))
+        case _ => Eru.unit
+      }
+
       decoded <- decoder.decode(interceptedResponse.body).mapError(HttpError.BodyDecodeError.apply)
 
     } yield interceptedResponse.copy(body = decoded)
@@ -93,8 +101,7 @@ private[client] final class NativeHttpClient(
       responseBytes <- convertBodyToBytes(
         interceptedResponse,
         config.maxResponseBytes,
-        "maxResponseBytes",
-        enforceMaterialized = false
+        "maxResponseBytes"
       )
     } yield responseBytes
 
@@ -721,13 +728,13 @@ private[client] final class NativeHttpClient(
   /** Convert response body to Bytes, enforcing the materialization cap.
     *
     * With automatic decompression enabled, the post-decompression limit applies; otherwise the raw
-    * limit applies. Streams are accumulated with the check on each chunk, before the append.
+    * limit applies. The check also covers an in-memory body installed by a response interceptor.
+    * Streams are accumulated with the check on each chunk, before the append.
     */
   private def convertBodyToBytes(
     response: Response[Body],
     limit: Long,
-    key: String,
-    enforceMaterialized: Boolean = true
+    key: String
   ): Eru[HttpError, Response[Bytes]] = {
 
     def checked(bytes: Bytes): Eru[HttpError, Response[Bytes]] =
@@ -738,9 +745,9 @@ private[client] final class NativeHttpClient(
       case Body.Empty =>
         Eru.succeed(response.copy(body = Bytes.empty))
       case t: Body.Text =>
-        if enforceMaterialized then checked(t.bytes) else Eru.succeed(response.copy(body = t.bytes))
+        checked(t.bytes)
       case Body.Binary(b, _) =>
-        if enforceMaterialized then checked(b) else Eru.succeed(response.copy(body = b))
+        checked(b)
       case Body.Stream(chunks, _, _) =>
         chunks
           .flatMap(stream => collectBounded(stream, limit, key))

@@ -5,8 +5,8 @@ import munit.FunSuite
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 
-import net.ghoula.eru.EruRuntime
 import net.ghoula.eru.http.TestHelpers.*
+import net.ghoula.eru.{EruRuntime, Result}
 
 /** Tests for HTTP/2 client connection. */
 class H2ClientConnectionSpec extends FunSuite {
@@ -74,6 +74,53 @@ class H2ClientConnectionSpec extends FunSuite {
     val conn = H2ClientConnection(channel, settings).assertSuccess
 
     assertEquals(conn.connection.localSettings.maxConcurrentStreams, 50)
+  }
+
+  test("H2ClientConnection advertises ENABLE_PUSH=0") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel, H2Settings.default).assertSuccess
+
+    assertEquals(conn.connection.localSettings.enablePush, false)
+
+    conn.sendConnectionPreface().assertSuccess
+    val written = channel.getWrittenData
+    val settingsBuffer = ByteBuffer.wrap(written.drop(H2Frame.ConnectionPreface.length))
+    H2FrameCodec.parseFrame(settingsBuffer).assertSuccess match {
+      case settings: SettingsFrame =>
+        assert(
+          settings.settings.contains(SettingsEntry(H2Frame.SettingsParam.EnablePush, 0)),
+          s"SETTINGS must carry ENABLE_PUSH=0, got ${settings.settings}"
+        )
+      case other => fail(s"expected a SETTINGS frame, got ${other.getClass.getSimpleName}")
+    }
+  }
+
+  test("completed responses beyond maxConcurrentStreams fail the connection") {
+    val channel = new MockChannel()
+    val settings = H2Settings.client(maxConcurrentStreams = 1).assertSuccess
+    val conn = H2ClientConnection(channel, settings).assertSuccess
+
+    // Reserve streams 1 (target), 3, and 5 so the peer's responses target streams the client owns.
+    conn.sendRequest("GET", "/", "localhost").assertSuccess
+    conn.sendRequest("GET", "/", "localhost").assertSuccess
+    conn.sendRequest("GET", "/", "localhost").assertSuccess
+
+    // HPACK static-table index 8 is `:status: 200`.
+    val status200 = Array(0x88.toByte)
+    val encoded = List(3, 5)
+      .map(sid => H2FrameCodec.headersFrame(sid, status200, endStream = true, endHeaders = true))
+      .map(H2FrameCodec.encode)
+    val buffer = ByteBuffer.allocate(encoded.map(_.remaining).sum)
+    encoded.foreach(buffer.put)
+    buffer.flip()
+    val data = new Array[Byte](buffer.remaining)
+    buffer.get(data)
+    channel.setReadData(data)
+
+    conn.receiveResponse(1, 1024).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ConnectionError(H2ErrorCode.EnhanceYourCalm, _)) => ()
+      case other => fail(s"expected the completed-response bound to fail the connection, got: $other")
+    }
   }
 
   // ============================================================================

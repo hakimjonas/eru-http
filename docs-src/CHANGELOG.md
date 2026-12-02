@@ -35,6 +35,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   application code.
 - **Dependency** — `eru-core`/`eru-runtime` moved to 1.0.0-alpha.2 (license-metadata-only
   upstream release; no API change).
+- **eru runtime** — updated to 1.0.0-alpha.8. A raced `Throwable` now fails through the error
+  channel, so `attempt`, `mapError`, and `ensure` observe it; defects have a first-class
+  `Eru.defect` path. No API change in this project.
+
+### Fixed
+
+- **HTTP/2 client** — a DATA frame on a stream the client never opened, a PUSH_PROMISE, or a
+  HEADERS frame on a peer-initiated stream is a connection `PROTOCOL_ERROR` (RFC 9113 Sections
+  5.1, 6.6, 8.4). The client advertises `ENABLE_PUSH=0` and caps the completed-response buffer at
+  `maxConcurrentStreams`; a hostile server can no longer grow client memory with phantom or
+  pushed streams.
+- **Client response caps** — a `Body.Text` or `Body.Binary` installed by a response interceptor is
+  checked against `maxResponseBytes` before decoding.
 
 ## [1.0.0-alpha.2] - 2026-09
 

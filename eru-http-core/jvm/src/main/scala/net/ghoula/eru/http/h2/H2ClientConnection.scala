@@ -14,6 +14,9 @@ import net.ghoula.eru.*
   *   - HPACK encoding/decoding
   *   - Flow control
   *
+  * Server push is disabled: the client advertises `ENABLE_PUSH=0`, rejects PUSH_PROMISE, and
+  * rejects HEADERS on a peer-initiated stream as connection errors.
+  *
   * Uses Eru's effect-based Ref for all state management, ensuring thread-safe and fiber-safe
   * concurrent access without mutable variables.
   *
@@ -303,7 +306,7 @@ final class H2ClientConnection private (
     */
   def receiveResponse(
     streamId: Int,
-    maxBodyBytes: Long = Long.MaxValue
+    maxBodyBytes: Long
   ): Eru[H2Error, (List[(String, String)], Option[Array[Byte]])] = {
     Option(completedResponses.remove(streamId)) match {
       case Some((_, Some(body))) if body.length.toLong > maxBodyBytes =>
@@ -352,6 +355,34 @@ final class H2ClientConnection private (
       case _ => Eru.unit
     }
 
+  /** Buffer a completed response for a stream other than the current target.
+    *
+    * The map is bounded by the client's advertised `maxConcurrentStreams`. A peer that completes
+    * more responses than that without the caller consuming them fails the connection instead of
+    * growing the map without limit.
+    */
+  private def storeCompleted(
+    sid: Int,
+    response: (List[(String, String)], Option[Array[Byte]])
+  ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
+    val limit = connection.localSettings.maxConcurrentStreams
+    val exceeded = completedResponses.synchronized {
+      if completedResponses.size >= limit then true
+      else {
+        completedResponses.put(sid, response)
+        false
+      }
+    }
+    if exceeded then
+      Eru.fail(
+        H2Error.ConnectionError(
+          H2ErrorCode.EnhanceYourCalm,
+          Some(s"Completed response buffer exceeded $limit entries")
+        )
+      )
+    else Eru.succeed(None)
+  }
+
   /** Process a frame, handling multiplexing by buffering responses for non-target streams.
     *
     * @return
@@ -362,6 +393,17 @@ final class H2ClientConnection private (
     targetStreamId: Int
   ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
     frame match {
+      case headers: HeadersFrame if headers.streamId % 2 == 0 =>
+        // A server can only open a stream with PUSH_PROMISE (RFC 9113 Section 8.4), and this
+        // client disables push. An even stream ID is peer-initiated, so reject before decoding or
+        // registering it.
+        Eru.fail(
+          H2Error.ProtocolViolation(
+            s"HEADERS on peer-initiated stream ${headers.streamId}; the client disables push",
+            H2ErrorCode.ProtocolError
+          )
+        )
+
       case headers: HeadersFrame =>
         val sid = headers.streamId
         val buffer = ByteBuffer.wrap(headers.headerBlock)
@@ -375,8 +417,7 @@ final class H2ClientConnection private (
                 if sid == targetStreamId then {
                   Eru.succeed(Some(response))
                 } else {
-                  completedResponses.put(sid, response)
-                  Eru.succeed(None)
+                  storeCompleted(sid, response)
                 }
               } else {
                 pendingHeaders.put(sid, headerList)
@@ -389,32 +430,27 @@ final class H2ClientConnection private (
 
       case data: DataFrame =>
         val sid = data.streamId
-        connection.consumeConnectionReceiveWindow(data.data.length).flatMap { _ =>
-          connection
-            .getStream(sid)
-            .flatMap { maybeStream =>
-              maybeStream match {
-                case Some(stream) => stream.consumeReceiveWindow(data.data.length).map(_ => ())
-                case None => Eru.unit
-              }
-            }
-            .flatMap { _ =>
-              val chunks = Option(pendingBodyChunks.get(sid)).getOrElse {
-                val newChunks = scala.collection.mutable.ArrayBuffer[Array[Byte]]()
-                pendingBodyChunks.put(sid, newChunks)
-                newChunks
-              }
-              chunks += data.data
-
-              connection
-                .getStream(sid)
-                .flatMap { maybeStream =>
-                  maybeStream match {
-                    case Some(stream) => stream.receiveData(data.isEndStream).map(_ => ())
-                    case None => Eru.unit
-                  }
+        // RFC 9113 Section 5.1: DATA on an idle stream is a connection error. A peer-initiated
+        // stream the client never opened must not be able to create buffering state.
+        connection.getStream(sid).flatMap {
+          case None =>
+            Eru.fail(
+              H2Error.ProtocolViolation(
+                s"DATA frame on unknown stream $sid",
+                H2ErrorCode.ProtocolError
+              )
+            )
+          case Some(stream) =>
+            connection.consumeConnectionReceiveWindow(data.data.length).flatMap { _ =>
+              stream.consumeReceiveWindow(data.data.length).flatMap { _ =>
+                val chunks = Option(pendingBodyChunks.get(sid)).getOrElse {
+                  val newChunks = scala.collection.mutable.ArrayBuffer[Array[Byte]]()
+                  pendingBodyChunks.put(sid, newChunks)
+                  newChunks
                 }
-                .flatMap { _ =>
+                chunks += data.data
+
+                stream.receiveData(data.isEndStream).flatMap { _ =>
                   if data.isEndStream then {
                     val totalSize = chunks.map(_.length).sum
                     val body = new Array[Byte](totalSize)
@@ -432,8 +468,7 @@ final class H2ClientConnection private (
                     if sid == targetStreamId then {
                       Eru.succeed(Some(response))
                     } else {
-                      completedResponses.put(sid, response)
-                      Eru.succeed(None)
+                      storeCompleted(sid, response)
                     }
                   } else {
                     val increment = data.data.length
@@ -442,20 +477,13 @@ final class H2ClientConnection private (
                     writeFrame(connWindowUpdate).flatMap { _ =>
                       writeFrame(streamWindowUpdate).flatMap { _ =>
                         connection.replenishConnectionReceiveWindow(increment).flatMap { _ =>
-                          connection
-                            .getStream(sid)
-                            .flatMap { maybeStream =>
-                              maybeStream match {
-                                case Some(stream) => stream.replenishReceiveWindow(increment).map(_ => ())
-                                case None => Eru.unit
-                              }
-                            }
-                            .map(_ => None)
+                          stream.replenishReceiveWindow(increment).map(_ => None)
                         }
                       }
                     }
                   }
                 }
+              }
             }
         }
 
@@ -513,6 +541,16 @@ final class H2ClientConnection private (
         pendingBodySizes.remove(rst.streamId)
         Eru.succeed(None)
 
+      case push: PushPromiseFrame =>
+        // Push is disabled in the client's local settings; a PUSH_PROMISE is a connection error
+        // (RFC 9113 Section 6.6).
+        Eru.fail(
+          H2Error.ProtocolViolation(
+            s"PUSH_PROMISE on stream ${push.streamId} while push is disabled",
+            H2ErrorCode.ProtocolError
+          )
+        )
+
       case _ =>
         Eru.succeed(None)
     }
@@ -537,20 +575,25 @@ final class H2ClientConnection private (
 
 object H2ClientConnection {
 
+  /** Client defaults. Push is disabled because this client has no use for it and rejects every push
+    * frame; advertising ENABLE_PUSH=0 is the other half of that contract.
+    */
+  private val defaultLocalSettings: H2Settings = H2Settings.default.withEnablePush(false)
+
   /** Create a new HTTP/2 client connection.
     *
     * @param channel
     *   the underlying channel (should be TLS-wrapped for h2, raw for h2c)
     * @param localSettings
-    *   settings to send to server
+    *   settings to send to server; ENABLE_PUSH is forced to 0
     * @return
     *   Eru effect with a new H2ClientConnection
     */
   def apply(
     channel: WritableByteChannel & ReadableByteChannel,
-    localSettings: H2Settings = H2Settings.default
+    localSettings: H2Settings = defaultLocalSettings
   )(using EruRuntime): Eru[Nothing, H2ClientConnection] = {
-    H2Connection.client(localSettings).map { connection =>
+    H2Connection.client(localSettings.withEnablePush(false)).map { connection =>
       new H2ClientConnection(channel, connection)
     }
   }
@@ -562,13 +605,13 @@ object H2ClientConnection {
     * @param channel
     *   the underlying channel
     * @param localSettings
-    *   settings to send to server
+    *   settings to send to server; ENABLE_PUSH is forced to 0
     * @return
     *   Eru effect with the initialized connection
     */
   def connect(
     channel: WritableByteChannel & ReadableByteChannel,
-    localSettings: H2Settings = H2Settings.default
+    localSettings: H2Settings = defaultLocalSettings
   )(using EruRuntime): Eru[H2Error, H2ClientConnection] = {
     apply(channel, localSettings).flatMap { conn =>
       conn.sendConnectionPreface().flatMap { _ =>
