@@ -115,7 +115,8 @@ does not decode.
 | Frame-size bounds enforced at read time | Enforced | (automatic, from peer settings) | `H2ServerConnectionSpec` | RFC 9113 §4.2 |
 | Pseudo-header validation (required + uniqueness + position) | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.3 |
 | Connection-specific headers in H2 rejected | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.2.2 |
-| Client PUSH_PROMISE rejected | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.4 |
+| Server rejects client PUSH_PROMISE | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.4 |
+| Client advertises ENABLE_PUSH=0; PUSH_PROMISE and peer-initiated HEADERS are connection errors | Enforced | (automatic) | `H2PhantomDataSpec` | RFC 9113 §§6.6, 8.4 |
 | Content-Length vs DATA mismatch → RST_STREAM | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.1.1 |
 
 ---

@@ -76,6 +76,25 @@ class H2ClientConnectionSpec extends FunSuite {
     assertEquals(conn.connection.localSettings.maxConcurrentStreams, 50)
   }
 
+  test("H2ClientConnection advertises ENABLE_PUSH=0") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel, H2Settings.default).assertSuccess
+
+    assertEquals(conn.connection.localSettings.enablePush, false)
+
+    conn.sendConnectionPreface().assertSuccess
+    val written = channel.getWrittenData
+    val settingsBuffer = ByteBuffer.wrap(written.drop(H2Frame.ConnectionPreface.length))
+    H2FrameCodec.parseFrame(settingsBuffer).assertSuccess match {
+      case settings: SettingsFrame =>
+        assert(
+          settings.settings.contains(SettingsEntry(H2Frame.SettingsParam.EnablePush, 0)),
+          s"SETTINGS must carry ENABLE_PUSH=0, got ${settings.settings}"
+        )
+      case other => fail(s"expected a SETTINGS frame, got ${other.getClass.getSimpleName}")
+    }
+  }
+
   test("completed responses beyond maxConcurrentStreams fail the connection") {
     val channel = new MockChannel()
     val settings = H2Settings.client(maxConcurrentStreams = 1).assertSuccess

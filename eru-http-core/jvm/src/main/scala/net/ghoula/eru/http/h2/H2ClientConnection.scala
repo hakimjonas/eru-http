@@ -14,6 +14,9 @@ import net.ghoula.eru.*
   *   - HPACK encoding/decoding
   *   - Flow control
   *
+  * Server push is disabled: the client advertises `ENABLE_PUSH=0`, rejects PUSH_PROMISE, and
+  * rejects HEADERS on a peer-initiated stream as connection errors.
+  *
   * Uses Eru's effect-based Ref for all state management, ensuring thread-safe and fiber-safe
   * concurrent access without mutable variables.
   *
@@ -390,6 +393,17 @@ final class H2ClientConnection private (
     targetStreamId: Int
   ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
     frame match {
+      case headers: HeadersFrame if headers.streamId % 2 == 0 =>
+        // A server can only open a stream with PUSH_PROMISE (RFC 9113 Section 8.4), and this
+        // client disables push. An even stream ID is peer-initiated, so reject before decoding or
+        // registering it.
+        Eru.fail(
+          H2Error.ProtocolViolation(
+            s"HEADERS on peer-initiated stream ${headers.streamId}; the client disables push",
+            H2ErrorCode.ProtocolError
+          )
+        )
+
       case headers: HeadersFrame =>
         val sid = headers.streamId
         val buffer = ByteBuffer.wrap(headers.headerBlock)
@@ -527,6 +541,16 @@ final class H2ClientConnection private (
         pendingBodySizes.remove(rst.streamId)
         Eru.succeed(None)
 
+      case push: PushPromiseFrame =>
+        // Push is disabled in the client's local settings; a PUSH_PROMISE is a connection error
+        // (RFC 9113 Section 6.6).
+        Eru.fail(
+          H2Error.ProtocolViolation(
+            s"PUSH_PROMISE on stream ${push.streamId} while push is disabled",
+            H2ErrorCode.ProtocolError
+          )
+        )
+
       case _ =>
         Eru.succeed(None)
     }
@@ -551,20 +575,25 @@ final class H2ClientConnection private (
 
 object H2ClientConnection {
 
+  /** Client defaults. Push is disabled because this client has no use for it and rejects every push
+    * frame; advertising ENABLE_PUSH=0 is the other half of that contract.
+    */
+  private val defaultLocalSettings: H2Settings = H2Settings.default.withEnablePush(false)
+
   /** Create a new HTTP/2 client connection.
     *
     * @param channel
     *   the underlying channel (should be TLS-wrapped for h2, raw for h2c)
     * @param localSettings
-    *   settings to send to server
+    *   settings to send to server; ENABLE_PUSH is forced to 0
     * @return
     *   Eru effect with a new H2ClientConnection
     */
   def apply(
     channel: WritableByteChannel & ReadableByteChannel,
-    localSettings: H2Settings = H2Settings.default
+    localSettings: H2Settings = defaultLocalSettings
   )(using EruRuntime): Eru[Nothing, H2ClientConnection] = {
-    H2Connection.client(localSettings).map { connection =>
+    H2Connection.client(localSettings.withEnablePush(false)).map { connection =>
       new H2ClientConnection(channel, connection)
     }
   }
@@ -576,13 +605,13 @@ object H2ClientConnection {
     * @param channel
     *   the underlying channel
     * @param localSettings
-    *   settings to send to server
+    *   settings to send to server; ENABLE_PUSH is forced to 0
     * @return
     *   Eru effect with the initialized connection
     */
   def connect(
     channel: WritableByteChannel & ReadableByteChannel,
-    localSettings: H2Settings = H2Settings.default
+    localSettings: H2Settings = defaultLocalSettings
   )(using EruRuntime): Eru[H2Error, H2ClientConnection] = {
     apply(channel, localSettings).flatMap { conn =>
       conn.sendConnectionPreface().flatMap { _ =>
