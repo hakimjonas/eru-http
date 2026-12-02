@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body; a server `SETTINGS_ENABLE_PUSH`, an unknown pseudo-header, a pseudo-header after a regular
   field, a duplicate `:status`, or an uppercase field name is a connection error; a zero
   `WINDOW_UPDATE` increment is rejected.
+- **HTTP/1.1 transfer coding** — a response carrying both `Transfer-Encoding` and `Content-Length`,
+  or a transfer coding other than `chunked`, is rejected with a protocol error instead of trusting
+  the ambiguous framing (RFC 9112 Section 6.1).
+- **Cookie jar** — common two-level public suffixes such as `co.uk` and `com.au` are rejected; the
+  full Public Suffix List is not bundled and the residual is recorded in `SECURITY.md`.
 
 ## [1.0.0-alpha.2] - 2026-09
 

@@ -125,7 +125,9 @@ private[client] final class InMemoryCookieJar(
       val host = uri.host.getOrElse("")
       val domainAllowed = cookie.domain.forall { domain =>
         val bare = domain.stripPrefix(".").toLowerCase
-        bare.contains(".") && (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
+        bare.contains(".") &&
+        !InMemoryCookieJar.PublicSuffixes.contains(bare) &&
+        (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
       }
 
       val bytes = normalizedCookie.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length +
@@ -251,6 +253,34 @@ private[client] object InMemoryCookieJar {
   val DefaultMaxTotalCookies = 3000
 
   final case class Stored(cookie: Cookie, sequence: Long)
+
+  /** Common two-level public suffixes. This is not the full Public Suffix List; an unlisted suffix
+    * can still be set, which is recorded as a documented gap in SECURITY.md.
+    */
+  val PublicSuffixes: Set[String] = Set(
+    "co.uk",
+    "org.uk",
+    "ac.uk",
+    "gov.uk",
+    "com.au",
+    "net.au",
+    "org.au",
+    "co.nz",
+    "co.jp",
+    "ne.jp",
+    "or.jp",
+    "com.br",
+    "com.cn",
+    "co.in",
+    "co.za",
+    "com.mx",
+    "com.tr",
+    "co.kr",
+    "com.sg",
+    "com.tw",
+    "com.hk",
+    "com.my"
+  )
 }
 
 /** Key for storing cookies in the jar.
