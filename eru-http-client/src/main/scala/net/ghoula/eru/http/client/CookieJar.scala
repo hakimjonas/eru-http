@@ -65,7 +65,8 @@ trait CookieJar {
 
 object CookieJar {
 
-  /** Creates an in-memory cookie jar.
+  /** Creates an in-memory cookie jar with the default bounds (180 cookies per domain, 4096 bytes
+    * per cookie, 3000 cookies total).
     *
     * This implementation stores cookies in memory and is thread-safe for concurrent access using
     * ConcurrentHashMap.
@@ -74,16 +75,42 @@ object CookieJar {
     *   A new in-memory cookie jar
     */
   def inMemory: Eru[HttpError, CookieJar] =
-    Eru.succeed(new InMemoryCookieJar)
+    Eru.succeed(new InMemoryCookieJar())
+
+  /** Creates an in-memory cookie jar with explicit bounds.
+    *
+    * @param maxCookiesPerDomain
+    *   cookies retained per domain; the oldest is evicted first
+    * @param maxCookieBytes
+    *   maximum name plus value bytes for one cookie; larger cookies are dropped
+    * @param maxTotalCookies
+    *   cookies retained across all domains; the oldest is evicted first
+    */
+  def inMemory(
+    maxCookiesPerDomain: Int,
+    maxCookieBytes: Int,
+    maxTotalCookies: Int
+  ): Eru[HttpError, CookieJar] =
+    Eru.succeed(new InMemoryCookieJar(maxCookiesPerDomain, maxCookieBytes, maxTotalCookies))
 }
 
 /** In-memory implementation of CookieJar using ConcurrentHashMap for thread safety.
   *
   * Cookies are stored in a map keyed by (domain, path, name) to allow efficient lookup and removal.
+  * The jar is bounded: a new cookie is admitted only after expired entries are removed and, if
+  * needed, the oldest entries in its domain and then the oldest entries overall are evicted. A
+  * cookie that still does not fit is dropped.
   */
-private[client] final class InMemoryCookieJar extends CookieJar {
+private[client] final class InMemoryCookieJar(
+  maxCookiesPerDomain: Int = InMemoryCookieJar.DefaultMaxCookiesPerDomain,
+  maxCookieBytes: Int = InMemoryCookieJar.DefaultMaxCookieBytes,
+  maxTotalCookies: Int = InMemoryCookieJar.DefaultMaxTotalCookies
+) extends CookieJar {
 
-  private val cookies = new ConcurrentHashMap[CookieKey, Cookie]()
+  import InMemoryCookieJar.Stored
+
+  private val cookies = new ConcurrentHashMap[CookieKey, Stored]()
+  private val sequence = new java.util.concurrent.atomic.AtomicLong(0L)
 
   override def add(uri: Uri, cookie: Cookie): Eru[HttpError, Unit] = {
     Eru.effectTotal {
@@ -94,7 +121,32 @@ private[client] final class InMemoryCookieJar extends CookieJar {
         path = Some(effectivePath)
       )
       val key = CookieKey(effectiveDomain, effectivePath, cookie.name)
-      cookies.put(key, normalizedCookie)
+
+      val host = uri.host.getOrElse("")
+      val domainAllowed = cookie.domain.forall { domain =>
+        val bare = domain.stripPrefix(".").toLowerCase
+        bare.contains(".") && (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
+      }
+
+      val bytes = normalizedCookie.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length +
+        normalizedCookie.value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
+
+      this.synchronized {
+        if domainAllowed && bytes <= maxCookieBytes && maxCookiesPerDomain > 0 && maxTotalCookies > 0 then {
+          val replaced = Option(cookies.remove(key)).isDefined
+
+          if !replaced then {
+            evictExpired()
+            while domainCount(effectiveDomain) >= maxCookiesPerDomain && evictOldestIn(effectiveDomain) do ()
+            while cookies.size() >= maxTotalCookies && evictOldest() do ()
+          }
+
+          val fits = replaced ||
+            (domainCount(effectiveDomain) < maxCookiesPerDomain && cookies.size() < maxTotalCookies)
+
+          if fits then { cookies.put(key, Stored(normalizedCookie, sequence.incrementAndGet())); () }
+        }
+      }
       ()
     }
   }
@@ -105,13 +157,44 @@ private[client] final class InMemoryCookieJar extends CookieJar {
       val requestDomain = uri.host.getOrElse("")
       val requestPath = uri.path
 
-      cookies.values().asScala.toList.filter { cookie =>
+      cookies.values().asScala.toList.map(_.cookie).filter { cookie =>
         !cookie.isExpired(now) &&
         cookie.domainMatches(requestDomain) &&
         cookie.pathMatches(requestPath)
       }
     }
   }
+
+  private def domainCount(domain: String): Int =
+    cookies.keySet().asScala.count(_.domain == domain)
+
+  private def evictExpired(): Unit = {
+    val now = Instant.now()
+    { cookies.entrySet().removeIf(entry => entry.getValue.cookie.isExpired(now)); () }
+  }
+
+  /** Remove the oldest cookie in `domain`; returns true when one was removed. */
+  private def evictOldestIn(domain: String): Boolean =
+    cookies
+      .entrySet()
+      .asScala
+      .filter(_.getKey.domain == domain)
+      .minByOption(_.getValue.sequence)
+      .exists { entry =>
+        cookies.remove(entry.getKey)
+        true
+      }
+
+  /** Remove the oldest cookie in the jar; returns true when one was removed. */
+  private def evictOldest(): Boolean =
+    cookies
+      .entrySet()
+      .asScala
+      .minByOption(_.getValue.sequence)
+      .exists { entry =>
+        cookies.remove(entry.getKey)
+        true
+      }
 
   override def remove(name: String, domain: Option[String], path: Option[String]): Eru[HttpError, Unit] = {
     Eru.effectTotal {
@@ -160,6 +243,14 @@ private[client] final class InMemoryCookieJar extends CookieJar {
       }
     }
   }
+}
+
+private[client] object InMemoryCookieJar {
+  val DefaultMaxCookiesPerDomain = 180
+  val DefaultMaxCookieBytes = 4096
+  val DefaultMaxTotalCookies = 3000
+
+  final case class Stored(cookie: Cookie, sequence: Long)
 }
 
 /** Key for storing cookies in the jar.

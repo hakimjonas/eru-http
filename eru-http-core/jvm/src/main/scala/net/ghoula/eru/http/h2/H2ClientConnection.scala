@@ -47,6 +47,39 @@ final class H2ClientConnection private (
   private val completedResponses =
     new java.util.concurrent.ConcurrentHashMap[Int, (List[(String, String)], Option[Array[Byte]])]()
 
+  /** Header block being assembled across CONTINUATION frames: stream ID, END_STREAM, bytes. */
+  private var pendingHeaderBlock: Option[(Int, Boolean, java.io.ByteArrayOutputStream)] = None
+
+  private val SettingsBudget = 50
+  private val SettingsWindowNanos = 10L * 1_000_000_000L
+  private val PingBudget = 20
+  private val PingWindowNanos = 10L * 1_000_000_000L
+
+  private val settingsBudget = new RingBudget(SettingsBudget, SettingsWindowNanos)
+  private val pingBudget = new RingBudget(PingBudget, PingWindowNanos)
+
+  /** Per-frame-type rolling-window budget, mirroring the server's anti-flood guard.
+    *
+    * A peer SETTINGS frame costs an ACK write; a PING costs a PONG. Without a rate cap a malicious
+    * server can flood either and keep the client's receive loop busy indefinitely. Only
+    * peer-initiated frames count; the budget is observed on the single frame-read path.
+    */
+  private final class RingBudget(capacity: Int, windowNanos: Long) {
+    private val timestamps = new Array[Long](capacity)
+    private var nextIdx = 0
+    private var filled = false
+
+    def recordAndCheck(): Boolean = {
+      val now = System.nanoTime()
+      timestamps(nextIdx) = now
+      nextIdx = (nextIdx + 1) % capacity
+      if nextIdx == 0 then filled = true
+
+      if !filled then false
+      else (now - timestamps(nextIdx)) < windowNanos
+    }
+  }
+
   /** Send the client connection preface.
     *
     * Per RFC 9113 Section 3.4, client must send:
@@ -105,14 +138,16 @@ final class H2ClientConnection private (
     *   Eru effect with the parsed frame
     */
   def readFrame(): Eru[H2Error, H2ParsedFrame] = {
-    connection.peerSettings.flatMap { peerSettings =>
-      readFrameBytes().flatMap { buffer =>
-        H2FrameCodec.parseFrame(buffer, peerSettings.maxFrameSize)
-      }
+    readFrameBytes().flatMap { buffer =>
+      H2FrameCodec.parseFrame(buffer, connection.localSettings.maxFrameSize)
     }
   }
 
   /** Read frame bytes from the channel.
+    *
+    * The peer must not send a frame larger than the maximum we advertised in our SETTINGS. The
+    * check runs before the read buffer's limit is raised, so an oversized frame is a typed protocol
+    * error rather than a capacity exception.
     *
     * @return
     *   Eru effect with a ByteBuffer containing the complete frame
@@ -120,22 +155,34 @@ final class H2ClientConnection private (
   private def readFrameBytes(): Eru[H2Error, ByteBuffer] = {
     Eru.effect {
       readBuffer.clear()
-
       readBuffer.limit(H2Frame.HeaderSize)
       readExactly(H2Frame.HeaderSize)
 
-      val length = ((readBuffer.get(0) & 0xff) << 16) |
+      ((readBuffer.get(0) & 0xff) << 16) |
         ((readBuffer.get(1) & 0xff) << 8) |
         (readBuffer.get(2) & 0xff)
+    }
+      .mapError(e => H2Error.NetworkError(s"Failed to read frame header: ${e.getMessage}", Some(e)))
+      .flatMap { length =>
+        val max = connection.localSettings.maxFrameSize
+        if length > max then
+          Eru.fail(
+            H2Error.InvalidFrame(
+              s"Server frame payload $length exceeds the advertised maxFrameSize $max",
+              "RFC 9113 Section 4.2"
+            )
+          )
+        else
+          Eru.effect {
+            if length > 0 then {
+              readBuffer.limit(H2Frame.HeaderSize + length)
+              readExactly(H2Frame.HeaderSize + length)
+            }
 
-      if length > 0 then {
-        readBuffer.limit(H2Frame.HeaderSize + length)
-        readExactly(H2Frame.HeaderSize + length)
+            readBuffer.flip()
+            readBuffer
+          }.mapError(e => H2Error.NetworkError(s"Failed to read frame: ${e.getMessage}", Some(e)))
       }
-
-      readBuffer.flip()
-      readBuffer
-    }.mapError(e => H2Error.NetworkError(s"Failed to read frame: ${e.getMessage}", Some(e)))
   }
 
   /** Read exactly n bytes from the channel. */
@@ -383,6 +430,58 @@ final class H2ClientConnection private (
     else Eru.succeed(None)
   }
 
+  /** Decode and apply one complete header block for a stream. */
+  private def handleHeaders(
+    sid: Int,
+    headerBlock: Array[Byte],
+    isEndStream: Boolean,
+    targetStreamId: Int
+  ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
+    val buffer = ByteBuffer.wrap(headerBlock)
+    connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
+      val headerList = decoded.map { case (name, value, _) => (name, value) }
+
+      connection.getOrCreateStream(sid).flatMap { stream =>
+        stream.receiveHeaders(isEndStream).flatMap { _ =>
+          if isEndStream then {
+            val response = (headerList, None)
+            if sid == targetStreamId then {
+              Eru.succeed(Some(response))
+            } else {
+              storeCompleted(sid, response)
+            }
+          } else {
+            pendingHeaders.put(sid, headerList)
+            pendingBodyChunks.putIfAbsent(sid, scala.collection.mutable.ArrayBuffer[Array[Byte]]())
+            Eru.succeed(None)
+          }
+        }
+      }
+    }
+  }
+
+  /** Assemble the response for a stream that has reached END_STREAM: initial headers + body. */
+  private def completeResponse(
+    sid: Int,
+    targetStreamId: Int
+  ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
+    val chunks = Option(pendingBodyChunks.remove(sid)).map(_.toList).getOrElse(Nil)
+    val totalSize = chunks.map(_.length).sum
+    val body = new Array[Byte](totalSize)
+    var offset = 0
+    chunks.foreach { chunk =>
+      System.arraycopy(chunk, 0, body, offset, chunk.length)
+      offset += chunk.length
+    }
+
+    val headersList = Option(pendingHeaders.remove(sid)).getOrElse(Nil)
+    pendingBodySizes.remove(sid)
+
+    val response = (headersList, Some(body))
+    if sid == targetStreamId then Eru.succeed(Some(response))
+    else storeCompleted(sid, response)
+  }
+
   /** Process a frame, handling multiplexing by buffering responses for non-target streams.
     *
     * @return
@@ -393,6 +492,76 @@ final class H2ClientConnection private (
     targetStreamId: Int
   ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
     frame match {
+      case cont: ContinuationFrame =>
+        pendingHeaderBlock match {
+          case Some((sid, endStream, block)) if sid == cont.streamId =>
+            val max = connection.localSettings.maxHeaderListSize
+            if block.size().toLong + cont.headerBlock.length > max then
+              Eru.fail(
+                H2Error.ProtocolViolation(
+                  s"Header block on stream $sid exceeds maxHeaderListSize $max",
+                  H2ErrorCode.EnhanceYourCalm
+                )
+              )
+            else {
+              block.write(cont.headerBlock)
+              if cont.isEndHeaders then {
+                pendingHeaderBlock = None
+                handleHeaders(sid, block.toByteArray, endStream, targetStreamId)
+              } else Eru.succeed(None)
+            }
+          case Some((sid, _, _)) =>
+            Eru.fail(
+              H2Error.ProtocolViolation(
+                s"CONTINUATION on stream ${cont.streamId} while stream $sid has an open header block",
+                H2ErrorCode.ProtocolError
+              )
+            )
+          case None =>
+            Eru.fail(
+              H2Error.ProtocolViolation(
+                s"CONTINUATION on stream ${cont.streamId} without a preceding HEADERS",
+                H2ErrorCode.ProtocolError
+              )
+            )
+        }
+
+      case _ if pendingHeaderBlock.isDefined =>
+        Eru.fail(
+          H2Error.ProtocolViolation(
+            "Frame interleaved between HEADERS and CONTINUATION",
+            H2ErrorCode.ProtocolError
+          )
+        )
+
+      case headers: HeadersFrame if pendingHeaders.containsKey(headers.streamId) =>
+        // A HEADERS frame after the initial header block is either an informational response or
+        // the trailer section. Trailers have no :status; informational blocks do.
+        val buffer = ByteBuffer.wrap(headers.headerBlock)
+        connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
+          val headerList = decoded.map { case (name, value, _) => (name, value) }
+          headerList.find(_._1 == ":status") match {
+            case Some((":status", value)) if value.startsWith("1") =>
+              Eru.succeed(None)
+            case Some(_) =>
+              Eru.fail(
+                H2Error.ProtocolViolation(
+                  s"Second final header block on stream ${headers.streamId}",
+                  H2ErrorCode.ProtocolError
+                )
+              )
+            case None =>
+              if headers.isEndStream then completeResponse(headers.streamId, targetStreamId)
+              else
+                Eru.fail(
+                  H2Error.ProtocolViolation(
+                    s"Trailer block on stream ${headers.streamId} without END_STREAM",
+                    H2ErrorCode.ProtocolError
+                  )
+                )
+          }
+        }
+
       case headers: HeadersFrame if headers.streamId % 2 == 0 =>
         // A server can only open a stream with PUSH_PROMISE (RFC 9113 Section 8.4), and this
         // client disables push. An even stream ID is peer-initiated, so reject before decoding or
@@ -405,27 +574,21 @@ final class H2ClientConnection private (
         )
 
       case headers: HeadersFrame =>
-        val sid = headers.streamId
-        val buffer = ByteBuffer.wrap(headers.headerBlock)
-        connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
-          val headerList = decoded.map { case (name, value, _) => (name, value) }
-
-          connection.getOrCreateStream(sid).flatMap { stream =>
-            stream.receiveHeaders(headers.isEndStream).flatMap { _ =>
-              if headers.isEndStream then {
-                val response = (headerList, None)
-                if sid == targetStreamId then {
-                  Eru.succeed(Some(response))
-                } else {
-                  storeCompleted(sid, response)
-                }
-              } else {
-                pendingHeaders.put(sid, headerList)
-                pendingBodyChunks.putIfAbsent(sid, scala.collection.mutable.ArrayBuffer[Array[Byte]]())
-                Eru.succeed(None)
-              }
-            }
-          }
+        if headers.isEndHeaders then {
+          handleHeaders(headers.streamId, headers.headerBlock, headers.isEndStream, targetStreamId)
+        } else if headers.headerBlock.length.toLong > connection.localSettings.maxHeaderListSize then {
+          Eru.fail(
+            H2Error.ProtocolViolation(
+              s"Header block on stream ${headers.streamId} exceeds maxHeaderListSize " +
+                s"${connection.localSettings.maxHeaderListSize}",
+              H2ErrorCode.EnhanceYourCalm
+            )
+          )
+        } else {
+          val block = new java.io.ByteArrayOutputStream()
+          block.write(headers.headerBlock)
+          pendingHeaderBlock = Some((headers.streamId, headers.isEndStream, block))
+          Eru.succeed(None)
         }
 
       case data: DataFrame =>
@@ -452,24 +615,7 @@ final class H2ClientConnection private (
 
                 stream.receiveData(data.isEndStream).flatMap { _ =>
                   if data.isEndStream then {
-                    val totalSize = chunks.map(_.length).sum
-                    val body = new Array[Byte](totalSize)
-                    var offset = 0
-                    chunks.foreach { chunk =>
-                      System.arraycopy(chunk, 0, body, offset, chunk.length)
-                      offset += chunk.length
-                    }
-
-                    val headersList = Option(pendingHeaders.remove(sid)).getOrElse(Nil)
-                    pendingBodyChunks.remove(sid)
-                    pendingBodySizes.remove(sid)
-
-                    val response = (headersList, Some(body))
-                    if sid == targetStreamId then {
-                      Eru.succeed(Some(response))
-                    } else {
-                      storeCompleted(sid, response)
-                    }
+                    completeResponse(sid, targetStreamId)
                   } else {
                     val increment = data.data.length
                     val connWindowUpdate = H2FrameCodec.windowUpdateFrame(0, increment)
@@ -491,16 +637,45 @@ final class H2ClientConnection private (
         connection.acknowledgeSettings().map(_ => None)
 
       case settings: SettingsFrame =>
-        connection.applyPeerSettings(settings.settings).flatMap { _ =>
-          sendSettingsAck().map(_ => None)
-        }
+        if settingsBudget.recordAndCheck() then
+          Eru.fail(
+            H2Error.ConnectionError(
+              H2ErrorCode.EnhanceYourCalm,
+              Some(
+                s"SETTINGS flood: more than $SettingsBudget peer SETTINGS frames within " +
+                  s"${SettingsWindowNanos / 1_000_000}ms"
+              )
+            )
+          )
+        else
+          connection.applyPeerSettings(settings.settings).flatMap { _ =>
+            sendSettingsAck().map(_ => None)
+          }
 
       case ping: PingFrame if !ping.isAck =>
-        val pongFrame = H2FrameCodec.pingFrame(ping.data, ack = true)
-        writeFrame(pongFrame).map(_ => None)
+        if pingBudget.recordAndCheck() then
+          Eru.fail(
+            H2Error.ConnectionError(
+              H2ErrorCode.EnhanceYourCalm,
+              Some(
+                s"PING flood: more than $PingBudget peer PINGs within ${PingWindowNanos / 1_000_000}ms"
+              )
+            )
+          )
+        else {
+          val pongFrame = H2FrameCodec.pingFrame(ping.data, ack = true)
+          writeFrame(pongFrame).map(_ => None)
+        }
 
       case windowUpdate: WindowUpdateFrame =>
-        if windowUpdate.streamId == 0 then {
+        if windowUpdate.windowSizeIncrement == 0 then
+          Eru.fail(
+            H2Error.ProtocolViolation(
+              "WINDOW_UPDATE with a zero increment",
+              H2ErrorCode.ProtocolError
+            )
+          )
+        else if windowUpdate.streamId == 0 then {
           connection.replenishConnectionSendWindow(windowUpdate.windowSizeIncrement).map(_ => None)
         } else {
           connection
