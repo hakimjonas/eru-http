@@ -21,3 +21,7 @@ updates:
       default-days: 7
       exclude:
         - "net.ghoula:*"
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

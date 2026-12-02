@@ -37,6 +37,28 @@ HOSTILE=true sbt testAll
 
 See [HOSTILE_TESTING.md](HOSTILE_TESTING.md) for what the suite covers.
 
+## Security review cadence
+
+A weekly pass covers six checks:
+
+1. Canary status — the `jdk-latest` job in the Conformance run list.
+2. Oracle Java SE advisories published in the window.
+3. Dependabot alerts and OSV for the four dependencies.
+4. OpenJDK and SunJSSE advisories published in the window.
+5. Scheduled conformance runs.
+6. The assumption table in `SECURITY.md` — any published result that breaks a row.
+
+Record the pass in an issue from the security review template and link the charter when a check
+raises work. A monthly deeper pass revisits the full assumption table and the hostile coverage
+against it.
+
+Review out of cycle when:
+
+- an Oracle Critical Patch Update date falls;
+- a SunJSSE advisory is published;
+- a published result breaks a row in the assumption table;
+- a scheduled conformance run is red.
+
 ## Repository layout
 
 - `eru-http-core` — the validated HTTP model, parser, writer, codecs

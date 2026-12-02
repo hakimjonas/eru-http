@@ -45,7 +45,7 @@ val handler: RequestHandler = req =>
       body = Body.text(s"hello from ${req.uri.path}")
     )
   )
-// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x000000005e2384f0@25a167e0
+// handler: Function1[Request[Body], Eru[HttpError, Response[Body]]] = repl.MdocSession$MdocApp$$Lambda/0x000000005e35c4f0@1e72358b
 
 val program: Eru[HttpError, Unit] =
   HttpServer.scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
@@ -57,15 +57,15 @@ val program: Eru[HttpError, Unit] =
   }
 // program: Eru[HttpError, Unit] = Chain(
 //   source = MapError(
-//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x000000005e14d510@41c02188),
-//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x000000005e14d7d8@82dfc1f
+//     source = Effect(net.ghoula.eru.Eru$$$Lambda/0x000000005d1941e0@7a135038),
+//     f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x000000005d1944a8@2681b62f
 //   ),
 //   cont = Compose(
 //     first = Step(
-//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x000000005e14ddd0@40a94a0e,
+//       f = net.ghoula.eru.http.server.NativeHttpServer$$$Lambda/0x000000005d194aa0@1b450272,
 //       next = End()
 //     ),
-//     g = net.ghoula.eru.Eru$$Lambda/0x000000005e19f768@5ac1d17e
+//     g = net.ghoula.eru.Eru$$Lambda/0x000000005d1de0c8@10a1e62c
 //   )
 // )
 
