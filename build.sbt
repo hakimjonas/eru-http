@@ -2,8 +2,6 @@ import Dependencies.*
 
 /* ===== Build-wide Settings ===== */
 ThisBuild / scalaVersion := "3.9.0"
-ThisBuild / semanticdbEnabled := true
-ThisBuild / semanticdbVersion := scalafixSemanticdb.revision
 ThisBuild / organization := "net.ghoula"
 ThisBuild / versionScheme := Some("early-semver")
 ThisBuild / organizationName := "Hakim Ghoula"
@@ -39,24 +37,6 @@ ThisBuild / pomIncludeRepository := { _ => false }
 ThisBuild / Test / publishArtifact := false
 
 /* ===== Compiler Settings ===== */
-lazy val sharedScalacOptions = Seq(
-  "-encoding",
-  "UTF-8",
-  "-deprecation",
-  "-feature",
-  "-Werror",
-  "-Wunused:all",
-  "-Wvalue-discard",
-  "-Wrecurse-with-default",
-  "-Yexplicit-nulls",
-  "-new-syntax",
-  "-no-indent",
-  /* Kept (divergence from Eru): enables Matchable pattern-selector lints that two sites
-   * deliberately suppress via @nowarn. */
-  "-source:future",
-  /* Target Java 25 for Virtual Threads support. */
-  "-release:25"
-)
 
 /* Less strict for tests. */
 lazy val testScalacOptions = Seq(
@@ -65,9 +45,17 @@ lazy val testScalacOptions = Seq(
 
 /* ===== Common Settings ===== */
 lazy val commonSettings = Seq(
-  scalacOptions ++= sharedScalacOptions,
+  ghoulaScalacOptionsExtra := Seq(
+    "-encoding",
+    "UTF-8",
+    "-Wvalue-discard",
+    "-Wrecurse-with-default",
+    "-Yexplicit-nulls",
+    "-new-syntax",
+    "-source:future",
+    "-release:25"
+  ),
   Test / scalacOptions ++= testScalacOptions,
-  javacOptions ++= Seq("--release", "25"),
   libraryDependencies += munit % Test,
   testFrameworks += new TestFramework("munit.Framework")
 )
@@ -179,7 +167,7 @@ lazy val root = (project in file("."))
   .settings(
     /* Build and format commands. */
     addCommandAlias("prepare", "scalafmtAll; scalafmtSbt; scalafixAll; Test/compile"),
-    addCommandAlias("check", "scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"),
+    addCommandAlias("check", "ghoulaCheckVersions; scalafixAll --check; scalafmtCheckAll; scalafmtSbtCheck"),
 
     /* testFull: sbt 2 caches successful test runs, so a plain `test` skips
      * unchanged suites; testFull always runs every suite in the module.
