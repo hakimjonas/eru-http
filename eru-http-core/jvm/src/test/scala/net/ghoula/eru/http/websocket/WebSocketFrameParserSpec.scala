@@ -4,6 +4,7 @@ import munit.FunSuite
 
 import java.io.ByteArrayInputStream
 import java.nio.channels.Channels
+import scala.concurrent.duration.*
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
@@ -12,6 +13,8 @@ import net.ghoula.eru.http.TestHelpers.*
 class WebSocketFrameParserSpec extends FunSuite {
 
   given runtime: EruRuntime = EruRuntime.shared
+
+  override def munitTimeout: Duration = 60.seconds
 
   private def createReader(bytes: Array[Byte]): BufferedSocketReader = {
     val channel = Channels.newChannel(new ByteArrayInputStream(bytes))
@@ -331,6 +334,111 @@ class WebSocketFrameParserSpec extends FunSuite {
       case WebSocketError.ProtocolViolation(msg, _) =>
         assert(msg.contains("continuation frame without preceding"))
       case _ => fail(s"Expected ProtocolViolation, got $err")
+    }
+  }
+
+  private def appendFrame(
+    out: java.io.ByteArrayOutputStream,
+    opcode: Int,
+    fin: Boolean,
+    payload: Array[Byte]
+  ): Unit = {
+    out.write(if fin then 0x80 | opcode else opcode)
+    out.write(payload.length)
+    out.write(payload, 0, payload.length)
+  }
+
+  private def headerWith64BitLength(declaredLength: Long): Array[Byte] = {
+    val header = new Array[Byte](10)
+    header(0) = 0x82.toByte // FIN=1, opcode=2 (binary)
+    header(1) = 127.toByte // 64-bit extended payload length
+    var i = 0
+    while i < 8 do {
+      header(2 + i) = ((declaredLength >>> (8 * (7 - i))) & 0xff).toByte
+      i += 1
+    }
+    header
+  }
+
+  test("parseMessage reassembles a fragmented text message with 100,000 one-byte continuation frames") {
+    val frames = new java.io.ByteArrayOutputStream()
+    appendFrame(frames, 0x1, fin = false, Array('a'.toByte))
+
+    var i = 0
+    while i < 100000 do {
+      appendFrame(frames, 0x0, fin = i == 99999, Array('a'.toByte))
+      i += 1
+    }
+
+    val result = WebSocketFrameParser.parseMessage(createReader(frames.toByteArray), 100001, expectMasked = false)
+    result.assertSuccess match {
+      case WebSocketFrame.Text(text, fin) =>
+        assert(fin)
+        assertEquals(text.length, 100001)
+        assert(text.forall(_ == 'a'))
+      case other => fail(s"Expected Text frame, got $other")
+    }
+  }
+
+  test("parseMessage reassembles a fragmented binary message with many frames") {
+    val frameCount = 10000
+    val frames = new java.io.ByteArrayOutputStream()
+    appendFrame(frames, 0x2, fin = false, Array(0x2a.toByte))
+
+    var i = 0
+    while i < frameCount do {
+      appendFrame(frames, 0x0, fin = i == frameCount - 1, Array((i & 0xff).toByte))
+      i += 1
+    }
+
+    val result =
+      WebSocketFrameParser.parseMessage(createReader(frames.toByteArray), frameCount + 1L, expectMasked = false)
+    result.assertSuccess match {
+      case WebSocketFrame.Binary(data, fin) =>
+        assert(fin)
+        val bytes = data.toArray
+        assertEquals(bytes.length, frameCount + 1)
+        assertEquals(bytes(0), 0x2a.toByte)
+        var j = 0
+        while j < frameCount do {
+          assertEquals(bytes(j + 1), (j & 0xff).toByte)
+          j += 1
+        }
+      case other => fail(s"Expected Binary frame, got $other")
+    }
+  }
+
+  test("parseFrame rejects a declared payload length above Int.MaxValue before reading") {
+    val declaredLength = 1L << 31
+
+    val result =
+      WebSocketFrameParser.parseFrame(
+        createReader(headerWith64BitLength(declaredLength)),
+        Long.MaxValue,
+        expectMasked = false
+      )
+    result.assertFailure match {
+      case WebSocketError.MessageTooLarge(size, max) =>
+        assertEquals(size, declaredLength)
+        assertEquals(max, Int.MaxValue.toLong)
+      case other => fail(s"Expected MessageTooLarge, got $other")
+    }
+  }
+
+  test("parseMessage rejects a declared payload length above Int.MaxValue before reading") {
+    val declaredLength = 1L << 32
+
+    val result =
+      WebSocketFrameParser.parseMessage(
+        createReader(headerWith64BitLength(declaredLength)),
+        Long.MaxValue,
+        expectMasked = false
+      )
+    result.assertFailure match {
+      case WebSocketError.MessageTooLarge(size, max) =>
+        assertEquals(size, declaredLength)
+        assertEquals(max, Int.MaxValue.toLong)
+      case other => fail(s"Expected MessageTooLarge, got $other")
     }
   }
 }

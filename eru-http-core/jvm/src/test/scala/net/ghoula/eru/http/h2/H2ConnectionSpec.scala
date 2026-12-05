@@ -241,9 +241,43 @@ class H2ConnectionSpec extends FunSuite {
     assert(result.isFailure)
   }
 
+  test("replenishConnectionSendWindow reaches Int.MinValue once and rejects the next underflow") {
+    val conn = H2Connection.client().assertSuccess
+    conn.consumeConnectionSendWindow(65535).assertSuccess
+    assertEquals(conn.replenishConnectionSendWindow(Int.MinValue).assertSuccess, Int.MinValue)
+    conn.replenishConnectionSendWindow(Int.MinValue).assertFailure match {
+      case H2Error.FlowControlViolation(0, _) => ()
+      case other => fail(s"Expected FlowControlViolation, got $other")
+    }
+    assertEquals(conn.connectionSendWindow.assertSuccess, Int.MinValue)
+  }
+
+  test("replenishConnectionSendWindow accepts an in-range negative delta") {
+    val conn = H2Connection.client().assertSuccess
+    assertEquals(conn.replenishConnectionSendWindow(-1000).assertSuccess, 65535 - 1000)
+    assertEquals(conn.connectionSendWindow.assertSuccess, 65535 - 1000)
+  }
+
   test("consumeConnectionReceiveWindow reduces window") {
     val conn = H2Connection.client().assertSuccess
     conn.consumeConnectionReceiveWindow(1000).assertSuccess
+    assertEquals(conn.connectionReceiveWindow.assertSuccess, 65535 - 1000)
+  }
+
+  test("replenishConnectionReceiveWindow reaches Int.MinValue once and rejects the next underflow") {
+    val conn = H2Connection.client().assertSuccess
+    conn.consumeConnectionReceiveWindow(65535).assertSuccess
+    assertEquals(conn.replenishConnectionReceiveWindow(Int.MinValue).assertSuccess, Int.MinValue)
+    conn.replenishConnectionReceiveWindow(Int.MinValue).assertFailure match {
+      case H2Error.FlowControlViolation(0, _) => ()
+      case other => fail(s"Expected FlowControlViolation, got $other")
+    }
+    assertEquals(conn.connectionReceiveWindow.assertSuccess, Int.MinValue)
+  }
+
+  test("replenishConnectionReceiveWindow accepts an in-range negative delta") {
+    val conn = H2Connection.client().assertSuccess
+    assertEquals(conn.replenishConnectionReceiveWindow(-1000).assertSuccess, 65535 - 1000)
     assertEquals(conn.connectionReceiveWindow.assertSuccess, 65535 - 1000)
   }
 

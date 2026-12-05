@@ -33,6 +33,13 @@ object WebSocketFrameParser {
     */
   private val MaxControlFrameSize = 125L
 
+  /** Largest payload length an Array[Byte] can represent.
+    *
+    * Payload lengths are carried as a Long on the wire. Converting a larger value to Int truncates
+    * it, so the parser rejects it before reading.
+    */
+  private val MaxArrayBackedPayloadSize = Int.MaxValue.toLong
+
   /** Parse a single WebSocket frame from a BufferedSocketReader.
     *
     * @param reader
@@ -121,6 +128,11 @@ object WebSocketFrameParser {
 
       _ <-
         if payloadLen > maxPayloadSize then Eru.fail(WebSocketError.MessageTooLarge(payloadLen, maxPayloadSize))
+        else Eru.unit
+
+      _ <-
+        if payloadLen > MaxArrayBackedPayloadSize then
+          Eru.fail(WebSocketError.MessageTooLarge(payloadLen, MaxArrayBackedPayloadSize))
         else Eru.unit
 
       maskingKey <-
@@ -260,19 +272,20 @@ object WebSocketFrameParser {
 
     def loop(
       firstOpcode: Option[WebSocketOpcode],
-      accumulatedData: Array[Byte]
+      accumulator: java.io.ByteArrayOutputStream
     ): Eru[WebSocketError, ParseResult] = {
-      parseFrameRaw(reader, maxMessageSize - accumulatedData.length, expectMasked).flatMap {
+      val accumulatedSize = accumulator.size()
+      parseFrameRaw(reader, maxMessageSize - accumulatedSize, expectMasked).flatMap {
         case (frame @ WebSocketFrame.Close(_, _), _) =>
-          val state = firstOpcode.map(op => FragmentationState(op, accumulatedData))
+          val state = firstOpcode.map(op => FragmentationState(op, accumulator.toByteArray))
           Eru.succeed(ParseResult.ControlFrame(frame, state))
 
         case (frame @ WebSocketFrame.Ping(_), _) =>
-          val state = firstOpcode.map(op => FragmentationState(op, accumulatedData))
+          val state = firstOpcode.map(op => FragmentationState(op, accumulator.toByteArray))
           Eru.succeed(ParseResult.ControlFrame(frame, state))
 
         case (frame @ WebSocketFrame.Pong(_), _) =>
-          val state = firstOpcode.map(op => FragmentationState(op, accumulatedData))
+          val state = firstOpcode.map(op => FragmentationState(op, accumulator.toByteArray))
           Eru.succeed(ParseResult.ControlFrame(frame, state))
 
         case (_, rawPayload) if rawPayload.opcode == WebSocketOpcode.Text && rawPayload.fin =>
@@ -307,7 +320,9 @@ object WebSocketFrameParser {
 
         case (_, rawPayload) if rawPayload.opcode == WebSocketOpcode.Text =>
           firstOpcode match {
-            case None => loop(Some(WebSocketOpcode.Text), rawPayload.data)
+            case None =>
+              accumulator.write(rawPayload.data, 0, rawPayload.data.length)
+              loop(Some(WebSocketOpcode.Text), accumulator)
             case Some(_) =>
               Eru.fail(
                 WebSocketError.ProtocolViolation(
@@ -319,7 +334,10 @@ object WebSocketFrameParser {
 
         case (frame: WebSocketFrame.Binary, _) =>
           firstOpcode match {
-            case None => loop(Some(WebSocketOpcode.Binary), frame.payload.unsafeArray)
+            case None =>
+              val payload = frame.payload.unsafeArray
+              accumulator.write(payload, 0, payload.length)
+              loop(Some(WebSocketOpcode.Binary), accumulator)
             case Some(_) =>
               Eru.fail(
                 WebSocketError.ProtocolViolation(
@@ -339,32 +357,39 @@ object WebSocketFrameParser {
                 )
               )
             case Some(opcode) =>
-              val newData = accumulatedData ++ frame.payload.unsafeArray
-              if newData.length > maxMessageSize then {
-                Eru.fail(WebSocketError.MessageTooLarge(newData.length, maxMessageSize))
-              } else if frame.fin then {
-                opcode match {
-                  case WebSocketOpcode.Text =>
-                    validateUtf8(newData).map { _ =>
-                      ParseResult.Message(
-                        WebSocketFrame.Text(
-                          new String(newData, java.nio.charset.StandardCharsets.UTF_8),
-                          fin = true
+              val fragment = frame.payload.unsafeArray
+              val totalSize = accumulatedSize.toLong + fragment.length.toLong
+              if totalSize > maxMessageSize then {
+                Eru.fail(WebSocketError.MessageTooLarge(totalSize, maxMessageSize))
+              } else {
+                accumulator.write(fragment, 0, fragment.length)
+                if frame.fin then {
+                  val messageData = accumulator.toByteArray
+                  opcode match {
+                    case WebSocketOpcode.Text =>
+                      validateUtf8(messageData).map { _ =>
+                        ParseResult.Message(
+                          WebSocketFrame.Text(
+                            new String(messageData, java.nio.charset.StandardCharsets.UTF_8),
+                            fin = true
+                          )
+                        )
+                      }
+                    case WebSocketOpcode.Binary =>
+                      Eru.succeed(
+                        ParseResult.Message(WebSocketFrame.Binary(Bytes.fromArray(messageData), fin = true))
+                      )
+                    case _ =>
+                      Eru.fail(
+                        WebSocketError.InvalidFrame(
+                          s"Unexpected opcode in fragmented message: $opcode",
+                          "RFC 6455 Section 5.4"
                         )
                       )
-                    }
-                  case WebSocketOpcode.Binary =>
-                    Eru.succeed(ParseResult.Message(WebSocketFrame.Binary(Bytes.fromArray(newData), fin = true)))
-                  case _ =>
-                    Eru.fail(
-                      WebSocketError.InvalidFrame(
-                        s"Unexpected opcode in fragmented message: $opcode",
-                        "RFC 6455 Section 5.4"
-                      )
-                    )
+                  }
+                } else {
+                  loop(Some(opcode), accumulator)
                 }
-              } else {
-                loop(Some(opcode), newData)
               }
           }
 
@@ -380,9 +405,11 @@ object WebSocketFrameParser {
 
     resumeState match {
       case Some(state) =>
-        loop(Some(state.firstOpcode), state.accumulatedData)
+        val accumulator = new java.io.ByteArrayOutputStream(state.accumulatedData.length)
+        accumulator.write(state.accumulatedData, 0, state.accumulatedData.length)
+        loop(Some(state.firstOpcode), accumulator)
       case None =>
-        loop(None, Array.empty)
+        loop(None, new java.io.ByteArrayOutputStream())
     }
   }
 
@@ -476,6 +503,11 @@ object WebSocketFrameParser {
         if payloadLen > maxPayloadSize then Eru.fail(WebSocketError.MessageTooLarge(payloadLen, maxPayloadSize))
         else Eru.unit
 
+      _ <-
+        if payloadLen > MaxArrayBackedPayloadSize then
+          Eru.fail(WebSocketError.MessageTooLarge(payloadLen, MaxArrayBackedPayloadSize))
+        else Eru.unit
+
       maskingKey <-
         if masked then readBytes(reader, 4).map(Some(_))
         else Eru.succeed(None)
@@ -538,9 +570,10 @@ object WebSocketFrameParser {
 
     def loop(
       firstOpcode: Option[WebSocketOpcode],
-      accumulatedData: Array[Byte]
+      accumulator: java.io.ByteArrayOutputStream
     ): Eru[WebSocketError, WebSocketFrame] = {
-      parseFrameRaw(reader, maxMessageSize - accumulatedData.length, expectMasked).flatMap {
+      val accumulatedSize = accumulator.size()
+      parseFrameRaw(reader, maxMessageSize - accumulatedSize, expectMasked).flatMap {
         case (frame @ WebSocketFrame.Close(_, _), _) =>
           Eru.succeed(frame)
 
@@ -580,7 +613,9 @@ object WebSocketFrameParser {
 
         case (_, rawPayload) if rawPayload.opcode == WebSocketOpcode.Text =>
           firstOpcode match {
-            case None => loop(Some(WebSocketOpcode.Text), rawPayload.data)
+            case None =>
+              accumulator.write(rawPayload.data, 0, rawPayload.data.length)
+              loop(Some(WebSocketOpcode.Text), accumulator)
             case Some(_) =>
               Eru.fail(
                 WebSocketError.ProtocolViolation(
@@ -592,7 +627,10 @@ object WebSocketFrameParser {
 
         case (frame: WebSocketFrame.Binary, _) =>
           firstOpcode match {
-            case None => loop(Some(WebSocketOpcode.Binary), frame.payload.unsafeArray)
+            case None =>
+              val payload = frame.payload.unsafeArray
+              accumulator.write(payload, 0, payload.length)
+              loop(Some(WebSocketOpcode.Binary), accumulator)
             case Some(_) =>
               Eru.fail(
                 WebSocketError.ProtocolViolation(
@@ -612,30 +650,35 @@ object WebSocketFrameParser {
                 )
               )
             case Some(opcode) =>
-              val newData = accumulatedData ++ frame.payload.unsafeArray
-              if newData.length > maxMessageSize then {
-                Eru.fail(WebSocketError.MessageTooLarge(newData.length, maxMessageSize))
-              } else if frame.fin then {
-                opcode match {
-                  case WebSocketOpcode.Text =>
-                    validateUtf8(newData).map { _ =>
-                      WebSocketFrame.Text(
-                        new String(newData, java.nio.charset.StandardCharsets.UTF_8),
-                        fin = true
-                      )
-                    }
-                  case WebSocketOpcode.Binary =>
-                    Eru.succeed(WebSocketFrame.Binary(Bytes.fromArray(newData), fin = true))
-                  case _ =>
-                    Eru.fail(
-                      WebSocketError.InvalidFrame(
-                        s"Unexpected opcode in fragmented message: $opcode",
-                        "RFC 6455 Section 5.4"
-                      )
-                    )
-                }
+              val fragment = frame.payload.unsafeArray
+              val totalSize = accumulatedSize.toLong + fragment.length.toLong
+              if totalSize > maxMessageSize then {
+                Eru.fail(WebSocketError.MessageTooLarge(totalSize, maxMessageSize))
               } else {
-                loop(Some(opcode), newData)
+                accumulator.write(fragment, 0, fragment.length)
+                if frame.fin then {
+                  val messageData = accumulator.toByteArray
+                  opcode match {
+                    case WebSocketOpcode.Text =>
+                      validateUtf8(messageData).map { _ =>
+                        WebSocketFrame.Text(
+                          new String(messageData, java.nio.charset.StandardCharsets.UTF_8),
+                          fin = true
+                        )
+                      }
+                    case WebSocketOpcode.Binary =>
+                      Eru.succeed(WebSocketFrame.Binary(Bytes.fromArray(messageData), fin = true))
+                    case _ =>
+                      Eru.fail(
+                        WebSocketError.InvalidFrame(
+                          s"Unexpected opcode in fragmented message: $opcode",
+                          "RFC 6455 Section 5.4"
+                        )
+                      )
+                  }
+                } else {
+                  loop(Some(opcode), accumulator)
+                }
               }
           }
 
@@ -649,6 +692,6 @@ object WebSocketFrameParser {
       }
     }
 
-    loop(None, Array.empty)
+    loop(None, new java.io.ByteArrayOutputStream())
   }
 }
