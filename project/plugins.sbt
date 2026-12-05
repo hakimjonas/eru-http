@@ -13,7 +13,7 @@ lazy val ghoulaCredentials: Seq[Credentials] =
   }
 
 /* Formatting, linting, documentation and the shared compiler options. */
-addSbtPlugin("net.ghoula" % "sbt-ghoula" % "0.1.3")
+addSbtPlugin("net.ghoula" % "sbt-ghoula" % "0.1.4")
 
 /* Publishing & release. */
 addSbtPlugin("com.github.sbt" % "sbt-dynver" % "5.2.0")
