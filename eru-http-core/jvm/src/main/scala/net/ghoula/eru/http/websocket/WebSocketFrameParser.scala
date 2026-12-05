@@ -228,11 +228,28 @@ object WebSocketFrameParser {
     *
     * Per RFC 6455 Section 5.4, control frames MAY be injected in the middle of a fragmented
     * message. This state allows us to resume fragmentation after handling control frames.
+    *
+    * The accumulated payload is kept in a growable buffer so a control frame does not copy the
+    * fragments received so far. The parser appends to the buffer in place and reuses it when
+    * parsing resumes.
+    *
+    * @param firstOpcode
+    *   the opcode of the first data frame in the fragmented message
+    * @param accumulated
+    *   the growable buffer holding the fragments received so far
     */
   final case class FragmentationState(
     firstOpcode: WebSocketOpcode,
-    accumulatedData: Array[Byte]
-  )
+    accumulated: java.io.ByteArrayOutputStream
+  ) {
+
+    /** Snapshot of the accumulated payload.
+      *
+      * This copies the buffer and is not used by the parser. A caller that needs the bytes received
+      * so far can read them without affecting the parser's in-place buffer.
+      */
+    def accumulatedData: Array[Byte] = accumulated.toByteArray
+  }
 
   /** Result of parsing a message that may include control frames during fragmentation.
     */
@@ -277,15 +294,15 @@ object WebSocketFrameParser {
       val accumulatedSize = accumulator.size()
       parseFrameRaw(reader, maxMessageSize - accumulatedSize, expectMasked).flatMap {
         case (frame @ WebSocketFrame.Close(_, _), _) =>
-          val state = firstOpcode.map(op => FragmentationState(op, accumulator.toByteArray))
+          val state = firstOpcode.map(op => FragmentationState(op, accumulator))
           Eru.succeed(ParseResult.ControlFrame(frame, state))
 
         case (frame @ WebSocketFrame.Ping(_), _) =>
-          val state = firstOpcode.map(op => FragmentationState(op, accumulator.toByteArray))
+          val state = firstOpcode.map(op => FragmentationState(op, accumulator))
           Eru.succeed(ParseResult.ControlFrame(frame, state))
 
         case (frame @ WebSocketFrame.Pong(_), _) =>
-          val state = firstOpcode.map(op => FragmentationState(op, accumulator.toByteArray))
+          val state = firstOpcode.map(op => FragmentationState(op, accumulator))
           Eru.succeed(ParseResult.ControlFrame(frame, state))
 
         case (_, rawPayload) if rawPayload.opcode == WebSocketOpcode.Text && rawPayload.fin =>
@@ -405,9 +422,7 @@ object WebSocketFrameParser {
 
     resumeState match {
       case Some(state) =>
-        val accumulator = new java.io.ByteArrayOutputStream(state.accumulatedData.length)
-        accumulator.write(state.accumulatedData, 0, state.accumulatedData.length)
-        loop(Some(state.firstOpcode), accumulator)
+        loop(Some(state.firstOpcode), state.accumulated)
       case None =>
         loop(None, new java.io.ByteArrayOutputStream())
     }

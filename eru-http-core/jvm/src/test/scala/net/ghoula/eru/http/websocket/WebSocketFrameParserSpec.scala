@@ -380,6 +380,70 @@ class WebSocketFrameParserSpec extends FunSuite {
     }
   }
 
+  test("parseMessageWithState resumes a 10 MB message across 100,000 interleaved pings") {
+    val fragmentSize = 100
+    val continuationCount = 100000
+    val totalPayloadSize = fragmentSize * (continuationCount + 1)
+    val expected = new Array[Byte](totalPayloadSize)
+    val frames = new java.io.ByteArrayOutputStream(totalPayloadSize + continuationCount * 4)
+    var position = 0
+
+    def writeFragment(opcode: Int, fin: Boolean): Unit = {
+      val payload = new Array[Byte](fragmentSize)
+      var j = 0
+      while j < fragmentSize do {
+        val value = ((position + j) % 251).toByte
+        payload(j) = value
+        expected(position + j) = value
+        j += 1
+      }
+      position += fragmentSize
+      appendFrame(frames, opcode, fin, payload)
+    }
+
+    writeFragment(0x2, fin = false)
+    appendFrame(frames, 0x9, fin = true, Array.emptyByteArray)
+
+    var i = 0
+    while i < continuationCount do {
+      val finalFragment = i == continuationCount - 1
+      writeFragment(0x0, fin = finalFragment)
+      if !finalFragment then {
+        appendFrame(frames, 0x9, fin = true, Array.emptyByteArray)
+      }
+      i += 1
+    }
+
+    val reader = createReader(frames.toByteArray)
+    var state: Option[WebSocketFrameParser.FragmentationState] = None
+    var controlCount = 0
+    var message: Option[WebSocketFrame] = None
+
+    while message.isEmpty do {
+      WebSocketFrameParser
+        .parseMessageWithState(reader, totalPayloadSize.toLong, expectMasked = false, state)
+        .assertSuccess match {
+        case WebSocketFrameParser.ParseResult.Message(frame) =>
+          message = Some(frame)
+        case WebSocketFrameParser.ParseResult.ControlFrame(WebSocketFrame.Ping(_), nextState) =>
+          controlCount += 1
+          state = nextState
+        case other =>
+          fail(s"Unexpected parse result: $other")
+      }
+    }
+
+    assertEquals(controlCount, 100000)
+    message.get match {
+      case WebSocketFrame.Binary(data, fin) =>
+        assert(fin)
+        val actual = data.toArray
+        assertEquals(actual.length, totalPayloadSize)
+        assert(java.util.Arrays.equals(actual, expected))
+      case other => fail(s"Expected Binary frame, got $other")
+    }
+  }
+
   test("parseMessage reassembles a fragmented binary message with many frames") {
     val frameCount = 10000
     val frames = new java.io.ByteArrayOutputStream()
