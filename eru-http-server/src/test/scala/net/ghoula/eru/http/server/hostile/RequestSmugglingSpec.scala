@@ -397,10 +397,12 @@ class RequestSmugglingSpec extends HostileTestBase {
   test("smuggling: OWS-padded Content-Length is accepted and the body is read") {
     requireHostileMode()
     val result = readAll(
-      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:   5   \r\nConnection: close\r\n\r\nhello"
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:   5   \r\nConnection: close\r\n\r\nhello",
+      echoHandler
     )
     assertEquals(result.statuses, List(200))
     assert(!result.statuses.contains(400), s"padded Content-Length must not be rejected: ${result.statuses}")
+    assert(result.bodyLines.contains("hello"), s"expected the echoed body, got ${result.bodyLines}")
   }
 
   test("smuggling: non-hex chunk sizes return 400") {
