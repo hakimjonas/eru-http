@@ -208,8 +208,9 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 | CVE-2026-42055 — nginx upstream HTTP/2 proxying heap overflow | Mitigated | Heap overflow in nginx's upstream HTTP/2 proxying path (`proxy_http_version 2` with `proxy_set_body`). eru-http has no upstream proxy module; the PROXY v2 parser bounds the declared payload at 1 KB and reads exactly (`ProxyProtocolIntegrationSpec`). |
 | CVE-2026-42926 — HTTP/2 request injection | Mitigated | H2 header values go through `HeaderValue.parse` (CR/LF rejected); `:scheme` restricted to http/https; control characters in `:path`/`:authority` rejected by `Uri.parse` (RFC 3986 §2). Pinned by `H2ValidationSpec`. |
 | CVE-2026-28753 — auth header injection | Mitigated | All auth/CORS middleware writes headers through validated setters; CR/LF-bearing CORS origins fail response construction (`MiddlewareSpec`). |
-| CVE-2026-83376 — JSSE | Fixed by the runtime floor 25.0.5 | October 2026 Oracle CPU, CVSS 3.7. Every pinned job sets `java-version: '25.0.5'`. |
-| CVE-2026-83374 — `java.security` | Fixed by the runtime floor 25.0.5 | October 2026 Oracle CPU, CVSS 5.9. Every pinned job sets `java-version: '25.0.5'`. |
+| CVE-2026-83376 — JSSE | Fixed by the runtime floor 25.0.5.1 | October 2026 Oracle CPU, CVSS 3.7. The consumer floor is 25.0.5.1; the composite action default resolves the current 25.x. |
+| CVE-2026-83374 — `java.security` | Fixed by the runtime floor 25.0.5.1 | October 2026 Oracle CPU, CVSS 5.9. The consumer floor is 25.0.5.1; the composite action default resolves the current 25.x. |
+| CVE-2026-114938 — Java4Shell | Fixed by the runtime floor 25.0.5.1 | Affects JDK 25 up to 25.0.5.0.3; fixed in 25.0.5.1. The consumer floor is 25.0.5.1 and `ghoulaCheckVersions` rejects an older runtime. |
 | CVE-2025-23419 — TLS session reuse | Not applicable | One SSLContext per listener (single identity, no second vhost to confuse); the client keys pooled TLS sessions by host:port and JSSE only resumes sessions for the same peer. `verifyHostname=false` is opt-in, testing-only. |
 | CVE-2026-42530 / HTTP/3 CVEs | Not applicable | No HTTP/3 implementation as of 1.0.0; a QUIC transport is planned for after the first stable release (see MANIFESTO.md). |
 | CVE-2026-60005, CVE-2026-56434, CVE-2026-9256, CVE-2026-42945, mp4/charset/resolver classes | Not applicable | No such modules; JVM memory safety. |
@@ -261,9 +262,11 @@ The watch list, each entry naming the action it forces:
 
 Pinned jobs use an exact three-part version and advance only after the weekly `jdk-latest` canary
 is green on that version. Advisories naming SunJSSE or `java.security` skip the soak once the
-canary is green. The consumer floor stays 25.0.5 regardless of the build patch because
-`-release:25` fixes the class file version. Four-part Adoptium releases such as 25.0.5.1 cannot be
-pinned, so the canary may run ahead of the pin.
+canary is green. The consumer runtime floor is 25.0.5.1 for CVE-2026-114938, and
+`ghoulaCheckVersions` rejects an older runtime. The `-release:25` bytecode target is separate from
+this floor: it fixes the class file version to Java 25 and does not set the minimum patch release.
+Four-part Adoptium releases such as 25.0.5.1 cannot be pinned directly with `setup-java`, so the
+composite action defaults to `25` and resolves the current 25.x; the plugin floor is the gate.
 
 ---
 
