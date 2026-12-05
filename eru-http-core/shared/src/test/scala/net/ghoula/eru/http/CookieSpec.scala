@@ -438,6 +438,18 @@ class CookieSpec extends FunSuite {
     assertEquals(Cookie.of("id", "value", domain = Some("Example.COM")).assertSuccess.domain, Some("Example.COM"))
   }
 
+  test("Cookie - accepts a bracketed IPv6 domain literal without DNS lookup") {
+    val cookie = Cookie.of("id", "value", domain = Some("[::1]")).assertSuccess
+    assertEquals(cookie.domain, Some("[::1]"))
+    assert(cookie.domainMatches("[::1]"))
+    assert(!cookie.domainMatches("[::2]"))
+
+    val dns = Cookie.of("id", "value", domain = Some("example.com")).assertSuccess
+    assert(dns.domainMatches("example.com"))
+    assert(dns.domainMatches("sub.example.com"))
+    assert(!dns.domainMatches("other.com"))
+  }
+
   test("Cookie - of rejects invalid domains") {
     val invalid = List(
       "",

@@ -124,7 +124,16 @@ final class H2ServerConnection private (
           s"peer SETTINGS frames within ${H2ServerConnection.SettingsWindowNanos / 1_000_000}ms " +
           "(CVE-2019-9515 mitigation)"
       ).map(_ => ())
-    else connection.applyPeerSettings(entries).flatMap(_ => sendSettingsAck())
+    else
+      connection
+        .applyPeerSettings(entries)
+        .flatMap(_ => sendSettingsAck())
+        .recoverWith { case e: H2Error.FlowControlViolation =>
+          sendGoawayAndFail(
+            H2ErrorCode.FlowControlError,
+            s"Connection flow control window overflow after SETTINGS: ${e.message}"
+          )
+        }
 
   /** Reply to a peer keepalive PING with a PONG, guarded by `pingBudget` (CVE-2019-9512).
     *

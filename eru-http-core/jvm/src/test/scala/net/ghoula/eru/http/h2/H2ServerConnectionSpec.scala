@@ -433,4 +433,41 @@ class H2ServerConnectionSpec extends FunSuite {
         fail(s"Expected SettingsFrame ACK, got ${other.getClass}")
     }
   }
+
+  test("SETTINGS initial-window overflow sends GOAWAY(FLOW_CONTROL_ERROR)") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    val stream = conn.connection.registerPeerStream(1).assertSuccess
+    stream.receiveHeaders(endStream = false).assertSuccess
+    stream.replenishSendWindow(Int.MaxValue - 65535).assertSuccess
+    assertEquals(stream.sendWindow.assertSuccess, Int.MaxValue)
+
+    val settings = H2FrameCodec.settingsFrame(
+      List(SettingsEntry(H2Frame.SettingsParam.InitialWindowSize, 65536))
+    )
+    val encoded = H2FrameCodec.encode(settings)
+    val bytes = new Array[Byte](encoded.remaining)
+    encoded.get(bytes)
+    channel.setReadData(bytes)
+
+    conn.receiveRequest().assertFailure match {
+      case H2Error.ConnectionError(H2ErrorCode.FlowControlError, _) => ()
+      case other => fail(s"Expected ConnectionError(FlowControlError), got $other")
+    }
+
+    val written = ByteBuffer.wrap(channel.getWrittenData)
+    val frames = scala.collection.mutable.ListBuffer[H2ParsedFrame]()
+    while written.remaining >= H2Frame.HeaderSize do {
+      frames += H2FrameCodec.parseFrame(written).assertSuccess
+    }
+
+    frames.collectFirst { case goaway: GoAwayFrame => goaway } match {
+      case Some(goaway) =>
+        assertEquals(goaway.errorCode, H2ErrorCode.FlowControlError.value)
+        assert(goaway.lastStreamId >= 0, s"negative last stream ID ${goaway.lastStreamId}")
+        assert(goaway.lastStreamId <= 1, s"last stream ID ${goaway.lastStreamId} beyond the peer stream")
+      case None => fail(s"Expected a GOAWAY frame, got ${frames.map(_.getClass.getSimpleName)}")
+    }
+  }
 }

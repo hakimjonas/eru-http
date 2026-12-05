@@ -242,6 +242,13 @@ class CoreTypesSpec extends FunSuite {
     )
   }
 
+  test("HeaderName accepts ASCII tokens and rejects non-ASCII letters") {
+    assert(HeaderName.parse("X-Test").isSuccess)
+    assert(HeaderName.parse("x_test").isSuccess)
+    assert(HeaderName.parse("X-é").isFailure)
+    assert(HeaderName.parse("X-世界").isFailure)
+  }
+
   test("Headers are case-insensitive") {
     val headers = (for {
       h1 <- Headers.empty.add("Content-Type", "text/plain")

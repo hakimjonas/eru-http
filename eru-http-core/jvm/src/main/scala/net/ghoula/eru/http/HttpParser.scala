@@ -313,6 +313,8 @@ object HttpParser {
       // distinctly so the request loop can answer 408 while the channel is still open.
       case e: java.net.SocketTimeoutException =>
         HttpError.TimeoutError(s"Request timeout: ${e.getMessage}")
+      case _: MalformedLineException =>
+        HttpError.InvalidRequest(InvalidRequest("Bare LF line ending", "RFC 9112 Section 2.2"))
       case e: Exception =>
         HttpError.NetworkError(s"Error reading line: ${e.getMessage}", Some(e))
     }
@@ -369,7 +371,16 @@ object HttpParser {
     */
   private def parseHeaderLine(line: String): Eru[HttpError, (String, String)] = {
     val colonIndex = line.indexOf(COLON)
-    if colonIndex <= 0 then {
+    if line.nonEmpty && (line.charAt(0) == ' ' || line.charAt(0) == '\t') then {
+      Eru.fail(
+        HttpError.InvalidRequest(
+          InvalidRequest(
+            "Obsolete line folding",
+            "RFC 9112 Section 5.2"
+          )
+        )
+      )
+    } else if colonIndex <= 0 then {
       Eru.fail(
         HttpError.InvalidRequest(
           InvalidRequest(
@@ -379,12 +390,22 @@ object HttpParser {
         )
       )
     } else {
-      val rawName = line.substring(0, colonIndex).trim
+      val rawName = line.substring(0, colonIndex)
       val value = line.substring(colonIndex + 1).trim
 
-      val name = commonHeaderNames.getOrElse(rawName.toLowerCase, rawName)
-
-      Eru.succeed((name, value))
+      if rawName.isEmpty || rawName.exists(c => c == ' ' || c == '\t') then {
+        Eru.fail(
+          HttpError.InvalidRequest(
+            InvalidRequest(
+              "Whitespace between header field name and colon",
+              "RFC 9112 Section 5.1"
+            )
+          )
+        )
+      } else {
+        val name = commonHeaderNames.getOrElse(rawName.toLowerCase, rawName)
+        Eru.succeed((name, value))
+      }
     }
   }
 
@@ -461,18 +482,24 @@ object HttpParser {
 
   /** Parse Content-Length value, rejecting invalid or negative values. */
   private def parseContentLength(value: String): Eru[HttpError, Long] =
-    Eru
-      .effect(value.toLong)
-      .mapError { case _: NumberFormatException =>
+    if value.isEmpty || !value.forall(c => c >= '0' && c <= '9') then {
+      Eru.fail(
         HttpError.InvalidRequest(InvalidRequest(s"Invalid Content-Length: $value", "RFC 9110 Section 8.6"))
-      }
-      .flatMap { length =>
-        if length < 0 then
-          Eru.fail(
-            HttpError.InvalidRequest(InvalidRequest(s"Negative Content-Length: $length", "RFC 9110 Section 8.6"))
-          )
-        else Eru.succeed(length)
-      }
+      )
+    } else {
+      Eru
+        .effect(value.toLong)
+        .mapError { case _: NumberFormatException =>
+          HttpError.InvalidRequest(InvalidRequest(s"Invalid Content-Length: $value", "RFC 9110 Section 8.6"))
+        }
+        .flatMap { length =>
+          if length < 0 then
+            Eru.fail(
+              HttpError.InvalidRequest(InvalidRequest(s"Negative Content-Length: $length", "RFC 9110 Section 8.6"))
+            )
+          else Eru.succeed(length)
+        }
+    }
 
   /** Read chunked message body (Transfer-Encoding: chunked) - streaming version
     *
@@ -641,15 +668,29 @@ object HttpParser {
     */
   private def parseChunkSize(line: String): Eru[HttpError, Int] = {
     val sizeStr = line.split(";", 2)(0).trim
-    Eru.effect {
-      Integer.parseInt(sizeStr, 16)
-    }.mapError { case _: NumberFormatException =>
-      HttpError.InvalidRequest(
-        InvalidRequest(
-          s"Invalid chunk size: $sizeStr",
-          "RFC 9112 Section 7.1"
+    if sizeStr.isEmpty || !sizeStr.forall(c =>
+        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+      )
+    then {
+      Eru.fail(
+        HttpError.InvalidRequest(
+          InvalidRequest(
+            s"Invalid chunk size: $sizeStr",
+            "RFC 9112 Section 7.1"
+          )
         )
       )
+    } else {
+      Eru.effect {
+        Integer.parseInt(sizeStr, 16)
+      }.mapError { case _: NumberFormatException =>
+        HttpError.InvalidRequest(
+          InvalidRequest(
+            s"Invalid chunk size: $sizeStr",
+            "RFC 9112 Section 7.1"
+          )
+        )
+      }
     }
   }
 }

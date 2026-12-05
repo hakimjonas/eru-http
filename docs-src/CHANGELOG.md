@@ -54,6 +54,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/1.1 parser** — header field names are no longer trimmed: whitespace before the colon and
+  obsolete line folding are rejected (RFC 9112 §5.1, §5.2). Content-Length accepts digits only
+  (RFC 9110 §8.6), chunk sizes accept hex digits only (RFC 9112 §7.1), and a bare-LF line ending is
+  a framing error mapped to 400 with Connection: close (RFC 9112 §2.2).
+- **HTTP/2 SETTINGS** — a SETTINGS initial-window delta that overflows an active stream's send
+  window is a connection FLOW_CONTROL_ERROR; the server sends GOAWAY instead of silently ignoring
+  it.
+- **Cookie jar** — host-only cookies for IPv6 and IPv4 origins are stored and returned; a bracketed
+  IPv6 domain literal is validated syntactically without a DNS lookup.
+- **HTTP/2 peer GOAWAY** — the server records a peer GOAWAY, answers with GOAWAY(NoError), drains
+  queued input for up to 250 ms, and closes without RST. Unknown peer error codes are normalized to
+  NoError and never echoed; h2spec 7.1 passes.
+
 - **HTTP/2 client** — a DATA frame on a stream the client never opened, a PUSH_PROMISE, or a
   HEADERS frame on a peer-initiated stream is a connection `PROTOCOL_ERROR` (RFC 9113 Sections
   5.1, 6.6, 8.4). The client advertises `ENABLE_PUSH=0` and caps the completed-response buffer at

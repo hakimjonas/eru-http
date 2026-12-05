@@ -5,6 +5,9 @@ import jdk.net.ExtendedSocketOptions
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, SocketChannel}
 
+/** Framing error raised when a line ends in bare LF instead of CRLF. */
+private[http] final class MalformedLineException(message: String) extends RuntimeException(message)
+
 /** Buffered reader for byte channels.
   *
   * Reads data in chunks and buffers it, which minimizes syscalls compared to byte-by-byte reads.
@@ -85,6 +88,8 @@ private[http] final class BufferedSocketReader(
 
       if foundCR && char == '\n' then {
         lineComplete = true
+      } else if char == '\n' then {
+        throw new MalformedLineException("Bare LF line ending")
       } else if foundCR then {
         lineBuffer.append('\r')
         if char == '\r' then {

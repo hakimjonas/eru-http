@@ -349,7 +349,7 @@ object HeaderName {
   private def isTokenChar(c: Char): Boolean = {
     c match {
       case '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
-      case c if c.isLetterOrDigit => true
+      case c if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') => true
       case _ => false
     }
   }

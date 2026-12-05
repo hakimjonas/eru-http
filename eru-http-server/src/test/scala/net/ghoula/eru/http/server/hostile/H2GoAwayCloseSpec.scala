@@ -229,4 +229,70 @@ class H2GoAwayCloseSpec extends HostileTestBase {
       }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
     }.assertSuccess
   }
+
+  test("SETTINGS initial-window overflow produces GOAWAY(FLOW_CONTROL_ERROR)") {
+    requireHostileMode()
+    withTlsH2Server { address =>
+      Eru.effect {
+        val raw = new Socket(address.host, address.port)
+        try {
+          trustAllSocketFactory.createSocket(raw, address.host, address.port, true) match {
+            case tls: SSLSocket =>
+              try {
+                val params = tls.getSSLParameters
+                params.setApplicationProtocols(Array("h2"))
+                tls.setSSLParameters(params)
+                tls.setSoTimeout(5000)
+                tls.startHandshake()
+
+                val out = tls.getOutputStream
+                out.write(clientPreface)
+                writeFrame(out, 0x4, 0, 0, Array.emptyByteArray)
+
+                val headers = Array.concat(
+                  literalHeader(":method", "POST"),
+                  literalHeader(":scheme", "https"),
+                  literalHeader(":path", "/"),
+                  literalHeader(":authority", s"${address.host}:${address.port}")
+                )
+                writeFrame(out, 0x1, 0x04, 1, headers)
+
+                // Raise stream 1's send window to Int.MaxValue, then a SETTINGS delta of +1 overflows.
+                writeFrame(out, 0x8, 0, 1, ByteBuffer.allocate(4).putInt(Int.MaxValue - 65535).array())
+                writeFrame(out, 0x4, 0, 0, ByteBuffer.allocate(6).putShort(0x4).putInt(65536).array())
+                out.flush()
+
+                val in = new DataInputStream(tls.getInputStream)
+                var frames = List.empty[RawFrame]
+                var cleanEof = false
+                while !cleanEof do {
+                  try frames = frames :+ readFrame(in)
+                  catch {
+                    case _: EOFException => cleanEof = true
+                    case e: SocketException => fail(s"expected EOF, got: ${e.getMessage}")
+                    case e: java.io.IOException => fail(s"expected EOF, got: ${e.getMessage}")
+                  }
+                }
+
+                assert(cleanEof, "expected a clean EOF")
+                val goaways = frames.filter(_.frameType == 0x7)
+                assert(goaways.nonEmpty, s"server sent no GOAWAY; frames: ${frames.map(_.frameType)}")
+                val codes = goaways.map(f => ByteBuffer.wrap(f.payload, 4, 4).getInt)
+                assert(
+                  codes.contains(H2ErrorCode.FlowControlError.value),
+                  s"expected FLOW_CONTROL_ERROR, got $codes"
+                )
+                val lastStreamIds = goaways.map(f => ByteBuffer.wrap(f.payload, 0, 4).getInt & 0x7fffffff)
+                assert(
+                  lastStreamIds.forall(id => id >= 0 && id <= 1),
+                  s"GOAWAY last stream ID must not exceed the peer stream: $lastStreamIds"
+                )
+              } finally Try(tls.close()): Unit
+            case other =>
+              fail(s"expected an SSLSocket, got: ${other.getClass.getName}")
+          }
+        } finally Try(raw.close()): Unit
+      }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+    }.assertSuccess
+  }
 }
