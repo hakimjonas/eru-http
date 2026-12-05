@@ -113,44 +113,47 @@ private[client] final class InMemoryCookieJar(
   private val sequence = new java.util.concurrent.atomic.AtomicLong(0L)
 
   override def add(uri: Uri, cookie: Cookie): Eru[HttpError, Unit] = {
-    Eru.effectTotal {
-      val effectiveDomain = cookie.domain.getOrElse(uri.host.getOrElse(""))
-      val effectivePath = cookie.path.getOrElse(defaultPath(uri.path))
-      val normalizedCookie = cookie.copy(
-        domain = Some(effectiveDomain),
-        path = Some(effectivePath)
-      )
-      val key = CookieKey(effectiveDomain, effectivePath, cookie.name)
+    val effectiveDomain = cookie.domain.getOrElse(uri.host.getOrElse(""))
+    val effectivePath = cookie.path.getOrElse(defaultPath(uri.path))
 
-      val host = uri.host.getOrElse("")
-      val domainAllowed = cookie.domain.forall { domain =>
-        val bare = domain.stripPrefix(".").toLowerCase
-        bare.contains(".") &&
-        !InMemoryCookieJar.PublicSuffixes.contains(bare) &&
-        (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
-      }
+    cookie
+      .withDomain(Some(effectiveDomain))
+      .flatMap(_.withPath(Some(effectivePath)))
+      .mapError(HttpError.InvalidCookie.apply)
+      .flatMap { normalizedCookie =>
+        Eru.effectTotal {
+          val key = CookieKey(effectiveDomain, effectivePath, cookie.name)
 
-      val bytes = normalizedCookie.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length +
-        normalizedCookie.value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
-
-      this.synchronized {
-        if domainAllowed && bytes <= maxCookieBytes && maxCookiesPerDomain > 0 && maxTotalCookies > 0 then {
-          val replaced = Option(cookies.remove(key)).isDefined
-
-          if !replaced then {
-            evictExpired()
-            while domainCount(effectiveDomain) >= maxCookiesPerDomain && evictOldestIn(effectiveDomain) do ()
-            while cookies.size() >= maxTotalCookies && evictOldest() do ()
+          val host = uri.host.getOrElse("")
+          val domainAllowed = cookie.domain.forall { domain =>
+            val bare = domain.stripPrefix(".").toLowerCase
+            bare.contains(".") &&
+            !InMemoryCookieJar.PublicSuffixes.contains(bare) &&
+            (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
           }
 
-          val fits = replaced ||
-            (domainCount(effectiveDomain) < maxCookiesPerDomain && cookies.size() < maxTotalCookies)
+          val bytes = normalizedCookie.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length +
+            normalizedCookie.value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
 
-          if fits then { cookies.put(key, Stored(normalizedCookie, sequence.incrementAndGet())); () }
+          this.synchronized {
+            if domainAllowed && bytes <= maxCookieBytes && maxCookiesPerDomain > 0 && maxTotalCookies > 0 then {
+              val replaced = Option(cookies.remove(key)).isDefined
+
+              if !replaced then {
+                evictExpired()
+                while domainCount(effectiveDomain) >= maxCookiesPerDomain && evictOldestIn(effectiveDomain) do ()
+                while cookies.size() >= maxTotalCookies && evictOldest() do ()
+              }
+
+              val fits = replaced ||
+                (domainCount(effectiveDomain) < maxCookiesPerDomain && cookies.size() < maxTotalCookies)
+
+              if fits then { cookies.put(key, Stored(normalizedCookie, sequence.incrementAndGet())); () }
+            }
+          }
+          ()
         }
       }
-      ()
-    }
   }
 
   override def getCookies(uri: Uri): Eru[HttpError, List[Cookie]] = {

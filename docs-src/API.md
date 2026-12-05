@@ -42,9 +42,9 @@ The public surface of @VERSION@. Types marked opaque have validating constructor
 | `MediaType` | Parsed MIME type with parameters. Constants: `applicationJson`, `textPlain`, `textHtml`, `textEventStream`, `multipartFormData`, and shortcuts `json`, `xml`, `html`, `text`, `binary`. |
 | `CacheControl` / `CacheDirective` | RFC 9111 directives with parse/serialize round-trips. |
 | `AcceptQuery` / `QueryMediaRange` | The `Accept-Query` response field (RFC 10008 Section 3): a validated Structured Fields List (RFC 9651) of query media ranges. `parse`, `value`, `fromMediaTypes`, `accepts`; emitted with `Response.withAcceptQuery`. |
-| `ETag` | Strong/weak entity tags. `ETag.strong`, `weak`, `fromBytes`, `headerValue`, `matches`, `matchesAny`. |
+| `ETag` | Opaque strong/weak entity tag. `ETag.of(value, weak)` validates the opaque-tag; `parse`, `parseMultiple`, `fromContent`, `fromContentWeak`, `fromBytes`; extensions `value`, `weak`, `headerValue`, `matches`, `matchesAny`. |
 | `HttpDate` | RFC 9110 date parsing and formatting. |
-| `Cookie` / `SameSite` | RFC 6265 cookie parsing and serialization. |
+| `Cookie` / `SameSite` | Opaque RFC 6265 cookie. `Cookie.of` validates every field; `parseSetCookie` and `parseCookie` are the wire parsers; extensions `name`, `value`, `domain`, `path`, `expires`, `maxAge`, `secure`, `httpOnly`, `sameSite`, `toSetCookieHeader`, `toCookieHeader`; validated `withName`, `withValue`, `withDomain`, `withPath`; total `withExpires`, `withMaxAge`, `withSecure`, `withHttpOnly`, `withSameSite`. |
 | `Multipart` / `Part` | RFC 7578 form data. `Part.formField`, `Part.file`, `Part.fileFromBytes`; `Multipart.formData`, `toBody`, `contentType`. |
 | `ServerSentEvent` | Event construction (`data`, `event`, `comment`), `parse`, `toSSE`, `toChunkStream`. |
 | `TlsConfig` / `TlsVersion` | TLS settings: `default`, `insecure`, `tls13Only`, `disabled`; versions `TLSv1_2`, `TLSv1_3`. |
