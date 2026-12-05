@@ -6,6 +6,8 @@ import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 import net.ghoula.eru.*
 import net.ghoula.eru.http.SSLSocketChannel
 
+import H2ServerConnection.PeerGoaway
+
 /** HTTP/2 server connection handler.
   *
   * Manages a single HTTP/2 connection from the server side including:
@@ -350,7 +352,8 @@ final class H2ServerConnection private (
     * @return
     *   Eru effect with (streamId, headers, optional body)
     */
-  def receiveRequest(): Eru[H2Error, (Int, List[(String, String)], Option[Array[Byte]])] = {
+  private[http] def receiveRequest()
+    : Eru[H2Error | PeerGoaway.type, (Int, List[(String, String)], Option[Array[Byte]])] = {
     receiveRequestHeaders().flatMap { case (streamId, headers, endStream) =>
       if endStream then {
         Eru.succeed((streamId, headers, None))
@@ -370,7 +373,7 @@ final class H2ServerConnection private (
     * Handles both single HEADERS frames and HEADERS + CONTINUATION sequences per RFC 9113. Per RFC
     * 9113 Section 7, unknown error codes in a received GOAWAY must not trigger special behavior.
     */
-  private def receiveRequestHeaders(): Eru[H2Error, (Int, List[(String, String)], Boolean)] = {
+  private def receiveRequestHeaders(): Eru[H2Error | PeerGoaway.type, (Int, List[(String, String)], Boolean)] = {
     readFrameLoop { frame =>
       frame match {
         case headers: HeadersFrame =>
@@ -410,16 +413,11 @@ final class H2ServerConnection private (
 
         case goaway: GoAwayFrame =>
           val errorCode = H2ErrorCode.fromValueOrNoError(goaway.errorCode)
-          connection.receiveGoaway(goaway.lastStreamId, errorCode).flatMap { _ =>
-            Eru.fail(
-              H2Error.ConnectionError(
-                errorCode,
-                Some(
-                  s"GOAWAY received: lastStreamId=${goaway.lastStreamId}, debug=${new String(goaway.debugData, "UTF-8")}"
-                )
-              )
-            )
-          }
+          h2log(
+            s"GOAWAY received: lastStreamId=${goaway.lastStreamId}, code=${goaway.errorCode}, " +
+              s"debug=${new String(goaway.debugData, "UTF-8")}"
+          )
+          connection.receiveGoaway(goaway.lastStreamId, errorCode).flatMap(_ => Eru.fail(PeerGoaway))
 
         case rst: RstStreamFrame =>
           if rst.streamId == 0 then {
@@ -681,11 +679,14 @@ final class H2ServerConnection private (
     * rapid-reset budget check. A trailer HEADERS on this stream must set END_STREAM per RFC 9113
     * Section 8.1 and must not contain pseudo-headers.
     */
-  private def receiveData(streamId: Int, expectedContentLength: Option[Long]): Eru[H2Error, Array[Byte]] = {
+  private def receiveData(
+    streamId: Int,
+    expectedContentLength: Option[Long]
+  ): Eru[H2Error | PeerGoaway.type, Array[Byte]] = {
     val chunks = scala.collection.mutable.ArrayBuffer[Array[Byte]]()
     var totalReceived: Long = 0
 
-    def loop(): Eru[H2Error, Array[Byte]] = {
+    def loop(): Eru[H2Error | PeerGoaway.type, Array[Byte]] = {
       readFrame().flatMap { frame =>
         frame match {
           case data: DataFrame if data.streamId == streamId =>
@@ -765,14 +766,8 @@ final class H2ServerConnection private (
 
           case goaway: GoAwayFrame =>
             val errorCode = H2ErrorCode.fromValueOrNoError(goaway.errorCode)
-            connection.receiveGoaway(goaway.lastStreamId, errorCode).flatMap { _ =>
-              Eru.fail(
-                H2Error.ConnectionError(
-                  errorCode,
-                  Some(s"GOAWAY received: lastStreamId=${goaway.lastStreamId}")
-                )
-              )
-            }
+            h2log(s"GOAWAY received while reading DATA: lastStreamId=${goaway.lastStreamId}, code=${goaway.errorCode}")
+            connection.receiveGoaway(goaway.lastStreamId, errorCode).flatMap(_ => Eru.fail(PeerGoaway))
 
           case rst: RstStreamFrame if rst.streamId == streamId =>
             applyPeerReset(streamId).flatMap { _ =>
@@ -903,7 +898,7 @@ final class H2ServerConnection private (
     * check that catches SETTINGS frames which arrived in the same TCP segment as the HEADERS frame.
     * For non-SSL channels this optimization is skipped.
     */
-  private def processPendingControlFrames(): Eru[H2Error, Unit] = {
+  private def processPendingControlFrames(): Eru[H2Error | PeerGoaway.type, Unit] = {
     h2log("processPendingControlFrames: checking for buffered data")
     Eru.effect {
       channel match {
@@ -933,7 +928,7 @@ final class H2ServerConnection private (
     * are unexpected here and cause an error (shouldn't happen in normal operation since we only
     * call this between request/response).
     */
-  private def readPendingControlFrame(): Eru[H2Error, Unit] = {
+  private def readPendingControlFrame(): Eru[H2Error | PeerGoaway.type, Unit] = {
     readFrame().flatMap { frame =>
       frame match {
         case settings: SettingsFrame if settings.isAck =>
@@ -955,7 +950,7 @@ final class H2ServerConnection private (
         case goaway: GoAwayFrame =>
           val errorCode = H2ErrorCode.fromValueOrNoError(goaway.errorCode)
           h2log(s"readPendingControlFrame: GOAWAY $errorCode")
-          connection.receiveGoaway(goaway.lastStreamId, errorCode)
+          connection.receiveGoaway(goaway.lastStreamId, errorCode).flatMap(_ => Eru.fail(PeerGoaway))
 
         case _: PingFrame =>
           h2log("readPendingControlFrame: PING ACK")
@@ -1033,8 +1028,10 @@ final class H2ServerConnection private (
   }
 
   /** Read frames in a loop until we get the expected result. */
-  private def readFrameLoop[A](handler: H2ParsedFrame => Eru[H2Error, Option[A]]): Eru[H2Error, A] = {
-    def loop(): Eru[H2Error, A] = {
+  private def readFrameLoop[A](
+    handler: H2ParsedFrame => Eru[H2Error | PeerGoaway.type, Option[A]]
+  ): Eru[H2Error | PeerGoaway.type, A] = {
+    def loop(): Eru[H2Error | PeerGoaway.type, A] = {
       readFrame().flatMap { frame =>
         handler(frame).flatMap {
           case Some(result) => Eru.succeed(result)
@@ -1055,6 +1052,13 @@ final class H2ServerConnection private (
 }
 
 object H2ServerConnection {
+
+  /** The peer sent GOAWAY. This is a clean shutdown signal, not an [[H2Error]].
+    *
+    * The peer's error code and last stream ID are recorded in the connection state. The server
+    * answers with GOAWAY(NoError) and closes gracefully.
+    */
+  private[http] case object PeerGoaway
 
   /** HTTP/2 rapid-reset mitigation (CVE-2023-44487).
     *

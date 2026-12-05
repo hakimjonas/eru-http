@@ -4,6 +4,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, SocketChannel, WritableByteChannel}
 import javax.net.ssl.SSLEngineResult.{HandshakeStatus, Status}
 import javax.net.ssl.{SSLContext, SSLEngine}
+import scala.concurrent.duration.*
 
 /** TLS wrapper for SocketChannel implementing channel interfaces.
   *
@@ -410,12 +411,12 @@ final class SSLSocketChannel private (
     */
   def hasBufferedData: Boolean = appInBuffer.hasRemaining
 
-  /** Close the TLS channel.
+  /** Send the TLS close_notify alert without closing the socket.
     *
-    * Sends TLS close_notify alert and closes the underlying socket.
+    * A graceful shutdown sends close_notify, drains the peer's pending input, and then closes the
+    * socket. Splitting the alert from the close lets the caller bound the drain.
     */
-  override def close(): Unit = {
-    log("close() called")
+  private def shutdownOutput(): Unit = {
     if socket.isOpen then {
       try {
         engine.closeOutbound()
@@ -425,10 +426,53 @@ final class SSLSocketChannel private (
         writeAll(netOutBuffer)
       } catch {
         case _: Exception => ()
-      } finally {
-        socket.close()
       }
     }
+  }
+
+  /** Gracefully close the TLS channel.
+    *
+    * Sends TLS close_notify, drains the raw input until EOF or `drainTimeout`, then closes the
+    * socket. The drain deadline bounds how long a peer can hold the connection open during close.
+    */
+  private[http] def gracefulClose(drainTimeout: FiniteDuration): Unit = {
+    if socket.isOpen then {
+      shutdownOutput()
+      try {
+        val rawSocket = socket.socket()
+        val deadline = System.nanoTime() + drainTimeout.toNanos
+        val input = rawSocket.getInputStream
+        val drainBuffer = new Array[Byte](8192)
+        var done = false
+        while !done && System.nanoTime() < deadline do {
+          val remainingMillis = math.max(1L, (deadline - System.nanoTime()) / 1_000_000L).toInt
+          rawSocket.setSoTimeout(remainingMillis)
+          try {
+            val read = input.read(drainBuffer)
+            if read < 0 then done = true
+          } catch {
+            case _: java.net.SocketTimeoutException => done = true
+            case _: java.io.IOException => done = true
+          }
+        }
+      } catch {
+        case _: Exception => ()
+      } finally {
+        try socket.close()
+        catch { case _: Exception => () }
+      }
+    }
+  }
+
+  /** Close the TLS channel.
+    *
+    * Sends TLS close_notify alert and closes the underlying socket immediately. Use
+    * [[gracefulClose]] when the peer may still have unread data queued.
+    */
+  override def close(): Unit = {
+    shutdownOutput()
+    try socket.close()
+    catch { case _: Exception => () }
   }
 }
 

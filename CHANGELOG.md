@@ -47,6 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 peer GOAWAY** — the server records a peer GOAWAY, answers with GOAWAY(NoError), drains
+  queued input for up to 250 ms, and closes without RST. Unknown peer error codes are recorded but
+  never echoed; h2spec 7.1 passes.
 - **HTTP/2 client** — a DATA frame on a stream the client never opened, a PUSH_PROMISE, or a
   HEADERS frame on a peer-initiated stream is a connection `PROTOCOL_ERROR` (RFC 9113 Sections
   5.1, 6.6, 8.4). The client advertises `ENABLE_PUSH=0` and caps the completed-response buffer at
