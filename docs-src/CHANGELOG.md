@@ -39,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   channel, so `attempt`, `mapError`, and `ensure` observe it; defects have a first-class
   `Eru.defect` path. No API change in this project.
 
+- **WebSocket fragmentation state** — `WebSocketFrameParser.FragmentationState` now carries the
+  growable message buffer instead of an `Array[Byte]`, so an interleaved control frame no longer
+  copies the fragments received so far. The `accumulatedData` accessor still returns a snapshot
+  copy for callers that read it, but the parser does not use it. Code that constructs the state
+  from an array or pattern-matches its `accumulatedData` field must be updated; the client and
+  server receive loops are unchanged.
+- **Cookie and ETag** — `Cookie` and `ETag` are opaque types with validated `of` constructors. The
+  public `Cookie` case-class `copy`, `ETag.strong`, and `ETag.weak` are removed; use `Cookie.of`,
+  `ETag.of`, the wire parsers, or the validated
+  `withName`/`withValue`/`withDomain`/`withPath` builders. Source-breaking alpha change.
+
 ### Fixed
 
 - **HTTP/2 client** — a DATA frame on a stream the client never opened, a PUSH_PROMISE, or a

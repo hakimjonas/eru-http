@@ -9,130 +9,255 @@ import net.ghoula.eru.prelude.*
 
 /** HTTP Cookie as defined in RFC 6265.
   *
-  * A cookie with all its attributes as specified in the Set-Cookie header.
-  *
-  * @param name
-  *   Cookie name (case-sensitive)
-  * @param value
-  *   Cookie value
-  * @param domain
-  *   Optional domain attribute (RFC 6265 Section 5.2.3)
-  * @param path
-  *   Optional path attribute (RFC 6265 Section 5.2.4)
-  * @param expires
-  *   Optional expiration time (RFC 6265 Section 5.2.1)
-  * @param maxAge
-  *   Optional max-age in seconds (RFC 6265 Section 5.2.2)
-  * @param secure
-  *   Secure flag - cookie only sent over HTTPS
-  * @param httpOnly
-  *   HttpOnly flag - cookie not accessible via JavaScript
-  * @param sameSite
-  *   SameSite attribute for CSRF protection
+  * A cookie with all its attributes as specified in the Set-Cookie header. Values are validated by
+  * [[Cookie.of]]; the wire parsers [[Cookie.parseSetCookie]] and [[Cookie.parseCookie]] are the
+  * entry points for untrusted input.
   */
-final case class Cookie(
-  name: String,
-  value: String,
-  domain: Option[String] = None,
-  path: Option[String] = None,
-  expires: Option[Instant] = None,
-  maxAge: Option[Long] = None,
-  secure: Boolean = false,
-  httpOnly: Boolean = false,
-  sameSite: Option[SameSite] = None
-) derives CanEqual {
-
-  /** Converts this cookie to a Set-Cookie header value per RFC 6265 Section 4.1.
-    *
-    * Format: name=value; Domain=example.com; Path=/; Expires=...; Max-Age=...; Secure; HttpOnly;
-    * SameSite=Lax
-    */
-  def toSetCookieHeader: String = {
-    val parts = scala.collection.mutable.ArrayBuffer[String]()
-
-    parts += s"$name=$value"
-
-    domain.foreach(d => parts += s"Domain=$d")
-    path.foreach(p => parts += s"Path=$p")
-    expires.foreach { exp =>
-      val formatted = DateTimeFormatter.RFC_1123_DATE_TIME
-        .withZone(ZoneOffset.UTC)
-        .format(exp)
-      parts += s"Expires=$formatted"
-    }
-    maxAge.foreach(ma => parts += s"Max-Age=$ma")
-    if secure then parts += "Secure"
-    if httpOnly then parts += "HttpOnly"
-    sameSite.foreach(ss => parts += s"SameSite=${ss.value}")
-
-    parts.mkString("; ")
-  }
-
-  /** Converts this cookie to a Cookie header value per RFC 6265 Section 4.2.
-    *
-    * Format: name=value (only name and value, no attributes)
-    */
-  def toCookieHeader: String = s"$name=$value"
-
-  /** Checks if this cookie has expired.
-    *
-    * @param now
-    *   the current time to compare against (defaults to Instant.now())
-    * @return
-    *   true if the cookie has expired
-    */
-  def isExpired(now: Instant = Instant.now()): Boolean = {
-    expires.exists(exp => now.isAfter(exp)) ||
-    maxAge.exists(_ <= 0)
-  }
-
-  /** Checks if this cookie matches the given domain per RFC 6265 Section 5.1.3.
-    *
-    * Domain matching rules:
-    *   - Cookie domain must be a suffix of the request domain
-    *   - Request domain must domain-match the cookie domain
-    *
-    * @param requestDomain
-    *   the domain to match against
-    * @return
-    *   true if the cookie matches the request domain
-    */
-  def domainMatches(requestDomain: String): Boolean = {
-    domain match {
-      case None => true
-      case Some(cookieDomain) =>
-        val reqDomain = requestDomain.toLowerCase
-        val ckDomain = cookieDomain.toLowerCase.stripPrefix(".")
-
-        reqDomain == ckDomain || reqDomain.endsWith(s".$ckDomain")
-    }
-  }
-
-  /** Checks if this cookie matches the given path per RFC 6265 Section 5.1.4.
-    *
-    * Path matching rules:
-    *   - Cookie path must be a prefix of the request path
-    *   - Request path must path-match the cookie path (a prefix only matches at a `/` boundary:
-    *     either the cookie path ends with `/` or the next request-path character is `/`)
-    *
-    * @param requestPath
-    *   the path to match against
-    * @return
-    *   true if the cookie matches the request path
-    */
-  def pathMatches(requestPath: String): Boolean = {
-    path match {
-      case None => true
-      case Some(cookiePath) =>
-        if requestPath == cookiePath then true
-        else if requestPath.startsWith(cookiePath) then
-          cookiePath.endsWith("/") || requestPath.charAt(cookiePath.length) == '/'
-        else false
-    }
-  }
-}
+opaque type Cookie = Cookie.Data
 
 object Cookie {
+
+  /** Internal representation. Only [[Cookie.of]] and the wire parsers build it. */
+  private[http] final case class Data(
+    name: String,
+    value: String,
+    domain: Option[String] = None,
+    path: Option[String] = None,
+    expires: Option[Instant] = None,
+    maxAge: Option[Long] = None,
+    secure: Boolean = false,
+    httpOnly: Boolean = false,
+    sameSite: Option[SameSite] = None
+  )
+
+  given CanEqual[Cookie, Cookie] = CanEqual.derived
+
+  extension (cookie: Cookie) {
+
+    /** Cookie name (case-sensitive). */
+    def name: String = cookie.name
+
+    /** Cookie value. */
+    def value: String = cookie.value
+
+    /** Optional domain attribute (RFC 6265 Section 5.2.3). */
+    def domain: Option[String] = cookie.domain
+
+    /** Optional path attribute (RFC 6265 Section 5.2.4). */
+    def path: Option[String] = cookie.path
+
+    /** Optional expiration time (RFC 6265 Section 5.2.1). */
+    def expires: Option[Instant] = cookie.expires
+
+    /** Optional max-age in seconds (RFC 6265 Section 5.2.2). */
+    def maxAge: Option[Long] = cookie.maxAge
+
+    /** Secure flag - cookie only sent over HTTPS. */
+    def secure: Boolean = cookie.secure
+
+    /** HttpOnly flag - cookie not accessible via JavaScript. */
+    def httpOnly: Boolean = cookie.httpOnly
+
+    /** SameSite attribute for CSRF protection. */
+    def sameSite: Option[SameSite] = cookie.sameSite
+
+    /** Replaces the name after validating it as an RFC 6265 token. */
+    def withName(name: String): Eru[InvalidCookie, Cookie] =
+      if isValidCookieName(name) then Eru.succeed(cookie.copy(name = name))
+      else Eru.fail(InvalidCookie(name, "Invalid cookie name"))
+
+    /** Replaces the value after validating it as an RFC 6265 cookie-value. */
+    def withValue(value: String): Eru[InvalidCookie, Cookie] =
+      if isValidCookieValue(value) then Eru.succeed(cookie.copy(value = value))
+      else Eru.fail(InvalidCookie(value, "Invalid cookie value"))
+
+    /** Replaces or clears the domain, normalizing a leading dot. */
+    def withDomain(domain: Option[String]): Eru[InvalidCookie, Cookie] = {
+      val normalized = domain.map(_.stripPrefix("."))
+      if normalized.forall(isValidDomain) then Eru.succeed(cookie.copy(domain = normalized))
+      else Eru.fail(InvalidCookie(domain.getOrElse(""), "Invalid cookie domain"))
+    }
+
+    /** Replaces the domain after validating it and normalizing a leading dot. */
+    def withDomain(domain: String): Eru[InvalidCookie, Cookie] = withDomain(Some(domain))
+
+    /** Replaces or clears the path after validating it as an RFC 6265 path-value. */
+    def withPath(path: Option[String]): Eru[InvalidCookie, Cookie] =
+      if path.forall(isValidPath) then Eru.succeed(cookie.copy(path = path))
+      else Eru.fail(InvalidCookie(path.getOrElse(""), "Invalid cookie path"))
+
+    /** Replaces the path after validating it as an RFC 6265 path-value. */
+    def withPath(path: String): Eru[InvalidCookie, Cookie] = withPath(Some(path))
+
+    /** Replaces or clears the expiration time. */
+    def withExpires(expires: Option[Instant]): Cookie = cookie.copy(expires = expires)
+
+    /** Replaces or clears the max-age in seconds. */
+    def withMaxAge(maxAge: Option[Long]): Cookie = cookie.copy(maxAge = maxAge)
+
+    /** Sets or clears the Secure flag. */
+    def withSecure(secure: Boolean): Cookie = cookie.copy(secure = secure)
+
+    /** Sets or clears the HttpOnly flag. */
+    def withHttpOnly(httpOnly: Boolean): Cookie = cookie.copy(httpOnly = httpOnly)
+
+    /** Replaces or clears the SameSite attribute. */
+    def withSameSite(sameSite: Option[SameSite]): Cookie = cookie.copy(sameSite = sameSite)
+
+    /** Converts this cookie to a Set-Cookie header value per RFC 6265 Section 4.1.
+      *
+      * Format: name=value; Domain=example.com; Path=/; Expires=...; Max-Age=...; Secure; HttpOnly;
+      * SameSite=Lax
+      */
+    def toSetCookieHeader: String = {
+      val parts = scala.collection.mutable.ArrayBuffer[String]()
+
+      parts += s"$name=$value"
+
+      domain.foreach(d => parts += s"Domain=$d")
+      path.foreach(p => parts += s"Path=$p")
+      expires.foreach { exp =>
+        val formatted = DateTimeFormatter.RFC_1123_DATE_TIME
+          .withZone(ZoneOffset.UTC)
+          .format(exp)
+        parts += s"Expires=$formatted"
+      }
+      maxAge.foreach(ma => parts += s"Max-Age=$ma")
+      if secure then parts += "Secure"
+      if httpOnly then parts += "HttpOnly"
+      sameSite.foreach(ss => parts += s"SameSite=${ss.value}")
+
+      parts.mkString("; ")
+    }
+
+    /** Converts this cookie to a Cookie header value per RFC 6265 Section 4.2.
+      *
+      * Format: name=value (only name and value, no attributes)
+      */
+    def toCookieHeader: String = s"$name=$value"
+
+    /** Checks if this cookie has expired.
+      *
+      * @param now
+      *   the current time to compare against (defaults to Instant.now())
+      * @return
+      *   true if the cookie has expired
+      */
+    def isExpired(now: Instant = Instant.now()): Boolean = {
+      expires.exists(exp => now.isAfter(exp)) ||
+      maxAge.exists(_ <= 0)
+    }
+
+    /** Checks if this cookie matches the given domain per RFC 6265 Section 5.1.3.
+      *
+      * Domain matching rules:
+      *   - Cookie domain must be a suffix of the request domain
+      *   - Request domain must domain-match the cookie domain
+      *
+      * @param requestDomain
+      *   the domain to match against
+      * @return
+      *   true if the cookie matches the request domain
+      */
+    def domainMatches(requestDomain: String): Boolean = {
+      domain match {
+        case None => true
+        case Some(cookieDomain) =>
+          val reqDomain = requestDomain.toLowerCase
+          val ckDomain = cookieDomain.toLowerCase.stripPrefix(".")
+
+          reqDomain == ckDomain || reqDomain.endsWith(s".$ckDomain")
+      }
+    }
+
+    /** Checks if this cookie matches the given path per RFC 6265 Section 5.1.4.
+      *
+      * Path matching rules:
+      *   - Cookie path must be a prefix of the request path
+      *   - Request path must path-match the cookie path (a prefix only matches at a `/` boundary:
+      *     either the cookie path ends with `/` or the next request-path character is `/`)
+      *
+      * @param requestPath
+      *   the path to match against
+      * @return
+      *   true if the cookie matches the request path
+      */
+    def pathMatches(requestPath: String): Boolean = {
+      path match {
+        case None => true
+        case Some(cookiePath) =>
+          if requestPath == cookiePath then true
+          else if requestPath.startsWith(cookiePath) then
+            cookiePath.endsWith("/") || requestPath.charAt(cookiePath.length) == '/'
+          else false
+      }
+    }
+  }
+
+  /** Creates a cookie after validating every field.
+    *
+    * The name and value must satisfy the RFC 6265 grammar. The optional domain and path reject
+    * control characters and the separators that would break the Set-Cookie grammar; a leading dot
+    * on the domain is removed.
+    *
+    * @return
+    *   the cookie, or an InvalidCookie naming the first invalid field
+    */
+  def of(
+    name: String,
+    value: String,
+    domain: Option[String] = None,
+    path: Option[String] = None,
+    expires: Option[Instant] = None,
+    maxAge: Option[Long] = None,
+    secure: Boolean = false,
+    httpOnly: Boolean = false,
+    sameSite: Option[SameSite] = None
+  ): Eru[InvalidCookie, Cookie] = {
+    val normalizedDomain = domain.map(_.stripPrefix("."))
+
+    if !isValidCookieName(name) then {
+      Eru.fail(InvalidCookie(name, "Invalid cookie name"))
+    } else if !isValidCookieValue(value) then {
+      Eru.fail(InvalidCookie(value, "Invalid cookie value"))
+    } else if !normalizedDomain.forall(isValidDomain) then {
+      Eru.fail(InvalidCookie(domain.getOrElse(""), "Invalid cookie domain"))
+    } else if !path.forall(isValidPath) then {
+      Eru.fail(InvalidCookie(path.getOrElse(""), "Invalid cookie path"))
+    } else {
+      Eru.succeed(
+        Data(
+          name,
+          value,
+          normalizedDomain,
+          path,
+          expires,
+          maxAge,
+          secure,
+          httpOnly,
+          sameSite
+        )
+      )
+    }
+  }
+
+  /** Builds a cookie without validation.
+    *
+    * Internal only: used for constants and tests. Untrusted input goes through [[of]] or the wire
+    * parsers.
+    */
+  private[http] def unsafe(
+    name: String,
+    value: String,
+    domain: Option[String] = None,
+    path: Option[String] = None,
+    expires: Option[Instant] = None,
+    maxAge: Option[Long] = None,
+    secure: Boolean = false,
+    httpOnly: Boolean = false,
+    sameSite: Option[SameSite] = None
+  ): Cookie =
+    Data(name, value, domain.map(_.stripPrefix(".")), path, expires, maxAge, secure, httpOnly, sameSite)
 
   /** Parses a Set-Cookie header value per RFC 6265 Section 4.1.
     *
@@ -163,78 +288,50 @@ object Cookie {
           val name = nameValue.substring(0, eqIdx).trim
           val value = nameValue.substring(eqIdx + 1).trim
 
-          if !isValidCookieName(name) then {
-            Eru.fail(InvalidCookie(name, "Invalid cookie name"))
-          } else if !isValidCookieValue(value) then {
-            Eru.fail(InvalidCookie(value, "Invalid cookie value"))
-          } else {
-            final case class Attrs(
-              domain: Option[String] = None,
-              path: Option[String] = None,
-              expires: Option[Instant] = None,
-              maxAge: Option[Long] = None,
-              secure: Boolean = false,
-              httpOnly: Boolean = false,
-              sameSite: Option[SameSite] = None
-            )
+          val attributes = parts.tail.foldLeft(Map.empty[String, Option[String]]) { (acc, part) =>
+            val attrEqIdx = part.indexOf('=')
+            val (attrName, attrValue) =
+              if attrEqIdx >= 0 then
+                (part.substring(0, attrEqIdx).trim.toLowerCase, Some(part.substring(attrEqIdx + 1).trim))
+              else (part.trim.toLowerCase, None)
 
-            val attrs = parts.tail.foldLeft(Attrs()) { (acc, part) =>
-              val eqIdx = part.indexOf('=')
-              val (attrName, attrValue) =
-                if eqIdx >= 0 then (part.substring(0, eqIdx).trim.toLowerCase, Some(part.substring(eqIdx + 1).trim))
-                else (part.toLowerCase, None)
+            attrName match {
+              case "domain" | "path" | "expires" | "max-age" | "samesite" | "secure" | "httponly" =>
+                acc.updated(attrName, attrValue)
+              case _ =>
+                acc
+            }
+          }
 
-              attrName match {
-                case "domain" =>
-                  attrValue.map(d => acc.copy(domain = Some(d.stripPrefix(".")))).getOrElse(acc)
-                case "path" =>
-                  attrValue.map(p => acc.copy(path = Some(p))).getOrElse(acc)
-                case "expires" =>
-                  attrValue.flatMap { exp =>
-                    try {
-                      Some(Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(exp)))
-                    } catch {
-                      case _ =>
-                        None
-                    }
-                  }.map(e => acc.copy(expires = Some(e))).getOrElse(acc)
-                case "max-age" =>
-                  attrValue.flatMap { ma =>
-                    try {
-                      Some(ma.toLong)
-                    } catch {
-                      case _: NumberFormatException =>
-                        None
-                    }
-                  }.map(m => acc.copy(maxAge = Some(m))).getOrElse(acc)
-                case "secure" =>
-                  acc.copy(secure = true)
-                case "httponly" =>
-                  acc.copy(httpOnly = true)
-                case "samesite" =>
-                  attrValue
-                    .flatMap(SameSite.parseOption)
-                    .map(s => acc.copy(sameSite = Some(s)))
-                    .getOrElse(acc)
+          val domain = attributes.get("domain").flatten.map(_.stripPrefix("."))
+          val path = attributes.get("path").flatten
+          val expires = attributes
+            .get("expires")
+            .flatten
+            .flatMap { exp =>
+              try {
+                Some(Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(exp)))
+              } catch {
                 case _ =>
-                  acc
+                  None
               }
             }
+          val maxAge = attributes
+            .get("max-age")
+            .flatten
+            .flatMap { ma =>
+              try {
+                Some(ma.toLong)
+              } catch {
+                case _: NumberFormatException =>
+                  None
+              }
+            }
+          val secure = attributes.contains("secure")
+          val httpOnly = attributes.contains("httponly")
+          val sameSite = attributes.get("samesite").flatten.flatMap(SameSite.parseOption)
 
-            Eru.succeed(
-              Cookie(
-                name,
-                value,
-                attrs.domain,
-                attrs.path,
-                attrs.expires,
-                attrs.maxAge,
-                attrs.secure,
-                attrs.httpOnly,
-                attrs.sameSite
-              )
-            )
-          }
+          of(name, value, domain, path, expires, maxAge, secure, httpOnly, sameSite)
         }
       }
     }
@@ -262,13 +359,7 @@ object Cookie {
         } else {
           val name = part.substring(0, eqIdx).trim
           val value = part.substring(eqIdx + 1).trim
-          if !isValidCookieName(name) then {
-            Eru.fail(InvalidCookie(name, "Invalid cookie name"))
-          } else if !isValidCookieValue(value) then {
-            Eru.fail(InvalidCookie(value, "Invalid cookie value"))
-          } else {
-            Eru.succeed(Cookie(name, value))
-          }
+          of(name, value)
         }
       }
     }
@@ -319,6 +410,40 @@ object Cookie {
       case c if c >= 0x3c && c <= 0x5b => true
       case c if c >= 0x5d && c <= 0x7e => true
       case _ => false
+    }
+  }
+
+  /** Validates a domain-value as a sequence of DNS labels (RFC 6265 Section 4.1.1).
+    *
+    * The caller strips one leading dot first. Control characters, separators, empty labels, and
+    * labels that start or end with a hyphen are rejected.
+    */
+  private def isValidDomain(domain: String): Boolean = {
+    domain.nonEmpty &&
+    domain.length <= 253 &&
+    !domain.startsWith(".") &&
+    !domain.endsWith(".") &&
+    domain.forall(isDomainChar) &&
+    domain.split("\\.", -1).forall { label =>
+      label.nonEmpty && !label.startsWith("-") && !label.endsWith("-")
+    }
+  }
+
+  private def isDomainChar(c: Char): Boolean = {
+    (c >= 'a' && c <= 'z') ||
+    (c >= 'A' && c <= 'Z') ||
+    (c >= '0' && c <= '9') ||
+    c == '-' ||
+    c == '.'
+  }
+
+  /** Validates a path-value per RFC 6265 Section 4.1.1.
+    *
+    * path-value = *av-octet, av-octet = %x20-3A / %x3C-7E. An empty value is allowed.
+    */
+  private def isValidPath(path: String): Boolean = {
+    path.forall { c =>
+      (c >= 0x20 && c <= 0x3a) || (c >= 0x3c && c <= 0x7e)
     }
   }
 

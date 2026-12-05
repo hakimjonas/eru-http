@@ -38,10 +38,23 @@ class CookieJarSpec extends FunSuite {
     }
   }
 
+  private def makeCookie(
+    name: String,
+    value: String,
+    domain: Option[String] = None,
+    path: Option[String] = None,
+    expires: Option[Instant] = None,
+    maxAge: Option[Long] = None,
+    secure: Boolean = false,
+    httpOnly: Boolean = false,
+    sameSite: Option[SameSite] = None
+  ): Cookie =
+    Cookie.of(name, value, domain, path, expires, maxAge, secure, httpOnly, sameSite).assertSuccess
+
   test("CookieJar - add and retrieve cookie") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
-    val cookie = Cookie("sessionId", "abc123")
+    val cookie = makeCookie("sessionId", "abc123")
 
     jar.add(uri, cookie).assertSuccess
     val cookies = jar.getCookies(uri).assertSuccess
@@ -54,8 +67,8 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - add multiple cookies") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
-    val cookie1 = Cookie("sessionId", "abc123")
-    val cookie2 = Cookie("userId", "xyz789")
+    val cookie1 = makeCookie("sessionId", "abc123")
+    val cookie2 = makeCookie("userId", "xyz789")
 
     jar.add(uri, cookie1).assertSuccess
     jar.add(uri, cookie2).assertSuccess
@@ -70,8 +83,8 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - update cookie with same name") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
-    val cookie1 = Cookie("sessionId", "old_value")
-    val cookie2 = Cookie("sessionId", "new_value")
+    val cookie1 = makeCookie("sessionId", "old_value")
+    val cookie2 = makeCookie("sessionId", "new_value")
 
     jar.add(uri, cookie1).assertSuccess
     jar.add(uri, cookie2).assertSuccess
@@ -85,7 +98,7 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - domain matching exact") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
-    val cookie = Cookie("id", "value", domain = Some("example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("example.com"))
 
     jar.add(uri, cookie).assertSuccess
 
@@ -97,7 +110,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://example.com/").assertSuccess
     val getUri = Uri.parse("http://sub.example.com/").assertSuccess
-    val cookie = Cookie("id", "value", domain = Some("example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("example.com"))
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -109,7 +122,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://sub.example.com/").assertSuccess
     val getUri = Uri.parse("http://example.com/").assertSuccess
-    val cookie = Cookie("id", "value", domain = Some("sub.example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("sub.example.com"))
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -121,7 +134,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://example.com/").assertSuccess
     val getUri = Uri.parse("http://other.com/").assertSuccess
-    val cookie = Cookie("id", "value", domain = Some("example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("example.com"))
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -134,7 +147,7 @@ class CookieJarSpec extends FunSuite {
     val setUri = Uri.parse("http://example.com/").assertSuccess
     val getUriSame = Uri.parse("http://example.com/path").assertSuccess
     val getUriDifferent = Uri.parse("http://other.com/").assertSuccess
-    val cookie = Cookie("id", "value")
+    val cookie = makeCookie("id", "value")
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -148,7 +161,7 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - path matching exact") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/docs").assertSuccess
-    val cookie = Cookie("id", "value", path = Some("/docs"))
+    val cookie = makeCookie("id", "value", path = Some("/docs"))
 
     jar.add(uri, cookie).assertSuccess
 
@@ -160,7 +173,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://example.com/docs").assertSuccess
     val getUri = Uri.parse("http://example.com/docs/api").assertSuccess
-    val cookie = Cookie("id", "value", path = Some("/docs"))
+    val cookie = makeCookie("id", "value", path = Some("/docs"))
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -172,7 +185,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://example.com/docs").assertSuccess
     val getUri = Uri.parse("http://example.com/api").assertSuccess
-    val cookie = Cookie("id", "value", path = Some("/docs"))
+    val cookie = makeCookie("id", "value", path = Some("/docs"))
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -184,7 +197,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://example.com/docs/page.html").assertSuccess
     val getUri = Uri.parse("http://example.com/docs/other.html").assertSuccess
-    val cookie = Cookie("id", "value")
+    val cookie = makeCookie("id", "value")
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -195,7 +208,7 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - default path for root URI") {
     val jar = CookieJar.inMemory.assertSuccess
     val setUri = Uri.parse("http://example.com/").assertSuccess
-    val cookie = Cookie("id", "value")
+    val cookie = makeCookie("id", "value")
 
     jar.add(setUri, cookie).assertSuccess
 
@@ -209,7 +222,7 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - filters out expired cookies (Max-Age)") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
-    val cookie = Cookie("id", "value", maxAge = Some(-1))
+    val cookie = makeCookie("id", "value", maxAge = Some(-1))
 
     jar.add(uri, cookie).assertSuccess
 
@@ -221,7 +234,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
     val past = Instant.now().minus(1, ChronoUnit.DAYS)
-    val cookie = Cookie("id", "value", expires = Some(past))
+    val cookie = makeCookie("id", "value", expires = Some(past))
 
     jar.add(uri, cookie).assertSuccess
 
@@ -233,7 +246,7 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
     val future = Instant.now().plus(1, ChronoUnit.DAYS)
-    val cookie = Cookie("id", "value", expires = Some(future))
+    val cookie = makeCookie("id", "value", expires = Some(future))
 
     jar.add(uri, cookie).assertSuccess
 
@@ -244,7 +257,7 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - remove cookie by name") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
-    val cookie = Cookie("sessionId", "abc123")
+    val cookie = makeCookie("sessionId", "abc123")
 
     jar.add(uri, cookie).assertSuccess
     jar.remove("sessionId", None, None).assertSuccess
@@ -257,8 +270,8 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val uri1 = Uri.parse("http://example.com/").assertSuccess
     val uri2 = Uri.parse("http://other.com/").assertSuccess
-    val cookie1 = Cookie("id", "value1", domain = Some("example.com"))
-    val cookie2 = Cookie("id", "value2", domain = Some("other.com"))
+    val cookie1 = makeCookie("id", "value1", domain = Some("example.com"))
+    val cookie2 = makeCookie("id", "value2", domain = Some("other.com"))
 
     jar.add(uri1, cookie1).assertSuccess
     jar.add(uri2, cookie2).assertSuccess
@@ -275,8 +288,8 @@ class CookieJarSpec extends FunSuite {
   test("CookieJar - remove cookie by name, domain, and path") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/docs").assertSuccess
-    val cookie1 = Cookie("id", "value1", domain = Some("example.com"), path = Some("/docs"))
-    val cookie2 = Cookie("id", "value2", domain = Some("example.com"), path = Some("/api"))
+    val cookie1 = makeCookie("id", "value1", domain = Some("example.com"), path = Some("/docs"))
+    val cookie2 = makeCookie("id", "value2", domain = Some("example.com"), path = Some("/api"))
 
     jar.add(uri, cookie1).assertSuccess
     jar.add(uri, cookie2).assertSuccess
@@ -294,8 +307,8 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory.assertSuccess
     val uri1 = Uri.parse("http://example.com/").assertSuccess
     val uri2 = Uri.parse("http://other.com/").assertSuccess
-    val cookie1 = Cookie("id1", "value1")
-    val cookie2 = Cookie("id2", "value2")
+    val cookie1 = makeCookie("id1", "value1")
+    val cookie2 = makeCookie("id2", "value2")
 
     jar.add(uri1, cookie1).assertSuccess
     jar.add(uri2, cookie2).assertSuccess
@@ -315,7 +328,7 @@ class CookieJarSpec extends FunSuite {
       uri <- Uri.parse("http://example.com/").mapError(e => HttpError.InvalidRequest(InvalidRequest(e.reason, e.rfc)))
 
       fibers = (0 until 100).map { i =>
-        jar.add(uri, Cookie(s"cookie-$i", s"value-$i"))
+        jar.add(uri, makeCookie(s"cookie-$i", s"value-$i"))
       }.toList
 
       _ <- parSequence(fibers)
@@ -338,7 +351,7 @@ class CookieJarSpec extends FunSuite {
 
       writers = (0 until 5).map { writerId =>
         Eru.foreach((0 until 20).toList) { i =>
-          jar.add(uri, Cookie(s"cookie-$writerId", s"value-$i"))
+          jar.add(uri, makeCookie(s"cookie-$writerId", s"value-$i"))
         }
       }.toList
 
@@ -385,13 +398,13 @@ class CookieJarSpec extends FunSuite {
     val jar = CookieJar.inMemory(2, 16, 100).assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess
 
-    jar.add(uri, Cookie("a", "1")).assertSuccess
-    jar.add(uri, Cookie("b", "2")).assertSuccess
-    jar.add(uri, Cookie("c", "3")).assertSuccess
+    jar.add(uri, makeCookie("a", "1")).assertSuccess
+    jar.add(uri, makeCookie("b", "2")).assertSuccess
+    jar.add(uri, makeCookie("c", "3")).assertSuccess
 
     assertEquals(jar.getCookies(uri).assertSuccess.map(_.name).sorted, List("b", "c"))
 
-    jar.add(uri, Cookie("huge", "v" * 20)).assertSuccess
+    jar.add(uri, makeCookie("huge", "v" * 20)).assertSuccess
     assertEquals(jar.getCookies(uri).assertSuccess.map(_.name).sorted, List("b", "c"))
   }
 
@@ -400,9 +413,9 @@ class CookieJarSpec extends FunSuite {
     val one = Uri.parse("http://example.com/").assertSuccess
     val two = Uri.parse("http://other.com/").assertSuccess
 
-    jar.add(one, Cookie("a", "1")).assertSuccess
-    jar.add(two, Cookie("b", "2")).assertSuccess
-    jar.add(one, Cookie("c", "3")).assertSuccess
+    jar.add(one, makeCookie("a", "1")).assertSuccess
+    jar.add(two, makeCookie("b", "2")).assertSuccess
+    jar.add(one, makeCookie("c", "3")).assertSuccess
 
     assertEquals(jar.getCookies(one).assertSuccess.map(_.name), List("c"))
     assertEquals(jar.getCookies(two).assertSuccess.map(_.name), List("b"))

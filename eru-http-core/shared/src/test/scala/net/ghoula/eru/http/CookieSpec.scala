@@ -9,6 +9,19 @@ import TestHelpers.*
 
 class CookieSpec extends FunSuite {
 
+  private def makeCookie(
+    name: String,
+    value: String,
+    domain: Option[String] = None,
+    path: Option[String] = None,
+    expires: Option[Instant] = None,
+    maxAge: Option[Long] = None,
+    secure: Boolean = false,
+    httpOnly: Boolean = false,
+    sameSite: Option[SameSite] = None
+  ): Cookie =
+    Cookie.of(name, value, domain, path, expires, maxAge, secure, httpOnly, sameSite).assertSuccess
+
   test("Cookie - parse simple Set-Cookie header") {
     val cookie = Cookie.parseSetCookie("sessionId=abc123").assertSuccess
 
@@ -160,56 +173,56 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - toSetCookieHeader simple") {
-    val cookie = Cookie("sessionId", "abc123")
+    val cookie = makeCookie("sessionId", "abc123")
     val header = cookie.toSetCookieHeader
 
     assertEquals(header, "sessionId=abc123")
   }
 
   test("Cookie - toSetCookieHeader with domain") {
-    val cookie = Cookie("sessionId", "abc123", domain = Some("example.com"))
+    val cookie = makeCookie("sessionId", "abc123", domain = Some("example.com"))
     val header = cookie.toSetCookieHeader
 
     assert(header.contains("Domain=example.com"))
   }
 
   test("Cookie - toSetCookieHeader with path") {
-    val cookie = Cookie("sessionId", "abc123", path = Some("/docs"))
+    val cookie = makeCookie("sessionId", "abc123", path = Some("/docs"))
     val header = cookie.toSetCookieHeader
 
     assert(header.contains("Path=/docs"))
   }
 
   test("Cookie - toSetCookieHeader with Max-Age") {
-    val cookie = Cookie("sessionId", "abc123", maxAge = Some(3600))
+    val cookie = makeCookie("sessionId", "abc123", maxAge = Some(3600))
     val header = cookie.toSetCookieHeader
 
     assert(header.contains("Max-Age=3600"))
   }
 
   test("Cookie - toSetCookieHeader with Secure") {
-    val cookie = Cookie("sessionId", "abc123", secure = true)
+    val cookie = makeCookie("sessionId", "abc123", secure = true)
     val header = cookie.toSetCookieHeader
 
     assert(header.contains("Secure"))
   }
 
   test("Cookie - toSetCookieHeader with HttpOnly") {
-    val cookie = Cookie("sessionId", "abc123", httpOnly = true)
+    val cookie = makeCookie("sessionId", "abc123", httpOnly = true)
     val header = cookie.toSetCookieHeader
 
     assert(header.contains("HttpOnly"))
   }
 
   test("Cookie - toSetCookieHeader with SameSite") {
-    val cookie = Cookie("sessionId", "abc123", sameSite = Some(SameSite.Strict))
+    val cookie = makeCookie("sessionId", "abc123", sameSite = Some(SameSite.Strict))
     val header = cookie.toSetCookieHeader
 
     assert(header.contains("SameSite=Strict"))
   }
 
   test("Cookie - toSetCookieHeader with all attributes") {
-    val cookie = Cookie(
+    val cookie = makeCookie(
       name = "sessionId",
       value = "abc123",
       domain = Some("example.com"),
@@ -231,7 +244,7 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - toCookieHeader") {
-    val cookie = Cookie(
+    val cookie = makeCookie(
       name = "sessionId",
       value = "abc123",
       domain = Some("example.com"),
@@ -258,33 +271,33 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - domainMatches exact match") {
-    val cookie = Cookie("id", "value", domain = Some("example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("example.com"))
 
     assert(cookie.domainMatches("example.com"))
   }
 
   test("Cookie - domainMatches subdomain") {
-    val cookie = Cookie("id", "value", domain = Some("example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("example.com"))
 
     assert(cookie.domainMatches("sub.example.com"))
     assert(cookie.domainMatches("deep.sub.example.com"))
   }
 
   test("Cookie - domainMatches does not match parent domain") {
-    val cookie = Cookie("id", "value", domain = Some("sub.example.com"))
+    val cookie = makeCookie("id", "value", domain = Some("sub.example.com"))
 
     assert(!cookie.domainMatches("example.com"))
   }
 
   test("Cookie - domainMatches no domain restriction") {
-    val cookie = Cookie("id", "value", domain = None)
+    val cookie = makeCookie("id", "value", domain = None)
 
     assert(cookie.domainMatches("example.com"))
     assert(cookie.domainMatches("other.com"))
   }
 
   test("Cookie - domainMatches is case-insensitive") {
-    val cookie = Cookie("id", "value", domain = Some("Example.COM"))
+    val cookie = makeCookie("id", "value", domain = Some("Example.COM"))
 
     assert(cookie.domainMatches("example.com"))
     assert(cookie.domainMatches("EXAMPLE.COM"))
@@ -292,13 +305,13 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - pathMatches exact match") {
-    val cookie = Cookie("id", "value", path = Some("/docs"))
+    val cookie = makeCookie("id", "value", path = Some("/docs"))
 
     assert(cookie.pathMatches("/docs"))
   }
 
   test("Cookie - pathMatches subpath") {
-    val cookie = Cookie("id", "value", path = Some("/docs"))
+    val cookie = makeCookie("id", "value", path = Some("/docs"))
 
     assert(cookie.pathMatches("/docs/"))
     assert(cookie.pathMatches("/docs/api"))
@@ -306,14 +319,14 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - pathMatches does not match different path") {
-    val cookie = Cookie("id", "value", path = Some("/docs"))
+    val cookie = makeCookie("id", "value", path = Some("/docs"))
 
     assert(!cookie.pathMatches("/other"))
     assert(!cookie.pathMatches("/documentation"))
   }
 
   test("Cookie - pathMatches no path restriction") {
-    val cookie = Cookie("id", "value", path = None)
+    val cookie = makeCookie("id", "value", path = None)
 
     assert(cookie.pathMatches("/"))
     assert(cookie.pathMatches("/docs"))
@@ -321,7 +334,7 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - pathMatches root path") {
-    val cookie = Cookie("id", "value", path = Some("/"))
+    val cookie = makeCookie("id", "value", path = Some("/"))
 
     assert(cookie.pathMatches("/"))
     assert(cookie.pathMatches("/docs"))
@@ -329,41 +342,187 @@ class CookieSpec extends FunSuite {
   }
 
   test("Cookie - isExpired with Max-Age zero") {
-    val cookie = Cookie("id", "value", maxAge = Some(0))
+    val cookie = makeCookie("id", "value", maxAge = Some(0))
 
     assert(cookie.isExpired())
   }
 
   test("Cookie - isExpired with negative Max-Age") {
-    val cookie = Cookie("id", "value", maxAge = Some(-1))
+    val cookie = makeCookie("id", "value", maxAge = Some(-1))
 
     assert(cookie.isExpired())
   }
 
   test("Cookie - isExpired with positive Max-Age") {
-    val cookie = Cookie("id", "value", maxAge = Some(3600))
+    val cookie = makeCookie("id", "value", maxAge = Some(3600))
 
     assert(!cookie.isExpired())
   }
 
   test("Cookie - isExpired with Expires in past") {
     val past = Instant.now().minus(1, ChronoUnit.DAYS)
-    val cookie = Cookie("id", "value", expires = Some(past))
+    val cookie = makeCookie("id", "value", expires = Some(past))
 
     assert(cookie.isExpired())
   }
 
   test("Cookie - isExpired with Expires in future") {
     val future = Instant.now().plus(1, ChronoUnit.DAYS)
-    val cookie = Cookie("id", "value", expires = Some(future))
+    val cookie = makeCookie("id", "value", expires = Some(future))
 
     assert(!cookie.isExpired())
   }
 
   test("Cookie - isExpired with no expiration") {
-    val cookie = Cookie("id", "value")
+    val cookie = makeCookie("id", "value")
 
     assert(!cookie.isExpired())
+  }
+
+  test("Cookie - round-trip of, toSetCookieHeader, and parseSetCookie") {
+    val expires = Instant.parse("2026-12-05T00:00:00Z")
+    val original = makeCookie(
+      "id",
+      "a3fWa",
+      domain = Some("example.com"),
+      path = Some("/docs"),
+      expires = Some(expires),
+      maxAge = Some(3600),
+      secure = true,
+      httpOnly = true,
+      sameSite = Some(SameSite.Lax)
+    )
+
+    val parsed = Cookie.parseSetCookie(original.toSetCookieHeader).assertSuccess
+
+    assertEquals(parsed.name, original.name)
+    assertEquals(parsed.value, original.value)
+    assertEquals(parsed.domain, original.domain)
+    assertEquals(parsed.path, original.path)
+    assertEquals(parsed.expires, original.expires)
+    assertEquals(parsed.maxAge, original.maxAge)
+    assertEquals(parsed.secure, original.secure)
+    assertEquals(parsed.httpOnly, original.httpOnly)
+    assertEquals(parsed.sameSite, original.sameSite)
+  }
+
+  test("Cookie - round-trip toCookieHeader and parseCookie") {
+    val original = makeCookie("id", "a3fWa")
+
+    val parsed = Cookie.parseCookie(original.toCookieHeader).assertSuccess
+
+    assertEquals(parsed, List(original))
+  }
+
+  test("Cookie - of rejects invalid names") {
+    val invalid = List("", "session id", "a=b", "a;b", "a,b", "a\"b", "a\tb", "a\nb", "a\u0000b")
+    invalid.foreach { name =>
+      assert(Cookie.of(name, "value").isFailure, s"name should be rejected: $name")
+    }
+  }
+
+  test("Cookie - of rejects invalid values") {
+    val invalid = List("a;b", "a,b", "a\"b", "a\\b", "a\tb", "a\nb", "a\u0000b")
+    invalid.foreach { value =>
+      assert(Cookie.of("id", value).isFailure, s"value should be rejected: $value")
+    }
+  }
+
+  test("Cookie - of accepts empty and quoted values") {
+    assertEquals(Cookie.of("id", "").assertSuccess.value, "")
+    assertEquals(Cookie.of("id", "\"quoted\"").assertSuccess.value, "\"quoted\"")
+  }
+
+  test("Cookie - of validates and normalizes the domain") {
+    assertEquals(Cookie.of("id", "value", domain = Some(".example.com")).assertSuccess.domain, Some("example.com"))
+    assertEquals(Cookie.of("id", "value", domain = Some("Example.COM")).assertSuccess.domain, Some("Example.COM"))
+  }
+
+  test("Cookie - of rejects invalid domains") {
+    val invalid = List(
+      "",
+      ".",
+      "bad domain",
+      "bad;domain",
+      "bad,domain",
+      "bad=domain",
+      "-bad.com",
+      "bad-.com",
+      "bad..com",
+      "bad.com.",
+      "bad_domain.com"
+    )
+    invalid.foreach { domain =>
+      assert(Cookie.of("id", "value", domain = Some(domain)).isFailure, s"domain should be rejected: $domain")
+    }
+  }
+
+  test("Cookie - of rejects invalid paths") {
+    val invalid = List("/a;b", "/a\tb", "/a\nb", "/a\u0000b", "/a\u007fb")
+    invalid.foreach { path =>
+      assert(Cookie.of("id", "value", path = Some(path)).isFailure, s"path should be rejected: $path")
+    }
+  }
+
+  test("Cookie - of accepts path characters allowed by the grammar") {
+    val valid = List("", "/", "/docs", "/a,b", "/a b")
+    valid.foreach { path =>
+      assertEquals(Cookie.of("id", "value", path = Some(path)).assertSuccess.path, Some(path))
+    }
+  }
+
+  test("Cookie - withName and withValue validate") {
+    val base = makeCookie("id", "value")
+
+    assertEquals(base.withName("other").assertSuccess.name, "other")
+    assert(base.withName("bad name").isFailure)
+    assert(base.withName("").isFailure)
+
+    assertEquals(base.withValue("other").assertSuccess.value, "other")
+    assert(base.withValue("bad;value").isFailure)
+    assert(base.withValue("bad,value").isFailure)
+  }
+
+  test("Cookie - withDomain and withPath validate") {
+    val base = makeCookie("id", "value")
+
+    assertEquals(base.withDomain(".example.com").assertSuccess.domain, Some("example.com"))
+    assertEquals(base.withDomain(None).assertSuccess.domain, None)
+    assert(base.withDomain("bad;domain").isFailure)
+    assert(base.withDomain("bad..domain").isFailure)
+
+    assertEquals(base.withPath("/docs").assertSuccess.path, Some("/docs"))
+    assertEquals(base.withPath(None).assertSuccess.path, None)
+    assert(base.withPath("/bad;path").isFailure)
+  }
+
+  test("Cookie - total withers replace attributes") {
+    val now = Instant.now()
+    val updated = makeCookie("id", "value")
+      .withExpires(Some(now))
+      .withMaxAge(Some(60))
+      .withSecure(true)
+      .withHttpOnly(true)
+      .withSameSite(Some(SameSite.Lax))
+
+    assertEquals(updated.expires, Some(now))
+    assertEquals(updated.maxAge, Some(60L))
+    assertEquals(updated.secure, true)
+    assertEquals(updated.httpOnly, true)
+    assertEquals(updated.sameSite, Some(SameSite.Lax))
+
+    val cleared = updated
+      .withExpires(None)
+      .withMaxAge(None)
+      .withSecure(false)
+      .withHttpOnly(false)
+      .withSameSite(None)
+
+    assertEquals(cleared.expires, None)
+    assertEquals(cleared.maxAge, None)
+    assertEquals(cleared.secure, false)
+    assertEquals(cleared.httpOnly, false)
+    assertEquals(cleared.sameSite, None)
   }
 
   test("SameSite - parse Strict") {
@@ -394,8 +553,8 @@ class CookieSpec extends FunSuite {
   }
 
   test("Response.addCookie appends and composes") {
-    val session = Cookie("sid", "abc123", httpOnly = true, sameSite = Some(SameSite.Lax))
-    val csrf = Cookie("__csrf", "token", secure = true)
+    val session = makeCookie("sid", "abc123", httpOnly = true, sameSite = Some(SameSite.Lax))
+    val csrf = makeCookie("__csrf", "token", secure = true)
 
     val response = (for {
       r1 <- Response.ok(Body.Empty).addCookie(session)

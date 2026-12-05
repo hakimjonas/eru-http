@@ -78,86 +78,86 @@ class ETagSpec extends FunSuite {
   }
 
   test("strong constructor creates strong ETag") {
-    val etag = ETag.strong("test123")
+    val etag = ETag.of("test123").assertSuccess
     assertEquals(etag.value, "test123")
     assertEquals(etag.weak, false)
   }
 
   test("weak constructor creates weak ETag") {
-    val etag = ETag.weak("test123")
+    val etag = ETag.of("test123", weak = true).assertSuccess
     assertEquals(etag.value, "test123")
     assertEquals(etag.weak, true)
   }
 
   test("headerValue formats strong ETag") {
-    val etag = ETag.strong("abc123")
+    val etag = ETag.of("abc123").assertSuccess
     assertEquals(etag.headerValue, "\"abc123\"")
   }
 
   test("headerValue formats weak ETag") {
-    val etag = ETag.weak("abc123")
+    val etag = ETag.of("abc123", weak = true).assertSuccess
     assertEquals(etag.headerValue, "W/\"abc123\"")
   }
 
   test("matches: strong ETags match with weak comparison") {
-    val etag1 = ETag.strong("abc123")
-    val etag2 = ETag.strong("abc123")
+    val etag1 = ETag.of("abc123").assertSuccess
+    val etag2 = ETag.of("abc123").assertSuccess
     assert(etag1.matches(etag2, strongComparison = false))
   }
 
   test("matches: strong ETags match with strong comparison") {
-    val etag1 = ETag.strong("abc123")
-    val etag2 = ETag.strong("abc123")
+    val etag1 = ETag.of("abc123").assertSuccess
+    val etag2 = ETag.of("abc123").assertSuccess
     assert(etag1.matches(etag2, strongComparison = true))
   }
 
   test("matches: weak and strong ETags match with weak comparison") {
-    val etag1 = ETag.weak("abc123")
-    val etag2 = ETag.strong("abc123")
+    val etag1 = ETag.of("abc123", weak = true).assertSuccess
+    val etag2 = ETag.of("abc123").assertSuccess
     assert(etag1.matches(etag2, strongComparison = false))
   }
 
   test("matches: weak and strong ETags don't match with strong comparison") {
-    val etag1 = ETag.weak("abc123")
-    val etag2 = ETag.strong("abc123")
+    val etag1 = ETag.of("abc123", weak = true).assertSuccess
+    val etag2 = ETag.of("abc123").assertSuccess
     assert(!etag1.matches(etag2, strongComparison = true))
   }
 
   test("matches: two weak ETags match with weak comparison") {
-    val etag1 = ETag.weak("abc123")
-    val etag2 = ETag.weak("abc123")
+    val etag1 = ETag.of("abc123", weak = true).assertSuccess
+    val etag2 = ETag.of("abc123", weak = true).assertSuccess
     assert(etag1.matches(etag2, strongComparison = false))
   }
 
   test("matches: two weak ETags don't match with strong comparison") {
-    val etag1 = ETag.weak("abc123")
-    val etag2 = ETag.weak("abc123")
+    val etag1 = ETag.of("abc123", weak = true).assertSuccess
+    val etag2 = ETag.of("abc123", weak = true).assertSuccess
     assert(!etag1.matches(etag2, strongComparison = true))
   }
 
   test("matches: different values don't match") {
-    val etag1 = ETag.strong("abc123")
-    val etag2 = ETag.strong("def456")
+    val etag1 = ETag.of("abc123").assertSuccess
+    val etag2 = ETag.of("def456").assertSuccess
     assert(!etag1.matches(etag2, strongComparison = false))
     assert(!etag1.matches(etag2, strongComparison = true))
   }
 
   test("matchesAny: finds matching ETag in list") {
-    val etag = ETag.strong("abc123")
+    val etag = ETag.of("abc123").assertSuccess
     val others = List(
-      ETag.strong("def456"),
-      ETag.strong("abc123"),
-      ETag.strong("ghi789")
+      ETag.of("def456").assertSuccess,
+      ETag.of("abc123").assertSuccess,
+      ETag.of("ghi789").assertSuccess
     )
     assert(etag.matchesAny(others, strongComparison = false))
   }
 
   test("matchesAny: returns false when no match") {
-    val etag = ETag.strong("xyz999")
+    val etag = ETag.of("xyz999").assertSuccess
     val others = List(
-      ETag.strong("def456"),
-      ETag.strong("abc123"),
-      ETag.strong("ghi789")
+      ETag.of("def456").assertSuccess,
+      ETag.of("abc123").assertSuccess,
+      ETag.of("ghi789").assertSuccess
     )
     assert(!etag.matchesAny(others, strongComparison = false))
   }
@@ -251,7 +251,34 @@ class ETagSpec extends FunSuite {
   }
 
   test("parse handles ETag with spaces in value") {
-    val result = ETag.parse("\"value with spaces\"").assertSuccess
-    assertEquals(result.value, "value with spaces")
+    val result = ETag.parse("\"value with spaces\"")
+    assert(result.isFailure)
+  }
+
+  test("of rejects DQUOTE, control characters, empty, and a W/ prefix") {
+    val invalid = List("", "a\"b", "a\tb", "a\nb", "a\u0000b", "a\u007fb", "W/abc", "w/abc", "a b")
+    invalid.foreach { value =>
+      assert(ETag.of(value).isFailure, s"value should be rejected: $value")
+      assert(ETag.of(value, weak = true).isFailure, s"weak value should be rejected: $value")
+    }
+  }
+
+  test("of accepts the opaque-tag characters") {
+    val valid = List("abc123", "abc-123_xyz.html", "!ok", "~ok", "é")
+    valid.foreach { value =>
+      val etag = ETag.of(value).assertSuccess
+      assertEquals(etag.value, value)
+      assertEquals(etag.weak, false)
+    }
+  }
+
+  test("round-trip: of, headerValue, and parse for strong and weak") {
+    val strong = ETag.of("abc123").assertSuccess
+    assertEquals(ETag.parse(strong.headerValue).assertSuccess.value, strong.value)
+    assertEquals(ETag.parse(strong.headerValue).assertSuccess.weak, strong.weak)
+
+    val weak = ETag.of("abc123", weak = true).assertSuccess
+    assertEquals(ETag.parse(weak.headerValue).assertSuccess.value, weak.value)
+    assertEquals(ETag.parse(weak.headerValue).assertSuccess.weak, weak.weak)
   }
 }
