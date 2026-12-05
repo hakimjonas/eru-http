@@ -213,11 +213,14 @@ final class H2Stream private (
   def replenishSendWindow(increment: Int): Eru[H2Error, Int] = {
     sendWindowRef.modify { current =>
       val newWindow = current.toLong + increment
-      if newWindow > Int.MaxValue then {
+      if newWindow > Int.MaxValue || newWindow < Int.MinValue then {
         (
           current,
           Left(
-            (current, H2Error.FlowControlViolation(streamId, s"Flow control window overflow: $current + $increment"))
+            (
+              current,
+              H2Error.FlowControlViolation(streamId, s"Flow control window out of range: $current + $increment")
+            )
           )
         )
       } else {
@@ -278,8 +281,11 @@ final class H2Stream private (
   def replenishReceiveWindow(increment: Int): Eru[H2Error, Int] = {
     receiveWindowRef.modify { current =>
       val newWindow = current.toLong + increment
-      if newWindow > Int.MaxValue then {
-        (current, Left(H2Error.FlowControlViolation(streamId, s"Flow control window overflow: $current + $increment")))
+      if newWindow > Int.MaxValue || newWindow < Int.MinValue then {
+        (
+          current,
+          Left(H2Error.FlowControlViolation(streamId, s"Flow control window out of range: $current + $increment"))
+        )
       } else {
         (newWindow.toInt, Right(newWindow.toInt))
       }

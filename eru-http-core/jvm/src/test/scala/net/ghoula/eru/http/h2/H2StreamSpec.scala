@@ -251,6 +251,38 @@ class H2StreamSpec extends FunSuite {
     assertEquals(stream.receiveWindow.assertSuccess, 65535 - 1000 + 500)
   }
 
+  test("replenishSendWindow reaches Int.MinValue once and rejects the next underflow") {
+    val stream = H2Stream(1, initialWindowSize = 0).assertSuccess
+    assertEquals(stream.replenishSendWindow(Int.MinValue).assertSuccess, Int.MinValue)
+    stream.replenishSendWindow(Int.MinValue).assertFailure match {
+      case H2Error.FlowControlViolation(1, _) => ()
+      case other => fail(s"Expected FlowControlViolation, got $other")
+    }
+    assertEquals(stream.sendWindow.assertSuccess, Int.MinValue)
+  }
+
+  test("replenishSendWindow accepts an in-range negative SETTINGS delta") {
+    val stream = H2Stream(1).assertSuccess
+    assertEquals(stream.replenishSendWindow(-1000).assertSuccess, 65535 - 1000)
+    assertEquals(stream.sendWindow.assertSuccess, 65535 - 1000)
+  }
+
+  test("replenishReceiveWindow reaches Int.MinValue once and rejects the next underflow") {
+    val stream = H2Stream(1, initialWindowSize = 0).assertSuccess
+    assertEquals(stream.replenishReceiveWindow(Int.MinValue).assertSuccess, Int.MinValue)
+    stream.replenishReceiveWindow(Int.MinValue).assertFailure match {
+      case H2Error.FlowControlViolation(1, _) => ()
+      case other => fail(s"Expected FlowControlViolation, got $other")
+    }
+    assertEquals(stream.receiveWindow.assertSuccess, Int.MinValue)
+  }
+
+  test("replenishReceiveWindow accepts an in-range negative delta") {
+    val stream = H2Stream(1).assertSuccess
+    assertEquals(stream.replenishReceiveWindow(-1000).assertSuccess, 65535 - 1000)
+    assertEquals(stream.receiveWindow.assertSuccess, 65535 - 1000)
+  }
+
   // ============================================================================
   // Frame Validation Tests
   // ============================================================================

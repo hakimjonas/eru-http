@@ -381,8 +381,8 @@ final class H2Connection private (
   def replenishConnectionSendWindow(increment: Int): Eru[H2Error, Int] = {
     connectionSendWindowRef.modify { current =>
       val newWindow = current.toLong + increment
-      if newWindow > Int.MaxValue then {
-        (current, Left((current, H2Error.FlowControlViolation(0, "Connection flow control window overflow"))))
+      if newWindow > Int.MaxValue || newWindow < Int.MinValue then {
+        (current, Left((current, H2Error.FlowControlViolation(0, "Connection flow control window out of range"))))
       } else {
         (newWindow.toInt, Right((current, newWindow.toInt)))
       }
@@ -441,8 +441,8 @@ final class H2Connection private (
   def replenishConnectionReceiveWindow(increment: Int): Eru[H2Error, Int] = {
     connectionReceiveWindowRef.modify { current =>
       val newWindow = current.toLong + increment
-      if newWindow > Int.MaxValue then {
-        (current, Left(H2Error.FlowControlViolation(0, "Connection flow control window overflow")))
+      if newWindow > Int.MaxValue || newWindow < Int.MinValue then {
+        (current, Left(H2Error.FlowControlViolation(0, "Connection flow control window out of range")))
       } else {
         (newWindow.toInt, Right(newWindow.toInt))
       }
