@@ -295,6 +295,48 @@ class H2ServerConnectionSpec extends FunSuite {
     }
   }
 
+  test("peer GOAWAY with an unknown code is recorded and stops the request loop") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    val goaway = GoAwayFrame(H2FrameHeader(8, H2Frame.FrameType.GoAway, 0, 0), 0, 0xffffffff, Array.emptyByteArray)
+    val encodedGoaway = H2FrameCodec.encode(goaway)
+    val goawayBytes = new Array[Byte](encodedGoaway.remaining)
+    encodedGoaway.get(goawayBytes)
+
+    val ping = H2FrameCodec.pingFrame(Array[Byte]('h', '2', 's', 'p', 'e', 'c', 0, 0), ack = false)
+    val encodedPing = H2FrameCodec.encode(ping)
+    val pingBytes = new Array[Byte](encodedPing.remaining)
+    encodedPing.get(pingBytes)
+
+    channel.setReadData(goawayBytes ++ pingBytes)
+
+    conn.receiveRequest().assertFailure match {
+      case H2ServerConnection.PeerGoaway => ()
+      case other => fail(s"Expected PeerGoaway, got $other")
+    }
+    assert(conn.connection.isGoingAway.assertSuccess)
+    assertEquals(conn.connection.goawayErrorCode.assertSuccess, H2ErrorCode.NoError)
+  }
+
+  test("peer GOAWAY with a known code records that code and stops the request loop") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    val goaway = H2FrameCodec.goAwayFrame(0, H2ErrorCode.ProtocolError, Array.emptyByteArray)
+    val encodedGoaway = H2FrameCodec.encode(goaway)
+    val goawayBytes = new Array[Byte](encodedGoaway.remaining)
+    encodedGoaway.get(goawayBytes)
+    channel.setReadData(goawayBytes)
+
+    conn.receiveRequest().assertFailure match {
+      case H2ServerConnection.PeerGoaway => ()
+      case other => fail(s"Expected PeerGoaway, got $other")
+    }
+    assert(conn.connection.isGoingAway.assertSuccess)
+    assertEquals(conn.connection.goawayErrorCode.assertSuccess, H2ErrorCode.ProtocolError)
+  }
+
   // ============================================================================
   // Full Accept Flow
   // ============================================================================

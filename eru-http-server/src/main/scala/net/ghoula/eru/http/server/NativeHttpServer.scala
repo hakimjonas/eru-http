@@ -6,6 +6,7 @@ import java.net.InetSocketAddress
 import java.nio.channels.{ReadableByteChannel, ServerSocketChannel, SocketChannel, WritableByteChannel}
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
+import scala.concurrent.duration.*
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
@@ -58,6 +59,14 @@ private[server] final class NativeHttpServer(
 
   private val running = new AtomicBoolean(true)
   private val activeClients = new java.util.concurrent.ConcurrentHashMap[SocketChannel, java.lang.Boolean]()
+
+  /** Bounded input drain after a peer GOAWAY, before the socket is closed.
+    *
+    * The drain lets queued peer frames, including a PING sent immediately after GOAWAY, leave the
+    * kernel buffer so closing does not send RST. The deadline keeps a hostile peer from holding the
+    * connection open during close.
+    */
+  private val h2GoawayDrain: FiniteDuration = 250.millis
 
   /** Per-server FiberTracker for handler fibers. `shutdown` drains this queue, interrupting each
     * live handler and awaiting its cleanup so that resources (sockets, write-buffer permits,
@@ -506,44 +515,14 @@ private[server] final class NativeHttpServer(
       def loop(): Eru[HttpError, Unit] = {
         h2conn
           .receiveRequest()
-          .mapError(h2ErrorToHttpError)
-          .flatMap { case (streamId, h2Headers, body) =>
-            val requestEffect: Eru[HttpError, Response[Body]] =
-              convertH2RequestToRequest(h2Headers, body)
-                .mapError(e => HttpError.InvalidRequest(InvalidRequest(e.message, "RFC 9113")))
-                .flatMap { request =>
-                  // Expose the resolved client address on the request (see resolveClientAddress):
-                  // the same resolution PerIpGovernor uses, so both surfaces agree.
-                  val decorated = request.copy(clientAddress = resolveClientAddress(request, rawSocket))
-                  decorated.validate.mapError(HttpError.InvalidRequest.apply).flatMap { validRequest =>
-                    checkStrictPath(validRequest) match {
-                      case Some(err) => errorToResponse(err)
-                      case None => handler(validRequest)
-                    }
-                  }
-                }
-            val handlerEffect = requestEffect.attempt.flatMap { handlerResult =>
-              val responseEffect = handlerResult match {
-                case Result.Success(resp) => Eru.succeed(resp)
-                case Result.Failure(httpError: HttpError) => errorToResponse(httpError)
-              }
-
-              responseEffect.flatMap { response =>
-                val statusCode = response.status.value
-                val responseHeaders = response.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
-
-                val bodyBytes = response.body match {
-                  case Body.Empty => None
-                  case t: Body.Text => Some(t.bytes.unsafeArray)
-                  case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
-                  case Body.Stream(_, _, _) => None
-                }
-
-                h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
-              }
-            }
-
-            runtime.fork(handlerEffect).map(_ => ())
+          .attempt
+          .flatMap {
+            case Result.Failure(H2ServerConnection.PeerGoaway) =>
+              peerGoingAway(h2conn, channel)
+            case Result.Failure(error: H2Error) =>
+              Eru.fail(h2ErrorToHttpError(error))
+            case Result.Success((streamId, h2Headers, body)) =>
+              handleH2Request(h2conn, rawSocket, streamId, h2Headers, body)
           }
           .attempt
           .flatMap {
@@ -559,6 +538,66 @@ private[server] final class NativeHttpServer(
 
       loop()
     }
+  }
+
+  /** Answer a peer GOAWAY with GOAWAY(NoError) and close the TLS connection gracefully.
+    *
+    * The peer's error code is recorded in the connection state. The answer always uses NoError, so
+    * an unknown peer code is never echoed. The close sends TLS close_notify, drains queued input
+    * for `h2GoawayDrainMillis`, then closes the socket; draining prevents a queued PING from
+    * turning the close into RST.
+    */
+  private def peerGoingAway(h2conn: H2ServerConnection, channel: SSLSocketChannel): Eru[HttpError, Unit] = {
+    h2conn.shutdown().attempt.flatMap { _ =>
+      Eru.effect { channel.gracefulClose(h2GoawayDrain) }
+        .mapError(e => HttpError.NetworkError(s"HTTP/2 graceful close failed: ${e.getMessage}", Some(e)))
+    }
+  }
+
+  /** Convert, validate, dispatch and respond to one HTTP/2 request. */
+  private def handleH2Request(
+    h2conn: H2ServerConnection,
+    rawSocket: SocketChannel,
+    streamId: Int,
+    h2Headers: List[(String, String)],
+    body: Option[Array[Byte]]
+  ): Eru[HttpError, Unit] = {
+    val requestEffect: Eru[HttpError, Response[Body]] =
+      convertH2RequestToRequest(h2Headers, body)
+        .mapError(e => HttpError.InvalidRequest(InvalidRequest(e.message, "RFC 9113")))
+        .flatMap { request =>
+          // Expose the resolved client address on the request (see resolveClientAddress):
+          // the same resolution PerIpGovernor uses, so both surfaces agree.
+          val decorated = request.copy(clientAddress = resolveClientAddress(request, rawSocket))
+          decorated.validate.mapError(HttpError.InvalidRequest.apply).flatMap { validRequest =>
+            checkStrictPath(validRequest) match {
+              case Some(err) => errorToResponse(err)
+              case None => handler(validRequest)
+            }
+          }
+        }
+    val handlerEffect = requestEffect.attempt.flatMap { handlerResult =>
+      val responseEffect = handlerResult match {
+        case Result.Success(resp) => Eru.succeed(resp)
+        case Result.Failure(httpError: HttpError) => errorToResponse(httpError)
+      }
+
+      responseEffect.flatMap { response =>
+        val statusCode = response.status.value
+        val responseHeaders = response.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
+
+        val bodyBytes = response.body match {
+          case Body.Empty => None
+          case t: Body.Text => Some(t.bytes.unsafeArray)
+          case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
+          case Body.Stream(_, _, _) => None
+        }
+
+        h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
+      }
+    }
+
+    runtime.fork(handlerEffect).map(_ => ())
   }
 
   private def hasControlChars(s: String): Boolean =
