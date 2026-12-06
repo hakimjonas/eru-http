@@ -36,11 +36,11 @@ final class AcmeClient private[acme] (
   private val nonceRef = new AtomicReference[Option[String]](None)
 
   /** Runs the full issuance flow for `config.domains`. */
-  def issue(serverKey: KeyPair): Eru[AcmeError, KeystoreWriter.IssuedCert] =
+  def issue(serverKey: KeyPair, replaces: Option[String] = None): Eru[AcmeError, KeystoreWriter.IssuedCert] =
     for {
       dir <- directory()
       accountUrl <- account(dir)
-      orderUrl <- newOrder(dir, accountUrl)
+      orderUrl <- newOrder(dir, accountUrl, replaces)
       order <- jwsGet(orderUrl, accountUrl)
       _ <- proveAll(order, accountUrl)
       finalizeUrl <- order.stringField("finalize").toRight(AcmeError.Order("order carries no finalize URL")).erum
@@ -67,7 +67,10 @@ final class AcmeClient private[acme] (
     * Returns None when the directory has no renewalInfo URL, the leaf has no Authority Key
     * Identifier, or the response is non-200, malformed, or carries an invalid window.
     */
-  private[acme] def renewalWindow(leaf: X509Certificate): Eru[AcmeError, Option[Ari.Info]] =
+  private[acme] def renewalWindow(
+    leaf: X509Certificate,
+    now: Instant = Instant.now()
+  ): Eru[AcmeError, Option[Ari.Info]] =
     directory().flatMap { dir =>
       dir.stringField("renewalInfo") match {
         case None => Eru.succeed(None)
@@ -88,7 +91,7 @@ final class AcmeClient private[acme] (
                         case Some(window) =>
                           val retryAfter = Ari.parseRetryAfter(
                             response.headers.getFirst("Retry-After").map(_.value),
-                            Instant.now()
+                            now
                           )
                           Eru.succeed(Some(Ari.Info(window, retryAfter, json.stringField("explanationURL"))))
                       }
@@ -143,12 +146,18 @@ final class AcmeClient private[acme] (
   }
 
   /** Creates a new order for the configured domains; returns the order URL. */
-  private def newOrder(dir: Json, accountUrl: String): Eru[AcmeError, String] = {
+  private def newOrder(dir: Json, accountUrl: String, replaces: Option[String]): Eru[AcmeError, String] = {
     val url = dir.stringField("newOrder").toRight(AcmeError.Directory("no newOrder URL")).erum
     url.flatMap { orderUrl =>
       val identifiers =
         Json.Arr(config.domains.map(d => Json.obj("type" -> Json.str("dns"), "value" -> Json.str(d))))
-      val payload = Json.obj("identifiers" -> identifiers)
+      // RFC 9773 replaces is sent only when the directory advertises renewalInfo.
+      val payload = replaces.filter(_ => dir.stringField("renewalInfo").isDefined) match {
+        case Some(id) =>
+          Json.obj("identifiers" -> identifiers, "replaces" -> Json.str(id))
+        case None =>
+          Json.obj("identifiers" -> identifiers)
+      }
       for {
         response <- jwsPost(orderUrl, payload, embeddedJwk = false, kid = Some(accountUrl))
         _ <-

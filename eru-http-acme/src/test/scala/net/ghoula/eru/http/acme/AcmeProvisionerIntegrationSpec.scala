@@ -5,7 +5,11 @@ import munit.FunSuite
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore
+import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
 import net.ghoula.eru.*
@@ -37,66 +41,126 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
   // Stub ACME server
   // ------------------------------------------------------------------
 
-  /** A pre-generated self-signed leaf (keytool), PEM-wrapped. */
+  /** A CA-signed leaf with an AuthorityKeyIdentifier (keytool), PEM-wrapped. */
   private def stubCertificatePem: String = {
     val dir = Files.createTempDirectory("acme-stub-cert")
-    val ks = dir.resolve("stub.p12")
-    val process = ProcessBuilder(
+    val caStore = dir.resolve("ca.p12")
+    val leafStore = dir.resolve("leaf.p12")
+    val csr = dir.resolve("leaf.csr")
+    val leafPem = dir.resolve("leaf.pem")
+
+    def keytool(args: String*): Unit = {
+      val process = ProcessBuilder(args*).redirectErrorStream(true).start()
+      val output = process.getInputStream.readAllBytes()
+      assert(process.waitFor(60, TimeUnit.SECONDS), "keytool did not finish")
+      assertEquals(process.exitValue(), 0, s"keytool failed:\n${new String(output)}")
+    }
+
+    keytool(
       "keytool",
       "-genkeypair",
       "-alias",
-      "stub",
+      "ca",
+      "-keyalg",
+      "EC",
+      "-keysize",
+      "256",
+      "-dname",
+      "CN=ARI Stub CA",
+      "-validity",
+      "365",
+      "-storetype",
+      "PKCS12",
+      "-keystore",
+      caStore.toString,
+      "-storepass",
+      "stubpass",
+      "-keypass",
+      "stubpass",
+      "-ext",
+      "bc:c=ca:true"
+    )
+    keytool(
+      "keytool",
+      "-genkeypair",
+      "-alias",
+      "leaf",
       "-keyalg",
       "EC",
       "-keysize",
       "256",
       "-dname",
       "CN=issued.example.com",
-      "-keypass",
-      "stubpass",
-      "-storepass",
-      "stubpass",
-      "-storetype",
-      "PKCS12",
-      "-keystore",
-      ks.toString,
       "-validity",
-      "90"
-    ).redirectErrorStream(true).start()
-    val output = process.getInputStream.readAllBytes()
-    assert(process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS), "keytool did not finish")
-    assertEquals(process.exitValue(), 0, s"keytool failed:\n${new String(output)}")
-
-    val exportPath = dir.resolve("stub.der")
-    val exportProcess = ProcessBuilder(
-      "keytool",
-      "-exportcert",
-      "-alias",
-      "stub",
-      "-keypass",
-      "stubpass",
-      "-storepass",
-      "stubpass",
+      "90",
       "-storetype",
       "PKCS12",
       "-keystore",
-      ks.toString,
+      leafStore.toString,
+      "-storepass",
+      "stubpass",
+      "-keypass",
+      "stubpass"
+    )
+    keytool(
+      "keytool",
+      "-certreq",
+      "-alias",
+      "leaf",
+      "-keystore",
+      leafStore.toString,
+      "-storepass",
+      "stubpass",
       "-file",
-      exportPath.toString
-    ).redirectErrorStream(true).start()
-    val exportOutput = exportProcess.getInputStream.readAllBytes()
-    assert(exportProcess.waitFor(60, java.util.concurrent.TimeUnit.SECONDS), "keytool export did not finish")
-    assertEquals(exportProcess.exitValue(), 0, s"keytool export failed:\n${new String(exportOutput)}")
-
-    val der = Files.readAllBytes(exportPath)
-    val b64 = java.util.Base64.getMimeEncoder(64, "\n".getBytes).encodeToString(der)
-    s"-----BEGIN CERTIFICATE-----\n$b64\n-----END CERTIFICATE-----\n"
+      csr.toString
+    )
+    keytool(
+      "keytool",
+      "-gencert",
+      "-alias",
+      "ca",
+      "-keystore",
+      caStore.toString,
+      "-storepass",
+      "stubpass",
+      "-infile",
+      csr.toString,
+      "-outfile",
+      leafPem.toString,
+      "-rfc",
+      "-validity",
+      "90",
+      "-ext",
+      "san=dns:issued.example.com"
+    )
+    Files.readString(leafPem)
   }
 
-  private final case class StubServer(address: ServerAddress, shutdown: Eru[HttpError, Unit], orderCount: AtomicInteger)
+  private sealed trait AriStub
+  private object AriStub {
+    case object NotFound extends AriStub
+    final case class Window(
+      window: (Int, Instant, Instant) => (Instant, Instant),
+      retryAfterSeconds: Long
+    ) extends AriStub
+  }
 
-  private def startStubServer(certPem: String): Eru[HttpError, StubServer] = {
+  private final case class StubServer(
+    address: ServerAddress,
+    shutdown: Eru[HttpError, Unit],
+    orderCount: AtomicInteger,
+    orderPayloads: CopyOnWriteArrayList[Json]
+  )
+
+  private def startStubServer(certPem: String, ari: Option[AriStub] = None): Eru[HttpError, StubServer] = {
     val orderCount = new AtomicInteger(0)
+    val orderPayloads = new CopyOnWriteArrayList[Json]()
+    val (leafNotBefore, leafNotAfter) = Pem
+      .decodeChain(certPem)
+      .toOption
+      .flatMap(_.headOption)
+      .map(cert => (cert.getNotBefore.toInstant, cert.getNotAfter.toInstant))
+      .getOrElse((Instant.EPOCH, Instant.EPOCH.plusSeconds(86400)))
     val nonceCounter = new AtomicInteger(0)
     // Resolved after bind: the stub's own URLs must carry the real port.
     val boundPort = new AtomicInteger(0)
@@ -126,16 +190,14 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
         case t: Body.Text => t.value
         case _ => ""
       }
-      if request.method == Method.GET && path == "/directory" then
-        json(
-          StatusCode.Ok,
-          Json.obj(
-            "newNonce" -> Json.str(url("/new-nonce")),
-            "newAccount" -> Json.str(url("/new-account")),
-            "newOrder" -> Json.str(url("/new-order"))
-          )
-        )
-      else if request.method == Method.GET && path == "/new-nonce" then json(StatusCode.Ok, Json.Obj(Nil))
+      if request.method == Method.GET && path == "/directory" then {
+        val fields = List(
+          "newNonce" -> Json.str(url("/new-nonce")),
+          "newAccount" -> Json.str(url("/new-account")),
+          "newOrder" -> Json.str(url("/new-order"))
+        ) ++ ari.map(_ => "renewalInfo" -> Json.str(url("/renewal-info")))
+        json(StatusCode.Ok, Json.obj(fields*))
+      } else if request.method == Method.GET && path == "/new-nonce" then json(StatusCode.Ok, Json.Obj(Nil))
       else if request.method == Method.POST && path == "/new-account" then {
         // Validate the JWS envelope exists (protected decodes, JWK embedded).
         val envelope = Json.parse(bodyText).toOption
@@ -156,6 +218,15 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
         }
       } else if request.method == Method.POST && path == "/new-order" then {
         orderCount.incrementAndGet(): Unit
+        Json
+          .parse(bodyText)
+          .toOption
+          .flatMap(_.stringField("payload"))
+          .flatMap(payload => Json.parse(new String(Jose.b64uDecode(payload), "US-ASCII")).toOption)
+          .foreach { payload =>
+            orderPayloads.add(payload)
+            ()
+          }
         json(
           StatusCode.Created,
           Json.obj(
@@ -211,6 +282,28 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
         headersEffect
           .map(headers => Response(StatusCode.Ok, headers, Body.Text(certPem)))
           .mapError(e => HttpError.NetworkError(s"header error: $e", None))
+      } else if request.method == Method.GET && path.startsWith("/renewal-info/") then {
+        ari match {
+          case None | Some(AriStub.NotFound) =>
+            Eru.succeed(Response(StatusCode.NotFound, Headers.empty, Body.Text("no renewal info")))
+          case Some(AriStub.Window(window, retryAfterSeconds)) =>
+            val (start, end) = window(orderCount.get(), leafNotBefore, leafNotAfter)
+            val body = Json.obj(
+              "suggestedWindow" -> Json.obj(
+                "start" -> Json.str(start.toString),
+                "end" -> Json.str(end.toString)
+              ),
+              "explanationURL" -> Json.str(url("/renewal-info/explanation"))
+            )
+            val headersEffect = Headers.empty
+              .add("Replay-Nonce", s"stub-nonce-${nonceCounter.incrementAndGet()}")
+              .flatMap(_.add("Retry-After", retryAfterSeconds.toString))
+              .flatMap(_.add("Content-Type", "application/json"))
+              .flatMap(_.add("Content-Length", body.encode.length.toString))
+            headersEffect
+              .map(headers => Response(StatusCode.Ok, headers, Body.Text(body.encode)))
+              .mapError(e => HttpError.NetworkError(s"header error: $e", None))
+        }
       } else Eru.succeed(Response(StatusCode.NotFound, Headers.empty, Body.Text("no such resource")))
     }
 
@@ -218,7 +311,7 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
       .create(HttpServerConfig.localhost.withPort(0), handler)
       .flatMap(_.start.map { addr =>
         boundPort.set(addr.port)
-        StubServer(addr, Eru.unit, orderCount)
+        StubServer(addr, Eru.unit, orderCount, orderPayloads)
       })
   }
 
@@ -351,5 +444,97 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
 
     assertEquals(mode(dir), "rwx------", "key directory must be 0700")
     assertEquals(mode(keyPath), "rw-------", "private key must be 0600")
+  }
+
+  test("AcmeProvisioner: ARI schedule is persisted and renewal sends replaces") {
+    val certPem = stubCertificatePem
+    val leaf = Pem.decodeChain(certPem).toOption.flatMap(_.headOption).getOrElse(fail("stub certificate is unreadable"))
+    val expectedCertId = Ari.certId(leaf).getOrElse(fail("stub leaf has no AKI"))
+
+    val ari = AriStub.Window(
+      (orderCount, notBefore, notAfter) =>
+        if orderCount < 2 then (notBefore, notBefore.plusSeconds(3600))
+        else (notAfter.minusSeconds(3600), notAfter.minusSeconds(1800)),
+      retryAfterSeconds = 3600
+    )
+    val stub = startStubServer(certPem, Some(ari)).assertSuccess
+    val storePath = Files.createTempDirectory("acme-ari-store")
+    val responder = AcmeHttp01.create()
+    val config = AcmeConfig(
+      domains = List("issued.example.com"),
+      contactEmail = "ops@example.com",
+      directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
+      storePath = storePath,
+      keyStorePassword = "test-keystore-password",
+      renewalCheckInterval = java.time.Duration.ofHours(24)
+    )
+
+    val provisioner = AcmeProvisioner
+      .startWith(config, responder, () => Instant.now(), () => 0.0, startLoop = false)
+      .assertSuccess
+
+    try {
+      assertEquals(stub.orderCount.get(), 1)
+
+      assert(provisioner.runRenewalCheck().assertSuccess, "a past ARI window must renew")
+      assertEquals(stub.orderCount.get(), 2)
+
+      val payloads = stub.orderPayloads.asScala.toList
+      assertEquals(payloads.length, 2, s"expected two orders, got $payloads")
+      assertEquals(payloads.head.field("replaces"), None)
+      assertEquals(payloads(1).stringField("replaces"), Some(expectedCertId))
+
+      assert(!provisioner.runRenewalCheck().assertSuccess, "a future ARI window must not renew")
+      assertEquals(stub.orderCount.get(), 2)
+
+      val renewalAt = AcmeProvisioner.readInstant(AcmeProvisioner.renewalAtPath(config)).get
+      assert(renewalAt.isAfter(Instant.now()), s"renewal-at should be in the future: $renewalAt")
+      val nextCheck = AcmeProvisioner.readInstant(AcmeProvisioner.ariNextCheckPath(config)).get
+      assert(nextCheck.isAfter(Instant.now().plusSeconds(3000)), s"unexpected next check: $nextCheck")
+    } finally {
+      provisioner.stop().unsafeRunSync()
+      stub.shutdown.attempt.unsafeRunSync(): Unit
+    }
+  }
+
+  test("AcmeProvisioner: ARI 404 falls back to the C1 schedule") {
+    val certPem = stubCertificatePem
+    val stub = startStubServer(certPem, Some(AriStub.NotFound)).assertSuccess
+    val storePath = Files.createTempDirectory("acme-ari-404")
+    val responder = AcmeHttp01.create()
+    val config = AcmeConfig(
+      domains = List("issued.example.com"),
+      contactEmail = "ops@example.com",
+      directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
+      storePath = storePath,
+      keyStorePassword = "test-keystore-password",
+      renewalCheckInterval = java.time.Duration.ofHours(24)
+    )
+
+    val provisioner = AcmeProvisioner
+      .startWith(config, responder, () => Instant.now(), () => 0.0, startLoop = false)
+      .assertSuccess
+
+    try {
+      assertEquals(stub.orderCount.get(), 1)
+      assert(!provisioner.runRenewalCheck().assertSuccess, "ARI 404 must not renew a 90-day leaf")
+      assertEquals(stub.orderCount.get(), 1)
+
+      val pem = storePath.resolve("issued.example.com/cert.pem")
+      val (notBefore, notAfter) = KeystoreWriter
+        .leafValidity(Files.readString(pem))
+        .toOption
+        .getOrElse(fail("stored leaf is unreadable"))
+      val expected = AcmeProvisioner.renewAt(notBefore, notAfter, config.renewBefore)
+      assertEquals(AcmeProvisioner.readInstant(AcmeProvisioner.renewalAtPath(config)), Some(expected))
+
+      val nextCheck = AcmeProvisioner.readInstant(AcmeProvisioner.ariNextCheckPath(config)).get
+      val now = Instant.now()
+      assert(nextCheck.isAfter(now.plusSeconds(5 * 3600)), s"expected the 6h fallback, got $nextCheck")
+      assert(nextCheck.isBefore(now.plusSeconds(7 * 3600)), s"expected the 6h fallback, got $nextCheck")
+    } finally {
+      provisioner.stop().unsafeRunSync()
+      stub.shutdown.attempt.unsafeRunSync(): Unit
+    }
   }
 }

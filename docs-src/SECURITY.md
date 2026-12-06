@@ -33,6 +33,11 @@ and PEM private keys are never protected by a published password. Key files are 
 is ECDSA P-256 with JWS ES256. `AcmeConfig.staging` defaults to true; production issuance is
 opt-in.
 
+Renewal uses RFC 9773 ARI when the directory advertises `renewalInfo`: the provisioner queries
+`renewalInfo/<certID>` with an unauthenticated GET, persists `renewal-at` and `ari-next-check` under
+`storePath/<primary>/`, and sends `replaces` on renewal. If ARI is absent, 404, malformed, or
+outside the leaf window, it falls back to the two-thirds rule and retries after 6 hours.
+
 ---
 
 ## Post-quantum boundary
