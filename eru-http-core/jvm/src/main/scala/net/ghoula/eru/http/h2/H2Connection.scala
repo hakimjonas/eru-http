@@ -69,6 +69,10 @@ final class H2Connection private (
   /** Check if GOAWAY has been sent or received. */
   def isGoingAway: Eru[Nothing, Boolean] = goawayStateRef.get.map(_.isGoingAway)
 
+  /** Last stream ID carried by a received GOAWAY, if one arrived. */
+  private[http] def receivedGoawayLastStreamId: Eru[Nothing, Option[Int]] =
+    goawayStateRef.get.map(state => if state.received then Some(state.lastStreamId) else None)
+
   /** Check if the connection is still usable for new streams. */
   def canCreateStreams: Eru[Nothing, Boolean] = {
     for {
@@ -325,13 +329,9 @@ final class H2Connection private (
                   h2log(s"  stream ${stream.streamId}: state=$state, isActive=${state.isActive}")
                   if state.isActive then {
                     stream.sendWindow.flatMap { oldWindow =>
-                      stream.replenishSendWindow(delta).attempt.flatMap {
-                        case Result.Success(newWindow) =>
-                          h2log(s"  stream ${stream.streamId}: window $oldWindow -> $newWindow")
-                          Eru.succeed(())
-                        case Result.Failure(err) =>
-                          h2log(s"  stream ${stream.streamId}: replenish failed: $err")
-                          Eru.succeed(())
+                      stream.replenishSendWindow(delta).map { newWindow =>
+                        h2log(s"  stream ${stream.streamId}: window $oldWindow -> $newWindow")
+                        ()
                       }
                     }
                   } else {

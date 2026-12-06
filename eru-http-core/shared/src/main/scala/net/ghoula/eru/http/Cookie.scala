@@ -413,12 +413,19 @@ object Cookie {
     }
   }
 
-  /** Validates a domain-value as a sequence of DNS labels (RFC 6265 Section 4.1.1).
+  /** Validates a domain-value as a DNS name or an IP literal (RFC 6265 Section 4.1.1).
     *
     * The caller strips one leading dot first. Control characters, separators, empty labels, and
-    * labels that start or end with a hyphen are rejected.
+    * labels that start or end with a hyphen are rejected. A bracketed IPv6 literal is accepted by
+    * syntax only; no DNS lookup is performed.
     */
-  private def isValidDomain(domain: String): Boolean = {
+  private def isValidDomain(domain: String): Boolean =
+    isValidBracketedIpv6Literal(domain) || isValidDnsName(domain)
+
+  private def isValidBracketedIpv6Literal(domain: String): Boolean =
+    IpLiteral.isBracketedIpv6(domain)
+
+  private def isValidDnsName(domain: String): Boolean = {
     domain.nonEmpty &&
     domain.length <= 253 &&
     !domain.startsWith(".") &&

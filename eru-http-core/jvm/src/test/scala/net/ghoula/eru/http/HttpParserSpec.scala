@@ -77,7 +77,7 @@ class HttpParserSpec extends FunSuite {
     val error = HttpParser.parseRequest(reader(req)).assertFailure
     error match {
       case HttpError.InvalidRequest(e) =>
-        assert(e.message.contains("Negative"), s"Expected negative CL error, got: ${e.message}")
+        assert(e.message.contains("Invalid"), s"Expected invalid CL error, got: ${e.message}")
       case other => fail(s"Expected InvalidRequest, got $other")
     }
   }
@@ -141,5 +141,104 @@ class HttpParserSpec extends FunSuite {
     val req = "GET /foo HTTP/1.1\r\nHost: example.com\r\n\r\n"
     val request = HttpParser.parseRequest(reader(req)).assertSuccess
     assertEquals(request.headers.getFirst(HeaderNames.Host).map(_.value), Some("example.com"))
+  }
+
+  test("parseRequest rejects whitespace between the header name and colon (RFC 9112 §5.1)") {
+    val req = "GET / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello"
+    HttpParser.parseRequest(reader(req)).assertFailure match {
+      case HttpError.InvalidRequest(e) =>
+        assertEquals(e.reason, "Whitespace between header field name and colon")
+        assertEquals(e.rfc, "RFC 9112 Section 5.1")
+      case other => fail(s"Expected InvalidRequest, got $other")
+    }
+  }
+
+  test("parseRequest rejects obsolete line folding (RFC 9112 §5.2)") {
+    val req = "GET / HTTP/1.1\r\nHost: x\r\n Content-Length: 5\r\n\r\nhello"
+    HttpParser.parseRequest(reader(req)).assertFailure match {
+      case HttpError.InvalidRequest(e) =>
+        assertEquals(e.reason, "Obsolete line folding")
+        assertEquals(e.rfc, "RFC 9112 Section 5.2")
+      case other => fail(s"Expected InvalidRequest, got $other")
+    }
+  }
+
+  test("parseRequest rejects signed and internally spaced Content-Length values") {
+    List("+5", "-5", "5 5").foreach { value =>
+      val req = s"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: $value\r\n\r\nhello"
+      HttpParser.parseRequest(reader(req)).assertFailure match {
+        case HttpError.InvalidRequest(e) =>
+          assert(e.message.contains("Invalid Content-Length"), s"$value: ${e.message}")
+        case other => fail(s"$value: expected InvalidRequest, got $other")
+      }
+    }
+  }
+
+  test("parseRequest accepts OWS-padded Content-Length and reads the body") {
+    val req = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:   5   \r\n\r\nhello"
+    val request = HttpParser.parseRequest(reader(req)).assertSuccess
+    request.body match {
+      case Body.Binary(bytes, _) => assertEquals(bytes.asString(Charset.UTF8), "hello")
+      case other => fail(s"Expected Body.Binary, got $other")
+    }
+  }
+
+  test("parseRequest rejects non-hex chunk sizes (RFC 9112 §7.1)") {
+    List("+5", "-5", "0x5").foreach { size =>
+      val req =
+        s"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n$size\r\nhello\r\n0\r\n\r\n"
+      val request = HttpParser.parseRequest(reader(req)).assertSuccess
+      request.body match {
+        case stream: Body.Stream =>
+          stream.asString().assertFailure match {
+            case HttpError.InvalidRequest(e) =>
+              assert(e.message.contains("Invalid chunk size"), s"$size: ${e.message}")
+            case other => fail(s"$size: expected InvalidRequest, got $other")
+          }
+        case other => fail(s"$size: expected Body.Stream, got $other")
+      }
+    }
+  }
+
+  test("parseRequest accepts chunk extensions") {
+    List("5;foo=bar", "5;foo=\"a;b\"").foreach { extension =>
+      val req =
+        s"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n$extension\r\nhello\r\n0\r\n\r\n"
+      val request = HttpParser.parseRequest(reader(req)).assertSuccess
+      request.body match {
+        case stream: Body.Stream => assertEquals(stream.asString().assertSuccess, "hello")
+        case other => fail(s"$extension: expected Body.Stream, got $other")
+      }
+    }
+  }
+
+  test("parseRequest rejects a bare-LF request line (RFC 9112 §2.2)") {
+    val req = "GET / HTTP/1.1\nHost: x\n\n"
+    HttpParser.parseRequest(reader(req)).assertFailure match {
+      case HttpError.InvalidRequest(e) =>
+        assertEquals(e.reason, "Bare LF line ending")
+        assertEquals(e.rfc, "RFC 9112 Section 2.2")
+      case other => fail(s"Expected InvalidRequest, got $other")
+    }
+  }
+
+  test("parseRequest rejects bare-LF headers (RFC 9112 §2.2)") {
+    val req = "GET / HTTP/1.1\r\nHost: x\n\n"
+    HttpParser.parseRequest(reader(req)).assertFailure match {
+      case HttpError.InvalidRequest(e) =>
+        assertEquals(e.reason, "Bare LF line ending")
+        assertEquals(e.rfc, "RFC 9112 Section 2.2")
+      case other => fail(s"Expected InvalidRequest, got $other")
+    }
+  }
+
+  test("parseResponse rejects a bare-LF status line as InvalidRequest (RFC 9112 §2.2)") {
+    val response = "HTTP/1.1 200 OK\nContent-Length: 0\n\n"
+    HttpParser.parseResponseWithReader(reader(response)).assertFailure match {
+      case HttpError.InvalidRequest(e) =>
+        assertEquals(e.reason, "Bare LF line ending")
+        assertEquals(e.rfc, "RFC 9112 Section 2.2")
+      case other => fail(s"Expected InvalidRequest, got $other")
+    }
   }
 }

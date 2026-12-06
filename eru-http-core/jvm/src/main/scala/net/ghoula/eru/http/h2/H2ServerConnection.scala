@@ -29,7 +29,8 @@ import H2ServerConnection.PeerGoaway
   */
 final class H2ServerConnection private (
   channel: WritableByteChannel & ReadableByteChannel,
-  val connection: H2Connection
+  val connection: H2Connection,
+  private val runtime: EruRuntime
 ) {
 
   /** Read buffer for incoming frames (large enough for max frame + header). */
@@ -124,7 +125,16 @@ final class H2ServerConnection private (
           s"peer SETTINGS frames within ${H2ServerConnection.SettingsWindowNanos / 1_000_000}ms " +
           "(CVE-2019-9515 mitigation)"
       ).map(_ => ())
-    else connection.applyPeerSettings(entries).flatMap(_ => sendSettingsAck())
+    else
+      connection
+        .applyPeerSettings(entries)
+        .flatMap(_ => sendSettingsAck())
+        .recoverWith { case e: H2Error.FlowControlViolation =>
+          sendGoawayAndFail(
+            H2ErrorCode.FlowControlError,
+            s"Connection flow control window overflow after SETTINGS: ${e.message}"
+          )
+        }
 
   /** Reply to a peer keepalive PING with a PONG, guarded by `pingBudget` (CVE-2019-9512).
     *
@@ -244,14 +254,14 @@ final class H2ServerConnection private (
           case socketChannel: java.nio.channels.SocketChannel =>
             try {
               socketChannel.socket().shutdownOutput()
-              Thread.sleep(50)
             } catch {
               case _: Exception => ()
             }
-          case _ =>
-            Thread.sleep(50)
+          case _ => ()
         }
-      }.mapError(e => H2Error.NetworkError(s"Failed to send GOAWAY: ${e.getMessage}", Some(e)))
+      }
+        .mapError(e => H2Error.NetworkError(s"Failed to send GOAWAY: ${e.getMessage}", Some(e)))
+        .flatMap(_ => runtime.sleep(java.time.Duration.ofMillis(50)))
         .recoverWith(_ => Eru.unit)
     }
   }
@@ -1103,9 +1113,9 @@ object H2ServerConnection {
   def apply(
     channel: WritableByteChannel & ReadableByteChannel,
     localSettings: H2Settings = H2Settings.default
-  )(using EruRuntime): Eru[Nothing, H2ServerConnection] = {
+  )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] = {
     H2Connection.server(localSettings).map { connection =>
-      new H2ServerConnection(channel, connection)
+      new H2ServerConnection(channel, connection, runtime)
     }
   }
 

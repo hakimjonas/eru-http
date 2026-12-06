@@ -64,6 +64,22 @@ class CookieJarSpec extends FunSuite {
     assertEquals(cookies(0).value, "abc123")
   }
 
+  test("CookieJar - host-only cookies work for IPv6 and IPv4 origins") {
+    val jar = CookieJar.inMemory.assertSuccess
+    val ipv6 = Uri.parse("http://[::1]/").assertSuccess
+    val ipv6Port = Uri.parse("http://[::1]:8080/").assertSuccess
+    val ipv4 = Uri.parse("http://127.0.0.1/").assertSuccess
+
+    jar.add(ipv6, makeCookie("v6", "one")).assertSuccess
+    jar.add(ipv6Port, makeCookie("v6p", "two")).assertSuccess
+    jar.add(ipv4, makeCookie("v4", "three")).assertSuccess
+
+    assertEquals(jar.getCookies(ipv6).assertSuccess.map(_.name).sorted, List("v6", "v6p"))
+    assertEquals(jar.getCookies(ipv6Port).assertSuccess.map(_.name).sorted, List("v6", "v6p"))
+    assertEquals(jar.getCookies(ipv4).assertSuccess.map(_.name), List("v4"))
+    assertEquals(jar.getCookies(Uri.parse("http://[::2]/").assertSuccess).assertSuccess, Nil)
+  }
+
   test("CookieJar - add multiple cookies") {
     val jar = CookieJar.inMemory.assertSuccess
     val uri = Uri.parse("http://example.com/").assertSuccess

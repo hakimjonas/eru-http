@@ -299,6 +299,24 @@ class H2ConnectionSpec extends FunSuite {
     assertEquals(peerSettings.maxFrameSize, 32768)
   }
 
+  test("applyPeerSettings propagates a stream send-window overflow") {
+    val conn = H2Connection.client().assertSuccess
+    val stream = conn.createStream().assertSuccess
+    stream.sendHeaders(endStream = false).assertSuccess
+    stream.replenishSendWindow(Int.MaxValue - 65535).assertSuccess
+    assertEquals(stream.sendWindow.assertSuccess, Int.MaxValue)
+
+    val result = conn.applyPeerSettings(
+      List(SettingsEntry(H2Frame.SettingsParam.InitialWindowSize, 65536))
+    )
+
+    result.assertFailure match {
+      case H2Error.FlowControlViolation(streamId, _) => assertEquals(streamId, stream.streamId)
+      case other => fail(s"Expected FlowControlViolation, got $other")
+    }
+    assertEquals(stream.sendWindow.assertSuccess, Int.MaxValue)
+  }
+
   test("acknowledgeSettings sets flag") {
     val conn = H2Connection.client().assertSuccess
     assertEquals(conn.settingsAcked.assertSuccess, false)

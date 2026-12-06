@@ -2,6 +2,7 @@ package net.ghoula.eru.http.server.hostile
 
 import java.io.{BufferedReader, InputStreamReader}
 import java.net.Socket
+import scala.collection.mutable.ListBuffer
 import scala.util.Try
 
 import net.ghoula.eru.*
@@ -294,5 +295,182 @@ class RequestSmugglingSpec extends HostileTestBase {
         }
       }
       .assertSuccess
+  }
+
+  // ============================================================================
+  // Framing matrix: every rejection asserts exactly one response, 400 + close.
+  // ============================================================================
+
+  private val echoHandler: RequestHandler = req =>
+    req.body match {
+      case stream: Body.Stream =>
+        stream.asString().map(body => Response(StatusCode.Ok, Headers.empty, Body.Text(body)))
+      case t: Body.Text => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text(t.value)))
+      case Body.Binary(bytes, _) =>
+        Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text(bytes.asString(Charset.UTF8))))
+      case Body.Empty => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text("")))
+    }
+
+  private final case class RawExchange(statuses: List[Int], connectionHeaders: List[String], bodyLines: List[String])
+
+  private def sendRawAndReadAll(host: String, port: Int, raw: Array[Byte]): RawExchange = {
+    val s = new Socket(host, port)
+    try {
+      s.setSoTimeout(2000)
+      s.getOutputStream.write(raw)
+      s.getOutputStream.flush()
+      val in = new BufferedReader(new InputStreamReader(s.getInputStream))
+      val statuses = ListBuffer.empty[Int]
+      val connections = ListBuffer.empty[String]
+      val bodies = ListBuffer.empty[String]
+      var line = Option(in.readLine())
+      while line.isDefined do {
+        val current = line.get
+        if current.startsWith("HTTP/") then {
+          current.split(" ", 3).lift(1).flatMap(_.toIntOption).foreach(statuses += _)
+        } else {
+          val colon = current.indexOf(':')
+          if colon > 0 && current.substring(0, colon).trim.equalsIgnoreCase("connection") then {
+            connections += current.substring(colon + 1).trim
+          } else if current.nonEmpty then {
+            bodies += current
+          }
+        }
+        line = Option(in.readLine())
+      }
+      RawExchange(statuses.toList, connections.toList, bodies.toList)
+    } finally Try(s.close()): Unit
+  }
+
+  private def withServer[A](h: RequestHandler)(body: ServerAddress => Eru[HttpError, A]): Eru[HttpError, A] =
+    HttpServer.scoped(cfg)(h)(server => server.start.flatMap(body))
+
+  private def readAll(raw: String, h: RequestHandler = handler): RawExchange =
+    withServer(h) { address =>
+      Eru
+        .effect(sendRawAndReadAll(address.host, address.port, raw.getBytes("US-ASCII")))
+        .mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+    }.assertSuccess
+
+  private def assertRejected(raw: String, clue: String, h: RequestHandler = handler): Unit = {
+    val result = readAll(raw, h)
+    assertEquals(result.statuses, List(400), s"$clue: expected exactly one 400, got ${result.statuses}")
+    assert(
+      result.connectionHeaders.exists(_.equalsIgnoreCase("close")),
+      s"$clue: expected Connection: close, got ${result.connectionHeaders}"
+    )
+  }
+
+  test("smuggling: CRs before the request line return 400 with one response") {
+    requireHostileMode()
+    assertRejected("\r\r\rGET / HTTP/1.1\r\nHost: x\r\n\r\n", "leading CRs")
+  }
+
+  test("smuggling: CRs between headers return 400 with one response") {
+    requireHostileMode()
+    assertRejected(
+      "GET / HTTP/1.1\r\nHost: x\r\n\r\r\rContent-Length: 0\r\n\r\n",
+      "CRs between headers"
+    )
+  }
+
+  test("smuggling: bare-LF request line returns 400 with one response") {
+    requireHostileMode()
+    assertRejected("GET / HTTP/1.1\nHost: x\n\n", "bare-LF request line")
+  }
+
+  test("smuggling: bare-LF headers return 400 with one response") {
+    requireHostileMode()
+    assertRejected("GET / HTTP/1.1\r\nHost: x\n\n", "bare-LF headers")
+  }
+
+  test("smuggling: signed and internally spaced Content-Length values return 400") {
+    requireHostileMode()
+    List("+5", "-5", "5 5").foreach { value =>
+      assertRejected(
+        s"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: $value\r\n\r\nhello",
+        s"Content-Length: $value"
+      )
+    }
+  }
+
+  test("smuggling: OWS-padded Content-Length is accepted and the body is read") {
+    requireHostileMode()
+    val result = readAll(
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:   5   \r\nConnection: close\r\n\r\nhello",
+      echoHandler
+    )
+    assertEquals(result.statuses, List(200))
+    assert(!result.statuses.contains(400), s"padded Content-Length must not be rejected: ${result.statuses}")
+    assert(result.bodyLines.contains("hello"), s"expected the echoed body, got ${result.bodyLines}")
+  }
+
+  test("smuggling: non-hex chunk sizes return 400") {
+    requireHostileMode()
+    List("+5", "-5", "0x5").foreach { size =>
+      assertRejected(
+        s"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n$size\r\nhello\r\n0\r\n\r\n",
+        s"chunk size $size",
+        echoHandler
+      )
+    }
+  }
+
+  test("smuggling: chunk extensions are accepted") {
+    requireHostileMode()
+    List("5;foo=bar", "5;foo=\"a;b\"").foreach { extension =>
+      val result = readAll(
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" +
+          s"$extension\r\nhello\r\n0\r\n\r\n",
+        echoHandler
+      )
+      assertEquals(result.statuses, List(200), s"$extension: expected 200")
+      assert(result.bodyLines.contains("hello"), s"$extension: expected echoed body, got ${result.bodyLines}")
+    }
+  }
+
+  test("smuggling: duplicate Transfer-Encoding with mixed case returns 400") {
+    requireHostileMode()
+    assertRejected(
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n",
+      "duplicate Transfer-Encoding"
+    )
+  }
+
+  test("smuggling: whitespace before the Content-Length colon returns 400") {
+    requireHostileMode()
+    assertRejected(
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello",
+      "Content-Length with space before colon"
+    )
+  }
+
+  test("smuggling: folded Content-Length returns 400") {
+    requireHostileMode()
+    assertRejected(
+      "POST / HTTP/1.1\r\nHost: x\r\n Content-Length: 5\r\n\r\nhello",
+      "folded Content-Length"
+    )
+  }
+
+  test("smuggling: keep-alive alignment rejects the CL+TE prefix and never serves the smuggled GET") {
+    requireHostileMode()
+    val raw =
+      "POST /first HTTP/1.1\r\n" +
+        "Host: x\r\n" +
+        "Content-Length: 4\r\n" +
+        "Transfer-Encoding: chunked\r\n" +
+        "\r\n" +
+        "0\r\n\r\n" +
+        "GET /smuggled HTTP/1.1\r\n" +
+        "Host: x\r\n" +
+        "\r\n"
+    val result = readAll(raw)
+    assertEquals(result.statuses, List(400), s"expected exactly one 400, got ${result.statuses}")
+    assert(!result.statuses.contains(200), s"the smuggled GET must not be served: ${result.statuses}")
+    assert(
+      result.connectionHeaders.exists(_.equalsIgnoreCase("close")),
+      s"expected Connection: close, got ${result.connectionHeaders}"
+    )
   }
 }
