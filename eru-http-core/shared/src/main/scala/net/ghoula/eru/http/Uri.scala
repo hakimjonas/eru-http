@@ -170,30 +170,59 @@ object Uri {
         (None, authority)
       }
 
-      val colonIdx = hostPortStr.lastIndexOf(':')
-      val hostPortResult: Either[InvalidUri, (String, Option[Port])] = if colonIdx >= 0 then {
-        val hostPart = hostPortStr.substring(0, colonIdx)
-        val portStr = hostPortStr.substring(colonIdx + 1)
+      if hostPortStr.startsWith("[") then {
+        val closeIdx = hostPortStr.indexOf(']')
+        if closeIdx < 0 then {
+          Left(InvalidUri(originalUri, "Unclosed IPv6 literal bracket"))
+        } else {
+          val host = hostPortStr.substring(0, closeIdx + 1)
+          if !IpLiteral.isBracketedIpv6(host) then {
+            Left(InvalidUri(originalUri, s"Invalid IPv6 literal: $host"))
+          } else {
+            val tail = hostPortStr.substring(closeIdx + 1)
+            val portResult: Either[InvalidUri, Option[Port]] =
+              if tail.isEmpty then Right(None)
+              else if tail.startsWith(":") then parsePort(tail.substring(1), originalUri).map(Some(_))
+              else Left(InvalidUri(originalUri, s"Unexpected characters after IPv6 literal: $tail"))
 
-        portStr.toIntOption match {
-          case Some(portNum) if portNum >= 1 && portNum <= 65535 =>
-            Right((hostPart, Some(Port.unsafeFromInt(portNum))))
-          case Some(_) =>
-            Left(InvalidUri(originalUri, s"Invalid port: $portStr (must be 1-65535)"))
-          case None =>
-            Left(InvalidUri(originalUri, s"Invalid port: $portStr (not a number)"))
+            portResult.map(portOpt => Authority(userInfoOpt, host, portOpt))
+          }
         }
       } else {
-        Right((hostPortStr, None))
-      }
+        val colonIdx = hostPortStr.lastIndexOf(':')
+        val hostPortResult: Either[InvalidUri, (String, Option[Port])] = if colonIdx >= 0 then {
+          val hostPart = hostPortStr.substring(0, colonIdx)
+          val portStr = hostPortStr.substring(colonIdx + 1)
 
-      hostPortResult.flatMap { case (host, portOpt) =>
-        if host.isEmpty then {
-          Left(InvalidUri(originalUri, "Host cannot be empty"))
+          if hostPart.contains(':') then {
+            Left(InvalidUri(originalUri, "IPv6 literals must be bracketed"))
+          } else {
+            parsePort(portStr, originalUri).map(port => (hostPart, Some(port)))
+          }
         } else {
-          Right(Authority(userInfoOpt, host, portOpt))
+          Right((hostPortStr, None))
+        }
+
+        hostPortResult.flatMap { case (host, portOpt) =>
+          if host.isEmpty then {
+            Left(InvalidUri(originalUri, "Host cannot be empty"))
+          } else {
+            Right(Authority(userInfoOpt, host, portOpt))
+          }
         }
       }
+    }
+  }
+
+  /** Parses a port number with the RFC 3986 1–65535 rule. */
+  private def parsePort(portStr: String, originalUri: String): Either[InvalidUri, Port] = {
+    portStr.toIntOption match {
+      case Some(portNum) if portNum >= 1 && portNum <= 65535 =>
+        Right(Port.unsafeFromInt(portNum))
+      case Some(_) =>
+        Left(InvalidUri(originalUri, s"Invalid port: $portStr (must be 1-65535)"))
+      case None =>
+        Left(InvalidUri(originalUri, s"Invalid port: $portStr (not a number)"))
     }
   }
 

@@ -294,4 +294,60 @@ class UriParserSpec extends FunSuite {
     val uri = base.withQueryParam("q", "a b&c").assertSuccess
     assertEquals(uri.query, Some("q=a%20b%26c"))
   }
+
+  test("Uri.parse - bracketed IPv6 literal round-trips") {
+    val uri = Uri.parse("http://[::1]/").assertSuccess
+
+    assertEquals(uri.scheme, Some("http"))
+    assertEquals(uri.host, Some("[::1]"))
+    assertEquals(uri.port, None)
+    assertEquals(uri.path, "/")
+    assertEquals(uri.value, "http://[::1]/")
+  }
+
+  test("Uri.parse - bracketed IPv6 literal with port") {
+    val uri = Uri.parse("http://[::1]:8080/").assertSuccess
+
+    assertEquals(uri.host, Some("[::1]"))
+    assertEquals(uri.port.map(_.value), Some(8080))
+    assertEquals(uri.value, "http://[::1]:8080/")
+  }
+
+  test("Uri.parse - userinfo with bracketed IPv6 literal and port") {
+    val uri = Uri.parse("http://user:pass@[::1]:8080/path").assertSuccess
+
+    assertEquals(uri.authority.flatMap(_.userInfo), Some("user:pass"))
+    assertEquals(uri.host, Some("[::1]"))
+    assertEquals(uri.port.map(_.value), Some(8080))
+    assertEquals(uri.value, "http://user:pass@[::1]:8080/path")
+  }
+
+  test("Uri.parse - unclosed IPv6 bracket fails") {
+    val error = Uri.parse("http://[::1/").assertFailure
+    assert(error.reason.contains("Unclosed IPv6 literal"), error.reason)
+  }
+
+  test("Uri.parse - invalid IPv6 literal fails") {
+    val error = Uri.parse("http://[:::]/").assertFailure
+    assert(error.reason.contains("Invalid IPv6 literal"), error.reason)
+  }
+
+  test("Uri.parse - trailing junk after IPv6 bracket fails") {
+    val error = Uri.parse("http://[::1]junk/").assertFailure
+    assert(error.reason.contains("Unexpected characters after IPv6 literal"), error.reason)
+  }
+
+  test("Uri.parse - unbracketed IPv6 is rejected") {
+    val error = Uri.parse("http://::1/").assertFailure
+    assert(error.reason.contains("IPv6 literals must be bracketed"), error.reason)
+  }
+
+  test("Uri.parse - IPv4 and DNS hosts are unchanged") {
+    val ipv4 = Uri.parse("http://127.0.0.1:8080/").assertSuccess
+    assertEquals(ipv4.host, Some("127.0.0.1"))
+    assertEquals(ipv4.port.map(_.value), Some(8080))
+
+    val dns = Uri.parse("http://example.com/").assertSuccess
+    assertEquals(dns.host, Some("example.com"))
+  }
 }

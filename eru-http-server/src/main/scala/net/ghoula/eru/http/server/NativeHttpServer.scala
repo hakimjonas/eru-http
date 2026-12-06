@@ -237,8 +237,10 @@ private[server] final class NativeHttpServer(
   private def acceptFailureBackoff(message: String): Eru[Nothing, Unit] =
     Eru.effect {
       System.err.println(s"[eru-http] $message")
-      Thread.sleep(100)
-    }.attempt.map(_ => ())
+    }.attempt
+      .flatMap(_ => runtime.sleep(java.time.Duration.ofMillis(100)))
+      .attempt
+      .map(_ => ())
 
   private def closeQuietly(socket: SocketChannel): Eru[Nothing, Unit] =
     Eru.effect {

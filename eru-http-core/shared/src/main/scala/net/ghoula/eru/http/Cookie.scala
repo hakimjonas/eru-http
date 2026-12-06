@@ -422,20 +422,8 @@ object Cookie {
   private def isValidDomain(domain: String): Boolean =
     isValidBracketedIpv6Literal(domain) || isValidDnsName(domain)
 
-  private def isValidBracketedIpv6Literal(domain: String): Boolean = {
-    if domain.length >= 3 && domain.startsWith("[") && domain.endsWith("]") then {
-      val inner = domain.substring(1, domain.length - 1)
-      inner.nonEmpty && inner.contains(':') && inner.forall(isIpv6LiteralChar)
-    } else false
-  }
-
-  private def isIpv6LiteralChar(c: Char): Boolean = {
-    (c >= '0' && c <= '9') ||
-    (c >= 'a' && c <= 'f') ||
-    (c >= 'A' && c <= 'F') ||
-    c == ':' ||
-    c == '.'
-  }
+  private def isValidBracketedIpv6Literal(domain: String): Boolean =
+    IpLiteral.isBracketedIpv6(domain)
 
   private def isValidDnsName(domain: String): Boolean = {
     domain.nonEmpty &&

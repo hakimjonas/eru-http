@@ -51,6 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public `Cookie` case-class `copy`, `ETag.strong`, and `ETag.weak` are removed; use `Cookie.of`,
   `ETag.of`, the wire parsers, or the validated
   `withName`/`withValue`/`withDomain`/`withPath` builders. Source-breaking alpha change.
+- **URI** — `Uri.parse` accepts bracketed IPv6 authority literals (`http://[::1]/`,
+  `http://[::1]:8080/`, and userinfo forms), rejects unclosed brackets, invalid literals, trailing
+  junk, and unbracketed IPv6. Literal validation is shared with cookies and uses
+  `InetAddress.ofLiteral` with no DNS lookup.
+- **Blocking sleeps** — the HTTP/2 GOAWAY path and the accept-failure backoff use the Eru runtime
+  sleep instead of `Thread.sleep`, so they do not pin a virtual-thread carrier.
 
 ### Fixed
 

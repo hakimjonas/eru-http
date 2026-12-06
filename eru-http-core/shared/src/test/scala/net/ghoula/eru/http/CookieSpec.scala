@@ -450,6 +450,12 @@ class CookieSpec extends FunSuite {
     assert(!dns.domainMatches("other.com"))
   }
 
+  test("Cookie - rejects malformed bracketed IPv6 domain literals") {
+    List("[:::]", "[1:2:3:4:5:6:7:8:9]", "[]", "[::1").foreach { domain =>
+      assert(Cookie.of("id", "value", domain = Some(domain)).isFailure, s"domain should be rejected: $domain")
+    }
+  }
+
   test("Cookie - of rejects invalid domains") {
     val invalid = List(
       "",

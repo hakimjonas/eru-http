@@ -146,28 +146,39 @@ class H2ConcurrentStreamStressSpec extends HostileTestBase {
     bytes
   }
 
+  private def headerBlock(headers: List[(String, String)]): Array[Byte] = {
+    val encoder = HpackEncoder()
+    val buffer = ByteBuffer.allocate(4096)
+    val _ = encoder.encode(headers, buffer).assertSuccess
+    buffer.flip()
+    val block = new Array[Byte](buffer.remaining)
+    buffer.get(block)
+    block
+  }
+
+  private def writtenFrames(bytes: Array[Byte]): List[H2ParsedFrame] = {
+    val buffer = ByteBuffer.wrap(bytes)
+    val frames = scala.collection.mutable.ListBuffer.empty[H2ParsedFrame]
+    while buffer.remaining >= H2Frame.HeaderSize do {
+      frames += H2FrameCodec.parseFrame(buffer).assertSuccess
+    }
+    frames.toList
+  }
+
   test("HEADERS with CONTINUATION completes while a reset stream stays Closed") {
     requireHostileMode()
 
     val channel = new MockChannel
     val server = H2ServerConnection(channel).assertSuccess
 
-    val encoder = HpackEncoder()
-    val buffer = ByteBuffer.allocate(4096)
-    val _ = encoder
-      .encode(
-        List(
-          ":method" -> "GET",
-          ":scheme" -> "https",
-          ":path" -> "/",
-          ":authority" -> "localhost"
-        ),
-        buffer
+    val block = headerBlock(
+      List(
+        ":method" -> "GET",
+        ":scheme" -> "https",
+        ":path" -> "/",
+        ":authority" -> "localhost"
       )
-      .assertSuccess
-    buffer.flip()
-    val block = new Array[Byte](buffer.remaining)
-    buffer.get(block)
+    )
     val split = math.max(1, block.length / 2)
 
     channel.setReadData(
@@ -195,5 +206,73 @@ class H2ConcurrentStreamStressSpec extends HostileTestBase {
     val _ = server.receiveRequest().attempt.unsafeRunSync()
     assertEquals(resetTarget.state.assertSuccess, H2StreamState.Closed)
     assertEquals(server.connection.getStream(3).assertSuccess, None)
+  }
+
+  test("WINDOW_UPDATE frames move the stream and connection send windows") {
+    requireHostileMode()
+
+    val channel = new MockChannel
+    val server = H2ServerConnection(channel).assertSuccess
+    val stream1 = server.connection.registerPeerStream(1).assertSuccess
+    stream1.receiveHeaders(endStream = false).assertSuccess
+
+    assertEquals(stream1.sendWindow.assertSuccess, 65535)
+    assertEquals(server.connection.connectionSendWindow.assertSuccess, 65535)
+
+    channel.setReadData(
+      encodeAll(
+        List(
+          H2FrameCodec.windowUpdateFrame(1, 1000),
+          H2FrameCodec.windowUpdateFrame(0, 1000),
+          H2FrameCodec.headersFrame(
+            3,
+            headerBlock(
+              List(
+                ":method" -> "GET",
+                ":scheme" -> "https",
+                ":path" -> "/",
+                ":authority" -> "localhost"
+              )
+            ),
+            endStream = true,
+            endHeaders = true
+          )
+        )
+      )
+    )
+
+    val (streamId, _, _) = server.receiveRequest().assertSuccess
+    assertEquals(streamId, 3)
+    assertEquals(server.connection.getStream(1).assertSuccess.map(_.sendWindow.assertSuccess), Some(66535))
+    assertEquals(server.connection.connectionSendWindow.assertSuccess, 66535)
+  }
+
+  test("connection WINDOW_UPDATE overflow sends GOAWAY(FLOW_CONTROL_ERROR)") {
+    requireHostileMode()
+
+    val channel = new MockChannel
+    val server = H2ServerConnection(channel).assertSuccess
+    val stream1 = server.connection.registerPeerStream(1).assertSuccess
+    stream1.receiveHeaders(endStream = false).assertSuccess
+    stream1.replenishSendWindow(Int.MaxValue - 500 - 65535).assertSuccess
+    server.connection.replenishConnectionSendWindow(Int.MaxValue - 500 - 65535).assertSuccess
+
+    assertEquals(stream1.sendWindow.assertSuccess, Int.MaxValue - 500)
+    assertEquals(server.connection.connectionSendWindow.assertSuccess, Int.MaxValue - 500)
+
+    channel.setReadData(encodeAll(List(H2FrameCodec.windowUpdateFrame(0, 1000))))
+    server.receiveRequest().assertFailure match {
+      case H2Error.ConnectionError(H2ErrorCode.FlowControlError, _) => ()
+      case other => fail(s"expected ConnectionError(FlowControlError), got $other")
+    }
+    assertEquals(server.connection.connectionSendWindow.assertSuccess, Int.MaxValue - 500)
+    assertEquals(stream1.sendWindow.assertSuccess, Int.MaxValue - 500)
+
+    val goaways = writtenFrames(channel.getWrittenData).collect { case goaway: GoAwayFrame => goaway }
+    assert(goaways.nonEmpty, "expected a GOAWAY frame")
+    assert(
+      goaways.exists(_.errorCode == H2ErrorCode.FlowControlError.value),
+      s"expected FLOW_CONTROL_ERROR, got ${goaways.map(_.errorCode)}"
+    )
   }
 }
