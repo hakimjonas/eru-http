@@ -160,7 +160,7 @@ final class AcmeProvisioner private[acme] (
               for {
                 _ <- AcmeProvisioner.writeInstant(renewalPath, fallback)
                 selected <-
-                  if nextCheck.exists(check => !at.isBefore(check)) then Eru.succeed(None)
+                  if nextCheck.exists(check => at.isBefore(check)) then Eru.succeed(None)
                   else queryAri(client, pemPath, notBefore, notAfter, renewalPath, nextCheckPath, at)
                 renewalAt = selected.getOrElse(fallback)
                 renewed <-
@@ -190,15 +190,22 @@ final class AcmeProvisioner private[acme] (
           client.renewalWindow(leaf, at).flatMap {
             case Some(info) =>
               val selected = Ari.select(info.window, random())
-              if selected.isBefore(notBefore) || selected.isAfter(notAfter) then {
-                log("ARI selected an instant outside the leaf window; keeping the C1 fallback").flatMap { _ =>
-                  AcmeProvisioner.writeInstant(nextCheckPath, at.plus(Duration.ofHours(6))).map(_ => None)
+              // One line per query, so a skipped tick never repeats it.
+              val logExplanation = info.explanationUrl match {
+                case Some(url) => log(s"ARI explanation: $url")
+                case None => Eru.unit
+              }
+              logExplanation.flatMap { _ =>
+                if selected.isBefore(notBefore) || selected.isAfter(notAfter) then {
+                  log("ARI selected an instant outside the leaf window; keeping the C1 fallback").flatMap { _ =>
+                    AcmeProvisioner.writeInstant(nextCheckPath, at.plus(Duration.ofHours(6))).map(_ => None)
+                  }
+                } else {
+                  for {
+                    _ <- AcmeProvisioner.writeInstant(renewalPath, selected)
+                    _ <- AcmeProvisioner.writeInstant(nextCheckPath, at.plus(info.retryAfter))
+                  } yield Some(selected)
                 }
-              } else {
-                for {
-                  _ <- AcmeProvisioner.writeInstant(renewalPath, selected)
-                  _ <- AcmeProvisioner.writeInstant(nextCheckPath, at.plus(info.retryAfter))
-                } yield Some(selected)
               }
             case None =>
               log("ARI unavailable; keeping the C1 fallback").flatMap { _ =>
