@@ -6,8 +6,9 @@ The suite pins h2spec v2.6.0 by checksum and starts
 
 ## Latest run
 
-**Date:** 2026-12-06 · **Target:** `main` `543cd49` (PR #51 head `5bf07f7`) ·
-**h2spec:** v2.6.0 · **Command:** `./scripts/run-h2spec.sh --port 8448`
+**Date:** 2026-12-06 · **Target:** `main` `089f877` (`v1.0.0-alpha.9`) ·
+**h2spec:** v2.6.0 · **Run:** [Conformance 47713827671](https://github.com/hakimjonas/eru-http/actions/runs/47713827671)
+(`gh workflow run conformance.yml --ref main`; the h2spec job runs `./scripts/run-h2spec.sh`)
 
 | Result | Count |
 |--------|-------|
@@ -18,8 +19,8 @@ The suite pins h2spec v2.6.0 by checksum and starts
 `146 tests, 145 passed, 1 skipped, 0 failed`.
 
 h2spec 6.9.3 (stream `WINDOW_UPDATE` overflow) and 7.1 (unknown GOAWAY code)
-pass. This is the pre-tag run for `v1.0.0-alpha.9`; the final tag conformance
-run can replace it.
+pass. All four conformance jobs (h2spec, hostile, Autobahn, JDK 25 latest)
+are green on the tagged commit.
 
 ## Notes
 

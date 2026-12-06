@@ -8,9 +8,9 @@ Add the modules to `build.sbt`:
 
 ```scala
 libraryDependencies ++= Seq(
-  "net.ghoula" %% "eru-http-core" % "1.0.0-alpha.8",
-  "net.ghoula" %% "eru-http-client" % "1.0.0-alpha.8",
-  "net.ghoula" %% "eru-http-server" % "1.0.0-alpha.8"
+  "net.ghoula" %% "eru-http-core" % "1.0.0-alpha.9",
+  "net.ghoula" %% "eru-http-client" % "1.0.0-alpha.9",
+  "net.ghoula" %% "eru-http-server" % "1.0.0-alpha.9"
 )
 ```
 
