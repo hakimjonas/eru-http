@@ -275,4 +275,53 @@ class H2ConcurrentStreamStressSpec extends HostileTestBase {
       s"expected FLOW_CONTROL_ERROR, got ${goaways.map(_.errorCode)}"
     )
   }
+
+  test("stream WINDOW_UPDATE overflow sends RST_STREAM(FLOW_CONTROL_ERROR) and keeps the connection") {
+    requireHostileMode()
+
+    val channel = new MockChannel
+    val server = H2ServerConnection(channel).assertSuccess
+    val stream1 = server.connection.registerPeerStream(1).assertSuccess
+    stream1.receiveHeaders(endStream = false).assertSuccess
+    stream1.replenishSendWindow(Int.MaxValue - 500 - 65535).assertSuccess
+    assertEquals(stream1.sendWindow.assertSuccess, Int.MaxValue - 500)
+
+    channel.setReadData(
+      encodeAll(
+        List(
+          H2FrameCodec.windowUpdateFrame(1, 1000),
+          H2FrameCodec.headersFrame(
+            3,
+            headerBlock(
+              List(
+                ":method" -> "GET",
+                ":scheme" -> "https",
+                ":path" -> "/",
+                ":authority" -> "localhost"
+              )
+            ),
+            endStream = true,
+            endHeaders = true
+          )
+        )
+      )
+    )
+
+    // The stream overflow is a stream error; the connection continues and serves stream 3.
+    val (streamId, _, _) = server.receiveRequest().assertSuccess
+    assertEquals(streamId, 3)
+
+    val frames = writtenFrames(channel.getWrittenData)
+    val rsts = frames.collect { case rst: RstStreamFrame => rst }
+    val goaways = frames.collect { case goaway: GoAwayFrame => goaway }
+
+    assertEquals(rsts.size, 1, s"expected exactly one RST_STREAM, got $rsts")
+    assertEquals(rsts.head.header.streamId, 1)
+    assertEquals(rsts.head.errorCode, H2ErrorCode.FlowControlError.value)
+    assert(goaways.isEmpty, s"stream overflow must not send GOAWAY: $goaways")
+
+    assertEquals(server.connection.isGoingAway.assertSuccess, false)
+    assertEquals(server.connection.connectionSendWindow.assertSuccess, 65535)
+    assertEquals(stream1.sendWindow.assertSuccess, Int.MaxValue - 500)
+  }
 }
