@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TlsConfig.cipherSuites = Some(Nil)` still means the JVM defaults.
 - **ACME** — `keyStorePassword` is required and must be non-blank (source-breaking); key files are
   written 0600 in a 0700 directory where POSIX attributes are available.
+- **ACME renewal** — renewal triggers at two-thirds of the leaf lifetime, with `renewBefore` as a
+  floor that can only move it earlier. The default `renewBefore` is now 1 day. On a 90-day
+  certificate both rules give day 60; on a 45-day certificate the new rule gives day 30 instead of
+  day 15.
 - **TLS contexts** — use a DRBG `SecureRandom` instead of the blocking `getInstanceStrong`.
 - **Response size limits** — the two-argument decompression helpers now enforce a 64 MiB output
   limit; `HttpClientConfig.maxResponseBytes` and `maxDecompressedBytes` bound raw and decompressed
