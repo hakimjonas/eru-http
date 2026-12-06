@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **HTTP/2 server** — `H2ServerConnection.receiveRequest` is now `private[http]`; the peer GOAWAY
   control signal is internal. The request lifecycle is unchanged.
-- **Runtime** — minimum runtime is JDK 25.0.5 or later. TLS 1.3 hybrid post-quantum key exchange
+- **Runtime** — minimum runtime is JDK 25.0.5.1 or later. TLS 1.3 hybrid post-quantum key exchange
   (X25519MLKEM768) is on by default. No API change.
 - **TLS configuration** — an unknown cipher suite or named-group name throws
   `IllegalArgumentException` at connection setup instead of falling back silently;

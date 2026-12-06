@@ -23,17 +23,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: hakimjonas/.github/.github/actions/scala-setup@7e0a1344c78d4fbe441a2fc82598644113ebd51e
+        with:
+          java-version: '25.0.5'
 
       - name: Check style and formatting
         run: sbt check
 
       - name: Run tests
-        run: sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull;examples/Test/testFull"
+        run: sbt testAll
         timeout-minutes: 15
 
       - name: Check documentation
         run: sbt docs
         timeout-minutes: 15
+
+      - name: Check documentation drift
+        run: git diff --exit-code -- SECURITY.md CHANGELOG.md MANIFESTO.md HOSTILE_TESTING.md
 
   hostile:
     name: Hostile client suites
@@ -43,7 +48,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: hakimjonas/.github/.github/actions/scala-setup@7e0a1344c78d4fbe441a2fc82598644113ebd51e
+        with:
+          java-version: '25.0.5'
 
-      - name: Run hostile core and client suites
-        run: HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull"
+      - name: Run hostile core, client, and server suites
+        run: HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull"
         timeout-minutes: 15

@@ -6,7 +6,8 @@ The suite pins h2spec v2.6.0 by checksum and starts
 
 ## Latest run
 
-**Date:** 2026-08-28 · **h2spec:** v2.6.0 · **Command:** `./scripts/run-h2spec.sh`
+**Date:** 2026-12-06 · **Target:** `main` `543cd49` (PR #51 head `5bf07f7`) ·
+**h2spec:** v2.6.0 · **Command:** `./scripts/run-h2spec.sh --port 8448`
 
 | Result | Count |
 |--------|-------|
@@ -14,8 +15,11 @@ The suite pins h2spec v2.6.0 by checksum and starts
 | Skipped | 1 (optional test) |
 | Failed | 0 |
 
-`146 tests, 145 passed, 1 skipped, 0 failed` — matches the number recorded
-in the changelog for the initial public release.
+`146 tests, 145 passed, 1 skipped, 0 failed`.
+
+h2spec 6.9.3 (stream `WINDOW_UPDATE` overflow) and 7.1 (unknown GOAWAY code)
+pass. This is the pre-tag run for `v1.0.0-alpha.9`; the final tag conformance
+run can replace it.
 
 ## Notes
 
