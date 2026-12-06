@@ -61,6 +61,12 @@ jobs:
     if: github.ref_type == 'tag'
     environment: maven-release
     runs-on: ubuntu-latest
+    # Job scope, so the sbt server the floor check starts already carries the signing and
+    # Sonatype credentials. sbt 2 keeps the environment from the server's first start.
+    env:
+      PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
+      SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+      SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,10 +96,6 @@ jobs:
           gpg-connect-agent reloadagent /bye
 
       - name: Publish signed artifacts to Maven Central
-        env:
-          PGP_PASSPHRASE: ${{ secrets.PGP_PASSPHRASE }}
-          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
         run: |
           version="${GITHUB_REF#refs/tags/v}"
           missing=0

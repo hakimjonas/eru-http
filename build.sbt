@@ -33,6 +33,9 @@ ThisBuild / publishTo := {
 }
 ThisBuild / publishMavenStyle := true
 ThisBuild / pomIncludeRepository := { _ => false }
+/* sbt-pgp passes --passphrase and --pinentry-mode only when this is set; without it the signer
+ * falls back to a gpg agent that has no terminal in CI. Absent from every job except publish. */
+ThisBuild / pgpPassphrase := sys.env.get("PGP_PASSPHRASE").map(_.toCharArray)
 /* Keep test artifacts out of the published registry. */
 ThisBuild / Test / publishArtifact := false
 
