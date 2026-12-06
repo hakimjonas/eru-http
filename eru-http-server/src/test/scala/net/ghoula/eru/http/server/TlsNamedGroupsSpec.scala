@@ -79,7 +79,12 @@ class TlsNamedGroupsSpec extends FunSuite {
       assert(outcome.isLeft, s"the handshake must fail when no group is shared; got $outcome")
       val message = outcome.fold(identity, _ => "")
       assert(
-        message.startsWith("javax.net.ssl.") || message.startsWith("java.io.EOFException"),
+        !message.startsWith("java.net.ConnectException"),
+        s"the acceptor refused the connection: $message"
+      )
+      assert(
+        message.startsWith("javax.net.ssl.") || message.startsWith("java.io.EOFException") ||
+          message.startsWith("java.net.SocketException"),
         s"expected a handshake failure, got: $message"
       )
     } finally Files.deleteIfExists(keyStorePath): Unit
@@ -122,6 +127,10 @@ class TlsNamedGroupsSpec extends FunSuite {
         assert(
           !message.startsWith("java.net.SocketTimeoutException"),
           s"connection ${index + 1}: the acceptor stopped answering (timeout): $message"
+        )
+        assert(
+          !message.startsWith("java.net.ConnectException"),
+          s"connection ${index + 1}: the acceptor refused the connection: $message"
         )
         // Both connections must reach the TLS layer and fail there. Which side observes the
         // close first is a TCP race: a peer alert surfaces as javax.net.ssl.* (or, after the
