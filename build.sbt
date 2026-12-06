@@ -5,7 +5,7 @@ ThisBuild / scalaVersion := "3.9.0"
 ThisBuild / organization := "net.ghoula"
 ThisBuild / versionScheme := Some("early-semver")
 ThisBuild / organizationName := "Hakim Ghoula"
-ThisBuild / licenses := Seq("LGPL-3.0-or-later" -> url("https://www.gnu.org/licenses/lgpl-3.0.txt"))
+ThisBuild / licenses := Seq("LGPL-3.0-or-later" -> uri("https://www.gnu.org/licenses/lgpl-3.0.txt"))
 ThisBuild / homepage := Some(uri("https://github.com/hakimjonas/eru-http"))
 ThisBuild / developers := List(
   Developer(
