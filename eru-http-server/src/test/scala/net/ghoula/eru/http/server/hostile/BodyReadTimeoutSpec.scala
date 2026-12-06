@@ -60,9 +60,15 @@ class BodyReadTimeoutSpec extends HostileTestBase {
 
               // Now stall 2s mid-body — beyond bodyReadTimeout (1s).
               Thread.sleep(2000)
-              out.write("5\r\nworld\r\n".getBytes("US-ASCII"))
-              out.write("0\r\n\r\n".getBytes("US-ASCII"))
-              out.flush()
+              // A Broken pipe after the stall is the expected server cut; the read assertion below
+              // is the real check.
+              try {
+                out.write("5\r\nworld\r\n".getBytes("US-ASCII"))
+                out.write("0\r\n\r\n".getBytes("US-ASCII"))
+                out.flush()
+              } catch {
+                case _: java.io.IOException => ()
+              }
 
               // The server must have cut the connection: either a 408 response or EOF, and in
               // neither case the 200 the full trickle would have produced previously.
