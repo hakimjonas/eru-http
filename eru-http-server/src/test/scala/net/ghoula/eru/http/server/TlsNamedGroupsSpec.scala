@@ -116,7 +116,6 @@ class TlsNamedGroupsSpec extends FunSuite {
         }
         .assertSuccess
 
-      assert(first == second, s"both connections must fail the same way: $first vs $second")
       List(first, second).zipWithIndex.foreach { case (outcome, index) =>
         assert(outcome.isLeft, s"connection ${index + 1} must fail; got $outcome")
         val message = outcome.fold(identity, _ => "")
@@ -124,8 +123,12 @@ class TlsNamedGroupsSpec extends FunSuite {
           !message.startsWith("java.net.SocketTimeoutException"),
           s"connection ${index + 1}: the acceptor stopped answering (timeout): $message"
         )
+        // Both connections must reach the TLS layer and fail there. Which side observes the
+        // close first is a TCP race: a peer alert surfaces as javax.net.ssl.* (or, after the
+        // close, java.io.EOFException), a reset as java.net.SocketException.
         assert(
-          message.startsWith("javax.net.ssl.") || message.startsWith("java.io.EOFException"),
+          message.startsWith("javax.net.ssl.") || message.startsWith("java.io.EOFException") ||
+            message.startsWith("java.net.SocketException"),
           s"connection ${index + 1}: expected a handshake failure from a live acceptor, got: $message"
         )
       }
