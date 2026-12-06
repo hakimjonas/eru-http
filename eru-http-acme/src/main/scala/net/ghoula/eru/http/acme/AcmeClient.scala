@@ -4,7 +4,9 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyPair
+import java.security.cert.X509Certificate
 import java.security.interfaces.ECPublicKey
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicReference
 
 import net.ghoula.eru.*
@@ -59,6 +61,48 @@ final class AcmeClient private[acme] (
       expiry <- KeystoreWriter.leafExpiry(chainPem).erum
       _ <- Eru.effect(responder.clear()).mapError(e => AcmeError.Storage(e.getMessage))
     } yield KeystoreWriter.IssuedCert(config.domains, chain, serverKey, expiry)
+
+  /** Queries the CA's ARI renewalInfo endpoint for `leaf`, if the directory advertises it.
+    *
+    * Returns None when the directory has no renewalInfo URL, the leaf has no Authority Key
+    * Identifier, or the response is non-200, malformed, or carries an invalid window.
+    */
+  private[acme] def renewalWindow(leaf: X509Certificate): Eru[AcmeError, Option[Ari.Info]] =
+    directory().flatMap { dir =>
+      dir.stringField("renewalInfo") match {
+        case None => Eru.succeed(None)
+        case Some(base) =>
+          Ari.certId(leaf) match {
+            case None => Eru.succeed(None)
+            case Some(id) =>
+              val url = base.stripSuffix("/") + "/" + id
+              httpGet(url).flatMap { response =>
+                if response.status == StatusCode.Ok then {
+                  Json.parse(new String(response.body.unsafeArray, StandardCharsets.UTF_8)) match {
+                    case Left(err) =>
+                      logAri(s"malformed renewalInfo JSON: $err").map(_ => None)
+                    case Right(json) =>
+                      Ari.parseWindow(json) match {
+                        case None =>
+                          logAri("renewalInfo carried no valid suggestedWindow").map(_ => None)
+                        case Some(window) =>
+                          val retryAfter = Ari.parseRetryAfter(
+                            response.headers.getFirst("Retry-After").map(_.value),
+                            Instant.now()
+                          )
+                          Eru.succeed(Some(Ari.Info(window, retryAfter, json.stringField("explanationURL"))))
+                      }
+                  }
+                } else {
+                  logAri(s"renewalInfo answered ${response.status.value}").map(_ => None)
+                }
+              }
+          }
+      }
+    }
+
+  private def logAri(message: String): Eru[Nothing, Unit] =
+    Eru.effectTotal(System.err.println(s"[eru-http][acme] $message"))
 
   // ------------------------------------------------------------------
   // Protocol steps
