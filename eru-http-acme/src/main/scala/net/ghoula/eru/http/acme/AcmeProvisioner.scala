@@ -38,10 +38,11 @@ import net.ghoula.eru.http.client.HttpClient
   *   HttpServer.create(HttpServerConfig.any.withTls(provisioner.tlsConfig), handler)
   * }}}
   *
-  * Renewal: a daemon fiber wakes on `renewalCheckInterval`; when the leaf's remaining validity
-  * drops below `renewBefore`, it re-runs issuance, rewrites the keystore, and swaps the config
-  * returned by [[tlsConfig]]. Servers that already built their SSLContext pick up the renewed
-  * material on their next start; live context swapping is left to the operator for now.
+  * Renewal: a daemon fiber wakes on `renewalCheckInterval`; when the leaf reaches two-thirds of its
+  * lifetime (or `renewBefore` before expiry, whichever is earlier), it re-runs issuance, rewrites
+  * the keystore, and swaps the config returned by [[tlsConfig]]. Servers that already built their
+  * SSLContext pick up the renewed material on their next start; live context swapping is left to
+  * the operator for now.
   */
 final class AcmeProvisioner private[acme] (
   val config: AcmeConfig,
@@ -113,19 +114,20 @@ final class AcmeProvisioner private[acme] (
     step()
   }
 
-  /** Re-issues when the leaf's remaining validity drops below `config.renewBefore`. */
+  /** Re-issues when the leaf reaches its renewal point. */
   private def checkAndRenew(client: AcmeClient, serverKey: java.security.KeyPair): Eru[AcmeError, Unit] =
     storedChainPem match {
       case None => Eru.unit
       case Some(pemPath) =>
         Eru
-          .effect(KeystoreWriter.leafExpiry(Files.readString(pemPath)))
+          .effect(KeystoreWriter.leafValidity(Files.readString(pemPath)))
           .mapError {
             case err: AcmeError => err
             case e => AcmeError.Storage(e.getMessage)
           }
           .flatMap {
-            case Right(notAfter) if Duration.between(Instant.now(), notAfter).compareTo(config.renewBefore) > 0 =>
+            case Right((notBefore, notAfter))
+                if !AcmeProvisioner.shouldRenew(notBefore, notAfter, config.renewBefore, Instant.now()) =>
               Eru.unit
             case _ => renew(client, serverKey)
           }
@@ -148,10 +150,35 @@ final class AcmeProvisioner private[acme] (
 
 object AcmeProvisioner {
 
+  /** Renewal point: two-thirds of the leaf lifetime, but no later than `notAfter - renewBefore`.
+    *
+    * The duration floor can only move renewal earlier. On a 90-day certificate both rules give day
+    * 60; on a 45-day certificate the two-thirds rule gives day 30 instead of day 15.
+    */
+  private[acme] def renewAt(
+    notBefore: Instant,
+    notAfter: Instant,
+    renewBefore: Duration
+  ): Instant = {
+    val lifetime = Duration.between(notBefore, notAfter)
+    val twoThirds = notBefore.plus(lifetime.multipliedBy(2).dividedBy(3))
+    val floor = notAfter.minus(renewBefore)
+    if twoThirds.isBefore(floor) then twoThirds else floor
+  }
+
+  /** True when `now` has reached the leaf's renewal point. */
+  private[acme] def shouldRenew(
+    notBefore: Instant,
+    notAfter: Instant,
+    renewBefore: Duration,
+    now: Instant
+  ): Boolean =
+    !now.isBefore(renewAt(notBefore, notAfter, renewBefore))
+
   /** Provisions (or loads) certificates and starts the renewal loop.
     *
-    * When a previously-issued certificate is still valid beyond `renewBefore`, the stored keystore
-    * is reused without any network traffic; otherwise a full issuance runs. Either way the returned
+    * When a previously-issued certificate is before its renewal point, the stored keystore is
+    * reused without any network traffic; otherwise a full issuance runs. Either way the returned
     * provisioner exposes a ready [[AcmeProvisioner.tlsConfig]].
     */
   def start(config: AcmeConfig, responder: AcmeHttp01)(using runtime: EruRuntime): Eru[AcmeError, AcmeProvisioner] =
@@ -185,7 +212,7 @@ object AcmeProvisioner {
       p12Path
     }.mapError(e => AcmeError.Storage(e.getMessage))
 
-  /** Loads the stored keystore if the leaf still has `renewBefore` of validity left. */
+  /** Loads the stored keystore if the leaf is before its renewal point. */
   private def loadReusable(config: AcmeConfig): Eru[AcmeError, Option[Path]] = {
     val primary = config.domains.headOption.getOrElse("server")
     val dir = config.storePath.resolve(primary)
@@ -193,8 +220,9 @@ object AcmeProvisioner {
     val p12 = dir.resolve(s"$primary.p12")
     Eru.effect {
       if Files.exists(pem) && Files.exists(p12) then
-        KeystoreWriter.leafExpiry(Files.readString(pem)) match {
-          case Right(notAfter) if Duration.between(Instant.now(), notAfter).compareTo(config.renewBefore) > 0 =>
+        KeystoreWriter.leafValidity(Files.readString(pem)) match {
+          case Right((notBefore, notAfter))
+              if !AcmeProvisioner.shouldRenew(notBefore, notAfter, config.renewBefore, Instant.now()) =>
             Some(p12)
           case _ => None
         }

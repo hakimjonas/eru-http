@@ -21,8 +21,9 @@ import java.nio.file.Path
   *   password for the generated PKCS12 keystores. Required: no default is provided because a
   *   published default password would protect the key material with a known secret.
   * @param renewBefore
-  *   renew a certificate when its remaining validity drops below this duration (default 30 days;
-  *   Let's Encrypt certificates live 90 days)
+  *   floor for renewal timing: renew when two-thirds of the leaf lifetime has elapsed, but never
+  *   later than this duration before expiry. Default 1 day. On a 90-day certificate both rules give
+  *   day 60; on a 45-day certificate the two-thirds rule gives day 30 instead of day 15.
   * @param renewalCheckInterval
   *   how often the renewal loop checks expiry
   * @param http01Port
@@ -38,7 +39,7 @@ final case class AcmeConfig(
   directoryUrl: Option[String] = None,
   storePath: Path,
   keyStorePassword: String,
-  renewBefore: java.time.Duration = java.time.Duration.ofDays(30),
+  renewBefore: java.time.Duration = java.time.Duration.ofDays(1),
   renewalCheckInterval: java.time.Duration = java.time.Duration.ofHours(12),
   http01Port: Int = 80
 ) derives CanEqual {

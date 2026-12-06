@@ -128,10 +128,14 @@ object KeystoreWriter {
       case e => AcmeError.Storage(s"cannot persist issued material: ${e.getMessage}")
     }
 
-  /** Reads a persisted PEM certificate chain and returns the leaf's expiry. */
-  def leafExpiry(chainPem: String): Either[AcmeError, java.time.Instant] =
+  /** Reads a persisted PEM certificate chain and returns the leaf's validity window. */
+  def leafValidity(chainPem: String): Either[AcmeError, (java.time.Instant, java.time.Instant)] =
     Pem.decodeChain(chainPem).flatMap {
       case Nil => Left(AcmeError.Download("empty certificate chain"))
-      case leaf :: _ => Right(leaf.getNotAfter.toInstant)
+      case leaf :: _ => Right((leaf.getNotBefore.toInstant, leaf.getNotAfter.toInstant))
     }
+
+  /** Reads a persisted PEM certificate chain and returns the leaf's expiry. */
+  def leafExpiry(chainPem: String): Either[AcmeError, java.time.Instant] =
+    leafValidity(chainPem).map(_._2)
 }
