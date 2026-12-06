@@ -9,6 +9,7 @@ import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
@@ -149,12 +150,14 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
     address: ServerAddress,
     shutdown: Eru[HttpError, Unit],
     orderCount: AtomicInteger,
-    orderPayloads: CopyOnWriteArrayList[Json]
+    orderPayloads: CopyOnWriteArrayList[Json],
+    ariRequestCount: AtomicInteger
   )
 
   private def startStubServer(certPem: String, ari: Option[AriStub] = None): Eru[HttpError, StubServer] = {
     val orderCount = new AtomicInteger(0)
     val orderPayloads = new CopyOnWriteArrayList[Json]()
+    val ariRequestCount = new AtomicInteger(0)
     val (leafNotBefore, leafNotAfter) = Pem
       .decodeChain(certPem)
       .toOption
@@ -283,6 +286,7 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
           .map(headers => Response(StatusCode.Ok, headers, Body.Text(certPem)))
           .mapError(e => HttpError.NetworkError(s"header error: $e", None))
       } else if request.method == Method.GET && path.startsWith("/renewal-info/") then {
+        ariRequestCount.incrementAndGet(): Unit
         ari match {
           case None | Some(AriStub.NotFound) =>
             Eru.succeed(Response(StatusCode.NotFound, Headers.empty, Body.Text("no renewal info")))
@@ -311,7 +315,7 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
       .create(HttpServerConfig.localhost.withPort(0), handler)
       .flatMap(_.start.map { addr =>
         boundPort.set(addr.port)
-        StubServer(addr, Eru.unit, orderCount, orderPayloads)
+        StubServer(addr, Eru.unit, orderCount, orderPayloads, ariRequestCount)
       })
   }
 
@@ -491,6 +495,76 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
       assert(renewalAt.isAfter(Instant.now()), s"renewal-at should be in the future: $renewalAt")
       val nextCheck = AcmeProvisioner.readInstant(AcmeProvisioner.ariNextCheckPath(config)).get
       assert(nextCheck.isAfter(Instant.now().plusSeconds(3000)), s"unexpected next check: $nextCheck")
+    } finally {
+      provisioner.stop().unsafeRunSync()
+      stub.shutdown.attempt.unsafeRunSync(): Unit
+    }
+  }
+
+  test("AcmeProvisioner: ARI is re-queried only once ari-next-check has passed") {
+    val certPem = stubCertificatePem
+    val notBefore = KeystoreWriter
+      .leafValidity(certPem)
+      .toOption
+      .map(_._1)
+      .getOrElse(fail("stub certificate is unreadable"))
+    // Two days into the leaf lifetime: the past-window step below needs a window that is
+    // inside the leaf's validity and still before `now`.
+    val t = notBefore.plus(java.time.Duration.ofDays(2))
+    val clock = new AtomicReference[Instant](t)
+    val window = new AtomicReference[(Instant, Instant)](
+      (t.plus(java.time.Duration.ofDays(10)), t.plus(java.time.Duration.ofDays(12)))
+    )
+    val ari = AriStub.Window((_, _, _) => window.get(), retryAfterSeconds = 6 * 3600)
+    val stub = startStubServer(certPem, Some(ari)).assertSuccess
+    val storePath = Files.createTempDirectory("acme-ari-requery")
+    val responder = AcmeHttp01.create()
+    val config = AcmeConfig(
+      domains = List("issued.example.com"),
+      contactEmail = "ops@example.com",
+      directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
+      storePath = storePath,
+      keyStorePassword = "test-keystore-password",
+      renewalCheckInterval = java.time.Duration.ofHours(24)
+    )
+
+    val provisioner = AcmeProvisioner
+      .startWith(config, responder, () => clock.get(), () => 0.5, startLoop = false)
+      .assertSuccess
+
+    def renewalAt: Option[Instant] = AcmeProvisioner.readInstant(AcmeProvisioner.renewalAtPath(config))
+
+    try {
+      assertEquals(stub.ariRequestCount.get(), 0)
+      assert(!provisioner.runRenewalCheck().assertSuccess, "a future ARI window must not renew")
+      assertEquals(stub.ariRequestCount.get(), 1)
+      assertEquals(renewalAt, Some(t.plus(java.time.Duration.ofDays(11))))
+      assertEquals(
+        AcmeProvisioner.readInstant(AcmeProvisioner.ariNextCheckPath(config)),
+        Some(t.plus(java.time.Duration.ofHours(6)))
+      )
+
+      // Before ari-next-check: no query, no renewal.
+      clock.set(t.plus(java.time.Duration.ofHours(1)))
+      assert(!provisioner.runRenewalCheck().assertSuccess, "no query is due before ari-next-check")
+      assertEquals(stub.ariRequestCount.get(), 1)
+      assertEquals(renewalAt, Some(t.plus(java.time.Duration.ofDays(11))))
+
+      // At T+7h ari-next-check (T+6h) has passed: the query runs again and the new window wins.
+      clock.set(t.plus(java.time.Duration.ofHours(7)))
+      window.set((t.plus(java.time.Duration.ofDays(7)), t.plus(java.time.Duration.ofDays(8))))
+      assert(!provisioner.runRenewalCheck().assertSuccess, "the new window is still in the future")
+      assertEquals(stub.ariRequestCount.get(), 2)
+      assertEquals(renewalAt, Some(t.plus(java.time.Duration.ofDays(7).plus(java.time.Duration.ofHours(12)))))
+
+      // A past window renews; the third query is what observes it. Step 3 persisted a
+      // T+13h next check (T+7h + 6h), so the clock must pass it first; T+13h is the
+      // boundary, where the query is due.
+      clock.set(t.plus(java.time.Duration.ofHours(13)))
+      window.set((t.minus(java.time.Duration.ofDays(2)), t.minus(java.time.Duration.ofDays(1))))
+      assert(provisioner.runRenewalCheck().assertSuccess, "a past ARI window must renew")
+      assertEquals(stub.ariRequestCount.get(), 3)
+      assertEquals(stub.orderCount.get(), 2)
     } finally {
       provisioner.stop().unsafeRunSync()
       stub.shutdown.attempt.unsafeRunSync(): Unit
