@@ -15,9 +15,11 @@ import net.ghoula.eru.prelude.*
 /** Per-IP concurrent connection cap.
   *
   * Validates:
-  *   1. From a single IP, `maxConnectionsPerIp + 1` connections: first N accepted, (N+1)th dropped
-  *      via TCP close (no HTTP response). The excess sockets connect at the TCP layer (kernel
-  *      accept) but are closed immediately by the accept-loop gate, so their reads observe EOF.
+  *   1. From a single IP, N keep-alive connections saturate the cap; N + 5 further connections are
+  *      dropped via TCP close (no HTTP response). The excess sockets connect at the TCP layer
+  *      (kernel accept) but are closed immediately by the accept-loop gate, so their reads observe
+  *      EOF. Holding the N sockets open before the excess arrives removes the release race a
+  *      sequential send loop had.
   *   2. Per-IP isolation: while one IP is at its cap, a different source IP (loopback alias
   *      127.0.0.2 — the kernel treats all of 127/8 as loopback) still succeeds; if the alias is not
   *      available the test is skipped rather than failed. Cap-filling sockets send a complete
@@ -40,6 +42,26 @@ class IpConnectionLimitSpec extends HostileTestBase {
 
   private val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Text("ok")))
 
+  private val keepAliveRequest = "GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n".getBytes
+  private val closeRequest = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".getBytes
+
+  /** Reads through the response header terminator and stops, leaving the body unread. */
+  private def readResponseHead(in: java.io.InputStream): String = {
+    val out = new java.io.ByteArrayOutputStream()
+    var window = 0
+    var done = false
+    while !done do {
+      val b = in.read()
+      if b < 0 then done = true
+      else {
+        out.write(b)
+        window = (window << 8) | (b & 0xff)
+        if window == 0x0d0a0d0a then done = true
+      }
+    }
+    new String(out.toByteArray, java.nio.charset.StandardCharsets.US_ASCII)
+  }
+
   private val cfg = HttpServerConfig.localhost
     .withPort(0)
     .copy(maxConnections = 512, acceptorThreads = 2)
@@ -56,48 +78,66 @@ class IpConnectionLimitSpec extends HostileTestBase {
       .scoped(cfg)(handler) { server =>
         server.start.flatMap { address =>
           Eru.effect {
-            val accepted = scala.collection.mutable.ListBuffer[Socket]()
+            val held = scala.collection.mutable.ListBuffer[Socket]()
+            val excess = scala.collection.mutable.ListBuffer[Socket]()
             try {
-              val attempts = cfg.maxConnectionsPerIp + 5
-              (1 to attempts).foreach { _ =>
+              // Saturate the cap with keep-alive connections and keep them open. No slot is
+              // released while the excess arrives, so the gate sees a full cap.
+              val accepted = new AtomicInteger(0)
+              (1 to cfg.maxConnectionsPerIp).foreach { _ =>
+                val s = new Socket()
+                s.setSoTimeout(2000)
+                s.connect(new java.net.InetSocketAddress(address.host, address.port), 1000)
+                s.getOutputStream.write(keepAliveRequest)
+                s.getOutputStream.flush()
+                if readResponseHead(s.getInputStream).startsWith("HTTP/1.1 200") then accepted.incrementAndGet(): Unit
+                held += s
+              }
+              assertEquals(
+                accepted.get(),
+                cfg.maxConnectionsPerIp,
+                s"expected exactly ${cfg.maxConnectionsPerIp} held sockets to be served, got ${accepted.get()}"
+              )
+
+              // Give the accept loop time to register every held connection.
+              Thread.sleep(100)
+
+              val admitted = new AtomicInteger(0)
+              val refused = new AtomicInteger(0)
+              (1 to (cfg.maxConnectionsPerIp + 5)).foreach { _ =>
                 val s = new Socket()
                 s.setSoTimeout(1000)
                 try {
                   s.connect(new java.net.InetSocketAddress(address.host, address.port), 1000)
-                  accepted += s
+                  excess += s
                 } catch { case _: Exception => Try(s.close()): Unit }
               }
 
-              val ok = new AtomicInteger(0)
-              val eof = new AtomicInteger(0)
-              accepted.foreach { s =>
+              excess.foreach { s =>
                 try {
-                  val out = s.getOutputStream
-                  out.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".getBytes)
-                  out.flush()
-                  val in = s.getInputStream
-                  val firstByte = in.read()
-                  if firstByte < 0 then eof.incrementAndGet(): Unit
-                  else {
-                    val buf = new Array[Byte](256)
-                    buf(0) = firstByte.toByte
-                    in.read(buf, 1, 255): Unit
-                    val resp = new String(buf, "US-ASCII")
-                    if resp.startsWith("HTTP/1.1 200") then ok.incrementAndGet(): Unit
-                  }
+                  s.getOutputStream.write(closeRequest)
+                  s.getOutputStream.flush()
+                  if readResponseHead(s.getInputStream).startsWith("HTTP/1.1 200") then admitted.incrementAndGet(): Unit
+                  else refused.incrementAndGet(): Unit
                 } catch {
-                  case _: IOException => eof.incrementAndGet(): Unit
+                  case _: IOException => refused.incrementAndGet(): Unit
                 } finally Try(s.close()): Unit
               }
 
               assertEquals(
-                ok.get(),
-                cfg.maxConnectionsPerIp,
-                s"expected exactly ${cfg.maxConnectionsPerIp} accepted, got ok=${ok.get()} eof=${eof.get()}"
+                admitted.get(),
+                0,
+                s"excess connections were admitted while held=${held.size} " +
+                  s"(admitted=${admitted.get()} refused=${refused.get()} acceptorThreads=${cfg.acceptorThreads})"
               )
-              assert(eof.get() >= 5, s"expected ≥5 rejected with EOF, got ${eof.get()}")
+              assertEquals(
+                refused.get(),
+                excess.size,
+                s"every excess socket must be closed: refused=${refused.get()} of ${excess.size}"
+              )
             } finally {
-              accepted.foreach(s => Try(s.close()))
+              held.foreach(s => Try(s.close()): Unit)
+              excess.foreach(s => Try(s.close()): Unit)
             }
           }.mapError(e => HttpError.NetworkError(s"test error: ${e.getMessage}", Some(e)))
         }
