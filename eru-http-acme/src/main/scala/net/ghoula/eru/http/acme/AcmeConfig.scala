@@ -23,7 +23,9 @@ import java.nio.file.Path
   * @param renewBefore
   *   floor for renewal timing: renew when two-thirds of the leaf lifetime has elapsed, but never
   *   later than this duration before expiry. Default 1 day. On a 90-day certificate both rules give
-  *   day 60; on a 45-day certificate the two-thirds rule gives day 30 instead of day 15.
+  *   day 60; on a 45-day certificate the two-thirds rule gives day 30 instead of day 15. When the
+  *   CA advertises RFC 9773 `renewalInfo`, the ARI schedule takes precedence and this value remains
+  *   the fallback floor.
   * @param renewalCheckInterval
   *   how often the renewal loop checks expiry
   * @param http01Port

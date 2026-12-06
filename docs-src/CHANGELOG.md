@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   floor that can only move it earlier. The default `renewBefore` is now 1 day. On a 90-day
   certificate both rules give day 60; on a 45-day certificate the new rule gives day 30 instead of
   day 15.
+- **ACME ARI** — renewal uses RFC 9773 `renewalInfo` when the directory advertises it, persists the
+  chosen renewal instant and the Retry-After next check under `storePath/<primary>/`, sends
+  `replaces` on renewal, and falls back to the two-thirds rule when ARI is unavailable.
 - **TLS contexts** — use a DRBG `SecureRandom` instead of the blocking `getInstanceStrong`.
 - **Response size limits** — the two-argument decompression helpers now enforce a 64 MiB output
   limit; `HttpClientConfig.maxResponseBytes` and `maxDecompressedBytes` bound raw and decompressed
