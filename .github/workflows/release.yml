@@ -1,13 +1,17 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags: [ 'v*' ]
 
 permissions:
   contents: read
+  packages: read
 
 env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  SBT_CLIENT_CONNECT_TIMEOUT: "600"
   JAVA_OPTS: "-Xms2G -Xmx6G -XX:+UseZGC -XX:ReservedCodeCacheSize=512m -XX:CICompilerCount=2"
   SBT_OPTS: "-Xms2G -Xmx6G -XX:+UseZGC -XX:ReservedCodeCacheSize=512m -XX:CICompilerCount=2"
 
@@ -53,6 +57,8 @@ jobs:
 
   publish:
     needs: test
+    # A workflow_dispatch on a branch runs the gates only; publishing needs a tag ref.
+    if: github.ref_type == 'tag'
     environment: maven-release
     runs-on: ubuntu-latest
     steps:
