@@ -23,6 +23,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: hakimjonas/.github/.github/actions/scala-setup@7e0a1344c78d4fbe441a2fc82598644113ebd51e
+        with:
+          java-version: '25.0.5.1'
 
       - name: Check style and formatting
         run: sbt check
@@ -46,6 +48,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: hakimjonas/.github/.github/actions/scala-setup@7e0a1344c78d4fbe441a2fc82598644113ebd51e
+        with:
+          java-version: '25.0.5.1'
 
       - name: Run hostile core, client, and server suites
         run: HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull"
