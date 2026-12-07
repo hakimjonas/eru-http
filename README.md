@@ -72,10 +72,10 @@ AI-assisted vulnerability discovery can shorten the time between a defect and it
 
 - Runtime floor JDK 25.0.5.1, enforced by `ghoulaCheckVersions`; the `jdk-latest` canary runs weekly in the conformance workflow.
 - Validated opaque types with no public unvalidated constructor; errors are typed through Eru.
-- The hostile suite covers request framing, HTTP/2 flow control, WebSocket state, and concurrent shutdown on every pull request and push to main; h2spec and Autobahn run in the conformance workflow.
-- Response and decompression sizes are bounded; TLS uses a named-group allowlist and hybrid key exchange.
-- GitHub Actions and the h2spec binary are pinned by checksum; the runtime dependency set is four libraries (Eru core and runtime, Caffeine, brotli4j) on the JVM.
-- ACME key files are written 0600 in 0700 directories; renewal follows ARI when the CA advertises it.
+- The hostile suite runs in CI on every pull request and in the tag release test job; h2spec and Autobahn run in the conformance workflow.
+- Response and decompression sizes are bounded; TLS supports a named-group allowlist and enables hybrid X25519MLKEM768 on the supported runtime.
+- GitHub Actions are pinned by commit SHA, and the h2spec binary is verified against a SHA-256 checksum; the direct runtime dependencies are Eru core and runtime, Caffeine, and brotli4j.
+- ACME key files are written 0600 in 0700 directories where POSIX attributes are available; renewal follows ARI when the CA advertises it.
 
 The full inventory, assumptions, patch policy, and disclosure process are in [SECURITY.md](SECURITY.md).
 
