@@ -1,6 +1,6 @@
 # eru-http API reference
 
-The public surface of 1.0.0-alpha.8. Types marked opaque have validating constructors; there is no public unvalidated constructor. All I/O returns `Eru[E, A]`.
+The public surface of 1.0.0-alpha.9. Types marked opaque have validating constructors; there is no public unvalidated constructor. All I/O returns `Eru[E, A]`.
 
 ## Core (`net.ghoula.eru.http`)
 
