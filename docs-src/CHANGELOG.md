@@ -114,6 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Cookie jar** — common two-level public suffixes such as `co.uk` and `com.au` are rejected; the
   full Public Suffix List is not bundled and the residual is recorded in `SECURITY.md`.
 
+### Build
+
+- **Toolchain** — sbt updated to 2.1.4, and `ThisBuild / ghoulaSbtVersion := "2.1.4"` advances the
+  `ghoulaCheckVersions` expectation to match. Workflows pin the sbt runner to 2.1.4 and
+  `sbt/setup-sbt` to v1.6.1.
+
 ## [1.0.0-alpha.2] - 2026-09
 
 Ecosystem findings from the melian work (`ecosystem-findings-from-melian.md`), items 1-8. Adds a

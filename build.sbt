@@ -2,6 +2,7 @@ import Dependencies.*
 
 /* ===== Build-wide Settings ===== */
 ThisBuild / scalaVersion := "3.9.0"
+ThisBuild / ghoulaSbtVersion := "2.1.4"
 ThisBuild / organization := "net.ghoula"
 ThisBuild / versionScheme := Some("early-semver")
 ThisBuild / organizationName := "Hakim Ghoula"
