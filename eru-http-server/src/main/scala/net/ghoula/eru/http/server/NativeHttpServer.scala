@@ -10,7 +10,7 @@ import scala.concurrent.duration.*
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
-import net.ghoula.eru.http.h2.{H2Error, H2ServerConnection}
+import net.ghoula.eru.http.h2.{H2Error, H2ServerConnection, H2Settings}
 import net.ghoula.eru.prelude.*
 
 /** Native HTTP server implementation using blocking NIO + Virtual Threads.
@@ -513,7 +513,10 @@ private[server] final class NativeHttpServer(
     * the array when serializing DATA frames.
     */
   private def handleHttp2Connection(channel: SSLSocketChannel, rawSocket: SocketChannel): Eru[HttpError, Unit] = {
-    H2ServerConnection.accept(channel).mapError(h2ErrorToHttpError).flatMap { h2conn =>
+    val connection = H2ServerConnection
+      .accept(channel, H2Settings.default, config.maxRequestSize.toLong)
+      .mapError(h2ErrorToHttpError)
+    connection.flatMap { h2conn =>
       def loop(): Eru[HttpError, Unit] = {
         h2conn
           .receiveRequest()

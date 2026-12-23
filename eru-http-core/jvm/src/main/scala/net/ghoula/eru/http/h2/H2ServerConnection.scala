@@ -24,13 +24,17 @@ import H2ServerConnection.PeerGoaway
   *   the underlying channel (raw or TLS-wrapped)
   * @param connection
   *   the H2Connection state manager
+  * @param maxRequestSize
+  *   maximum accumulated request-body size in bytes; a stream crossing this limit is reset with
+  *   `ENHANCE_YOUR_CALM`
   * @see
   *   [[https://www.rfc-editor.org/rfc/rfc9113#section-3.4 RFC 9113 Section 3.4]]
   */
 final class H2ServerConnection private (
   channel: WritableByteChannel & ReadableByteChannel,
   val connection: H2Connection,
-  private val runtime: EruRuntime
+  private val runtime: EruRuntime,
+  private val maxRequestSize: Long
 ) {
 
   /** Read buffer for incoming frames (large enough for max frame + header). */
@@ -357,7 +361,9 @@ final class H2ServerConnection private (
   /** Receive a request from a client.
     *
     * Reads HEADERS frame and optional DATA frames for request body. The expected Content-Length is
-    * extracted for body-size validation per RFC 9113 Section 8.1.2.6.
+    * extracted for body-size validation per RFC 9113 Section 8.1.2.6. A declared Content-Length
+    * above `maxRequestSize` is rejected with `RST_STREAM(ENHANCE_YOUR_CALM)` before any DATA is
+    * buffered.
     *
     * @return
     *   Eru effect with (streamId, headers, optional body)
@@ -371,8 +377,15 @@ final class H2ServerConnection private (
         val contentLength = headers.find { case (name, _) => name.equalsIgnoreCase("content-length") }.flatMap {
           case (_, value) => value.toLongOption
         }
-        receiveData(streamId, contentLength).map { body =>
-          (streamId, headers, Some(body))
+        contentLength match {
+          case Some(size) if size > maxRequestSize =>
+            sendRstStreamOnly(streamId, H2ErrorCode.EnhanceYourCalm).flatMap { _ =>
+              Eru.fail(H2Error.BodyTooLarge(streamId, size, maxRequestSize))
+            }
+          case _ =>
+            receiveData(streamId, contentLength).map { body =>
+              (streamId, headers, Some(body))
+            }
         }
       }
     }
@@ -685,9 +698,11 @@ final class H2ServerConnection private (
 
   /** Receive DATA frames for a stream.
     *
-    * A peer reset of the stream being read finalizes whatever bytes have been collected, after a
-    * rapid-reset budget check. A trailer HEADERS on this stream must set END_STREAM per RFC 9113
-    * Section 8.1 and must not contain pseudo-headers.
+    * The accumulated body is capped at `maxRequestSize`. A DATA frame that would push the total
+    * above the cap is rejected with `RST_STREAM(ENHANCE_YOUR_CALM)` before it is appended, and the
+    * frame's window credit is not replenished. A peer reset of the stream being read finalizes
+    * whatever bytes have been collected, after a rapid-reset budget check. A trailer HEADERS on
+    * this stream must set END_STREAM per RFC 9113 Section 8.1 and must not contain pseudo-headers.
     */
   private def receiveData(
     streamId: Int,
@@ -700,66 +715,73 @@ final class H2ServerConnection private (
       readFrame().flatMap { frame =>
         frame match {
           case data: DataFrame if data.streamId == streamId =>
-            chunks += data.data
-            totalReceived += data.data.length
+            val nextTotal = totalReceived + data.data.length
+            if nextTotal > maxRequestSize then {
+              sendRstStreamOnly(streamId, H2ErrorCode.EnhanceYourCalm).flatMap { _ =>
+                Eru.fail(H2Error.BodyTooLarge(streamId, nextTotal, maxRequestSize))
+              }
+            } else {
+              chunks += data.data
+              totalReceived = nextTotal
 
-            connection.consumeConnectionReceiveWindow(data.data.length).flatMap { _ =>
-              connection
-                .getStream(streamId)
-                .flatMap {
-                  case Some(stream) => stream.consumeReceiveWindow(data.data.length).map(_ => ())
-                  case None => Eru.unit
-                }
-                .flatMap { _ =>
-                  connection
-                    .getStream(streamId)
-                    .flatMap {
-                      case Some(stream) => stream.receiveData(data.isEndStream).map(_ => ())
-                      case None => Eru.unit
-                    }
-                    .flatMap { _ =>
-                      if data.isEndStream then {
-                        expectedContentLength match {
-                          case Some(expected) if totalReceived != expected =>
-                            sendRstStreamOnly(streamId, H2ErrorCode.ProtocolError).flatMap { _ =>
-                              Eru.fail(
-                                H2Error.StreamError(
-                                  streamId,
-                                  H2ErrorCode.ProtocolError,
-                                  Some(s"Content-Length mismatch: expected $expected, received $totalReceived")
+              connection.consumeConnectionReceiveWindow(data.data.length).flatMap { _ =>
+                connection
+                  .getStream(streamId)
+                  .flatMap {
+                    case Some(stream) => stream.consumeReceiveWindow(data.data.length).map(_ => ())
+                    case None => Eru.unit
+                  }
+                  .flatMap { _ =>
+                    connection
+                      .getStream(streamId)
+                      .flatMap {
+                        case Some(stream) => stream.receiveData(data.isEndStream).map(_ => ())
+                        case None => Eru.unit
+                      }
+                      .flatMap { _ =>
+                        if data.isEndStream then {
+                          expectedContentLength match {
+                            case Some(expected) if totalReceived != expected =>
+                              sendRstStreamOnly(streamId, H2ErrorCode.ProtocolError).flatMap { _ =>
+                                Eru.fail(
+                                  H2Error.StreamError(
+                                    streamId,
+                                    H2ErrorCode.ProtocolError,
+                                    Some(s"Content-Length mismatch: expected $expected, received $totalReceived")
+                                  )
                                 )
-                              )
-                            }
-                          case _ =>
-                            val totalSize = chunks.map(_.length).sum
-                            val result = new Array[Byte](totalSize)
-                            var offset = 0
-                            chunks.foreach { chunk =>
-                              System.arraycopy(chunk, 0, result, offset, chunk.length)
-                              offset += chunk.length
-                            }
-                            Eru.succeed(result)
-                        }
-                      } else {
-                        val increment = data.data.length
-                        val connWindowUpdate = H2FrameCodec.windowUpdateFrame(0, increment)
-                        val streamWindowUpdate = H2FrameCodec.windowUpdateFrame(streamId, increment)
-                        writeFrame(connWindowUpdate).flatMap { _ =>
-                          writeFrame(streamWindowUpdate).flatMap { _ =>
-                            connection.replenishConnectionReceiveWindow(increment).flatMap { _ =>
-                              connection
-                                .getStream(streamId)
-                                .flatMap {
-                                  case Some(stream) => stream.replenishReceiveWindow(increment).map(_ => ())
-                                  case None => Eru.unit
-                                }
-                                .flatMap(_ => loop())
+                              }
+                            case _ =>
+                              val totalSize = chunks.map(_.length).sum
+                              val result = new Array[Byte](totalSize)
+                              var offset = 0
+                              chunks.foreach { chunk =>
+                                System.arraycopy(chunk, 0, result, offset, chunk.length)
+                                offset += chunk.length
+                              }
+                              Eru.succeed(result)
+                          }
+                        } else {
+                          val increment = data.data.length
+                          val connWindowUpdate = H2FrameCodec.windowUpdateFrame(0, increment)
+                          val streamWindowUpdate = H2FrameCodec.windowUpdateFrame(streamId, increment)
+                          writeFrame(connWindowUpdate).flatMap { _ =>
+                            writeFrame(streamWindowUpdate).flatMap { _ =>
+                              connection.replenishConnectionReceiveWindow(increment).flatMap { _ =>
+                                connection
+                                  .getStream(streamId)
+                                  .flatMap {
+                                    case Some(stream) => stream.replenishReceiveWindow(increment).map(_ => ())
+                                    case None => Eru.unit
+                                  }
+                                  .flatMap(_ => loop())
+                              }
                             }
                           }
                         }
                       }
-                    }
-                }
+                  }
+              }
             }
 
           case settings: SettingsFrame if settings.isAck =>
@@ -1101,6 +1123,19 @@ object H2ServerConnection {
   val PingBudget: Int = 20
   val PingWindowNanos: Long = 10L * 1_000_000_000L
 
+  /** Default request-body cap for callers that use the public `apply`/`accept` entry points. */
+  private[http] val DefaultMaxRequestSize: Long = 10L * 1024 * 1024
+
+  private def create(
+    channel: WritableByteChannel & ReadableByteChannel,
+    localSettings: H2Settings,
+    maxRequestSize: Long
+  )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] = {
+    H2Connection.server(localSettings).map { connection =>
+      new H2ServerConnection(channel, connection, runtime, maxRequestSize)
+    }
+  }
+
   /** Create a new HTTP/2 server connection.
     *
     * @param channel
@@ -1113,11 +1148,26 @@ object H2ServerConnection {
   def apply(
     channel: WritableByteChannel & ReadableByteChannel,
     localSettings: H2Settings = H2Settings.default
-  )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] = {
-    H2Connection.server(localSettings).map { connection =>
-      new H2ServerConnection(channel, connection, runtime)
-    }
-  }
+  )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] =
+    create(channel, localSettings, DefaultMaxRequestSize)
+
+  /** Create a new HTTP/2 server connection with an explicit request-body cap.
+    *
+    * @param channel
+    *   the underlying channel (should be TLS-wrapped for h2, raw for h2c)
+    * @param localSettings
+    *   settings to send to client
+    * @param maxRequestSize
+    *   maximum accumulated request-body size in bytes
+    * @return
+    *   Eru effect with a new H2ServerConnection
+    */
+  private[http] def apply(
+    channel: WritableByteChannel & ReadableByteChannel,
+    localSettings: H2Settings,
+    maxRequestSize: Long
+  )(using runtime: EruRuntime): Eru[Nothing, H2ServerConnection] =
+    create(channel, localSettings, maxRequestSize)
 
   /** Create and initialize an HTTP/2 server connection.
     *
@@ -1135,6 +1185,29 @@ object H2ServerConnection {
     localSettings: H2Settings = H2Settings.default
   )(using EruRuntime): Eru[H2Error, H2ServerConnection] = {
     apply(channel, localSettings).flatMap { conn =>
+      conn.sendConnectionPreface().flatMap { _ =>
+        conn.receiveConnectionPreface().map(_ => conn)
+      }
+    }
+  }
+
+  /** Create and initialize an HTTP/2 server connection with an explicit request-body cap.
+    *
+    * @param channel
+    *   the underlying channel
+    * @param localSettings
+    *   settings to send to client
+    * @param maxRequestSize
+    *   maximum accumulated request-body size in bytes
+    * @return
+    *   Eru effect with the initialized connection
+    */
+  private[http] def accept(
+    channel: WritableByteChannel & ReadableByteChannel,
+    localSettings: H2Settings,
+    maxRequestSize: Long
+  )(using runtime: EruRuntime): Eru[H2Error, H2ServerConnection] = {
+    apply(channel, localSettings, maxRequestSize).flatMap { conn =>
       conn.sendConnectionPreface().flatMap { _ =>
         conn.receiveConnectionPreface().map(_ => conn)
       }

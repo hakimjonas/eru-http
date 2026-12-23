@@ -67,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 request bodies** — the server enforces `HttpServerConfig.maxRequestSize` while
+  accumulating DATA frames and rejects a declared `Content-Length` above the cap before buffering.
+  Oversized streams are reset with `RST_STREAM(ENHANCE_YOUR_CALM)` without invoking the handler.
 - **TLS reads** — `SSLSocketChannel.read` returns application bytes produced before a coalesced
   TLS close_notify or a truncated-record EOF, and returns `-1` only after those bytes drain. A
   truncated record at EOF is discarded instead of leaving the network buffer in write mode for
