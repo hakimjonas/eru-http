@@ -50,7 +50,7 @@ The suite has three tiers:
 2. Integration tests that run real servers and clients over loopback, including TLS and HTTP/2.
 3. An opt-in hostile suite (`-Dhostile=true`) that sends smuggling, slowloris, connection-flood, oversized-frame, and malformed-protocol traffic at the server. It is opt-in because it is slow and deliberately violates protocol assumptions. See [HOSTILE_TESTING.md](HOSTILE_TESTING.md).
 
-The repository ships the modules a release must publish: core, client, server, and examples.
+The repository ships the modules a release must publish: core, client, server, and acme. The examples module is not published.
 
 ## Versioning
 
