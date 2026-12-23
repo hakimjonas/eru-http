@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **TLS reads** — `SSLSocketChannel.read` returns application bytes produced before a coalesced
+  TLS close_notify or a truncated-record EOF, and returns `-1` only after those bytes drain. A
+  truncated record at EOF is discarded instead of leaving the network buffer in write mode for
+  later reads.
 - **HTTP/1.1 parser** — header field names are no longer trimmed: whitespace before the colon and
   obsolete line folding are rejected (RFC 9112 §5.1, §5.2). Content-Length accepts digits only
   (RFC 9110 §8.6), chunk sizes accept hex digits only (RFC 9112 §7.1), and a bare-LF line ending is
