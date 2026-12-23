@@ -4,7 +4,7 @@ eru-http is developed by Hakim Jonas Ghoula and licensed under the GNU Lesser Ge
 
 ## Build
 
-The build uses sbt 2.1.2, Scala @SCALA_VERSION@, and JDK 25.
+The build uses sbt 2.1.4, Scala @SCALA_VERSION@, and JDK 25.
 
 - `sbt check` — scalafix and scalafmt checks
 - `sbt fmt` — apply formatting
