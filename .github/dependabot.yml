@@ -4,9 +4,19 @@
 # trickle downstream immediately; external dependencies wait out a 7-day
 # cooldown (default is 3). All net.ghoula bumps are grouped into one PR.
 version: 2
+
+registries:
+  ghoula-packages:
+    type: maven-repository
+    url: https://maven.pkg.github.com/hakimjonas/sbt-ghoula
+    username: hakimjonas
+    password: ${{ secrets.GHOULA_PACKAGES_TOKEN }}
+
 updates:
   - package-ecosystem: "sbt"
     directory: "/"
+    registries:
+      - ghoula-packages
     schedule:
       interval: "daily"
     ignore:
