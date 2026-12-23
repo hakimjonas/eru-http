@@ -66,7 +66,7 @@ in `build.sbt`.
 
 | Spec                      | Notes |
 |---------------------------|-------|
-| ContentLengthAttack       | Pins the `maxRequestSize` bound and the documented silent-truncation behavior for chunked-over-limit bodies. |
+| ContentLengthAttack       | Pins the `maxRequestSize` bound; chunked-over-limit bodies fail the body stream and answer 400 instead of silently truncating. |
 | SlowlorisAttack           | Both stalled and byte-drip variants covered. |
 | ConnectionFlood           | The `maxConnections` bound: handler-active count, recovery, FD bound under sustained load. |
 | H2ContinuationFlood       | CVE-2024-27316: flood bounded, GOAWAY sent, valid multi-CONTINUATION still works. |
@@ -116,16 +116,14 @@ in `build.sbt`.
 
 ## CI integration
 
-The hostile suite is **not** run in CI by default. To run it in CI:
+The hostile suite runs in CI:
 
-```yaml
-# .github/workflows/conformance.yml (example)
-- name: Hostile tests
-  run: HOSTILE=true sbt testAll
-  timeout-minutes: 10
-```
+- `.github/workflows/ci.yml` runs the `hostile` job on every pull request and
+  on `workflow_dispatch` (`HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull"`).
+- `.github/workflows/conformance.yml` runs it on the weekly schedule
+  (`HOSTILE=true sbt testAll`).
+- `.github/workflows/release.yml` runs it in the tag release test job.
 
-Run separately from the main CI so a hostile flake doesn't block merges. Treat
-results as advisory until the suite is stable across runner configurations.
-
+Local runs use `HOSTILE=true sbt testAll`; without `HOSTILE=true` the gated
+tests are skipped.
 
