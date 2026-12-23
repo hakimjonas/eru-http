@@ -53,7 +53,7 @@ docker run --rm \
     --network=host \
     -v "$SCRIPT_DIR/config:/config" \
     -v "$SCRIPT_DIR/reports:/reports" \
-    crossbario/autobahn-testsuite \
+    crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074 \
     wstest --mode fuzzingclient --spec /config/fuzzingclient.json
 
 # Stop the server

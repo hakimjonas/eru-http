@@ -119,6 +119,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Toolchain** — sbt updated to 2.1.4, and `ThisBuild / ghoulaSbtVersion := "2.1.4"` advances the
   `ghoulaCheckVersions` expectation to match. Workflows pin the sbt runner to 2.1.4 and
   `sbt/setup-sbt` to v1.6.1.
+- **Action and tool pins** — `hakimjonas/.github/.github/actions/scala-setup` moved from
+  `7e0a1344c78d4fbe441a2fc82598644113ebd51e` to `59207cd94304ddcad0e5f75fe247baa881a9ce71`. The
+  Autobahn runner image is pinned to
+  `crossbario/autobahn-testsuite:25.10.1@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074`,
+  and `scripts/run-hpack-vectors.sh` checks out the HPACK test vectors at commit
+  `8a1406e7d14bfcb6c046021f13cc15cfb162726d` and verifies `HEAD` against it.
 
 ## [1.0.0-alpha.2] - 2026-09
 

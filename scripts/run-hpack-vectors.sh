@@ -10,22 +10,38 @@ set -e
 
 VECTORS_DIR="/tmp/hpack-test-case"
 VECTORS_REPO="https://github.com/http2jp/hpack-test-case.git"
+VECTORS_COMMIT="8a1406e7d14bfcb6c046021f13cc15cfb162726d"
 
 echo "========================================"
 echo "HPACK Test Vectors Validation"
 echo "========================================"
 echo ""
 
-# Download test vectors if not present
-if [ ! -d "$VECTORS_DIR" ]; then
-    echo "Downloading HPACK test vectors..."
-    git clone --depth 1 "$VECTORS_REPO" "$VECTORS_DIR"
-    echo ""
+# Check out the pinned test vectors. An existing checkout is moved to the pin
+# rather than used as-is, so a cached tree cannot bypass the pin.
+if [ ! -d "$VECTORS_DIR/.git" ]; then
+    rm -rf "$VECTORS_DIR"
+    echo "Downloading HPACK test vectors at $VECTORS_COMMIT..."
+    git init -q "$VECTORS_DIR"
+    git -C "$VECTORS_DIR" remote add origin "$VECTORS_REPO"
 else
-    echo "Using cached test vectors at $VECTORS_DIR"
-    echo "(delete $VECTORS_DIR to re-download)"
-    echo ""
+    echo "Updating cached test vectors at $VECTORS_DIR to $VECTORS_COMMIT..."
+    if git -C "$VECTORS_DIR" remote get-url origin >/dev/null 2>&1; then
+        git -C "$VECTORS_DIR" remote set-url origin "$VECTORS_REPO"
+    else
+        git -C "$VECTORS_DIR" remote add origin "$VECTORS_REPO"
+    fi
 fi
+
+git -C "$VECTORS_DIR" fetch --depth 1 origin "$VECTORS_COMMIT"
+git -C "$VECTORS_DIR" checkout -q --force --detach "$VECTORS_COMMIT"
+
+ACTUAL_COMMIT="$(git -C "$VECTORS_DIR" rev-parse HEAD)"
+if [ "$ACTUAL_COMMIT" != "$VECTORS_COMMIT" ]; then
+    echo "ERROR: HPACK test vectors are at $ACTUAL_COMMIT, expected $VECTORS_COMMIT" >&2
+    exit 1
+fi
+echo ""
 
 # List available test suites
 echo "Available test suites (from various HTTP/2 implementations):"
