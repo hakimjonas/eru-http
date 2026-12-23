@@ -268,8 +268,9 @@ The watch list, each entry naming the action it forces:
 Pinned jobs use an exact three-part version and advance only after the weekly `jdk-latest` canary
 is green on that version. Advisories naming SunJSSE or `java.security` skip the soak once the
 canary is green. The consumer runtime floor is 25.0.5.1 for CVE-2026-114938, and
-`ghoulaCheckVersions` rejects an older runtime. Every job pins `java-version: '25.0.5'`;
-`setup-java` resolves the 25.0.5.1+2 build from that input. The `-release:25` bytecode target is
+`ghoulaCheckVersions` rejects an older runtime. The CI, conformance, and release jobs pin
+`java-version: '25.0.5'`, and the `jdk-latest` canary sets `java-version: '25'`; `setup-java`
+resolves the 25.0.5.1+2 build from the pinned input. The `-release:25` bytecode target is
 separate from this floor: it fixes the class file version to Java 25 and does not set the minimum
 patch release.
 
