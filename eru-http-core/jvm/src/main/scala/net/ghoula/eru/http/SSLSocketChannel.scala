@@ -68,6 +68,9 @@ final class SSLSocketChannel private (
 
   private var handshakeComplete = false
 
+  /** Set once the peer sends close_notify or reaches EOF, including at a truncated record. */
+  private var peerClosed = false
+
   private val writeLock = new java.util.concurrent.locks.ReentrantLock()
 
   /** Debug logging, enabled with `-Dssl.debug=true`. */
@@ -212,9 +215,10 @@ final class SSLSocketChannel private (
     * Loops until application data is available or EOF is reached; TLS control messages (such as
     * NewSessionTicket) consume network data without producing application data, so several network
     * reads may be needed. Leftover decrypted data is served first. The slice is created with
-    * `slice()` then `limit()` applied separately to avoid a Buffer/ByteBuffer return-type issue. A
-    * partial TLS record at EOF returns what was decrypted so far. The trailing `-1` is unreachable
-    * but required by the compiler.
+    * `slice()` then `limit()` applied separately to avoid a Buffer/ByteBuffer return-type issue.
+    * Application bytes produced before close_notify or a truncated-record EOF are returned before
+    * `-1`; the incomplete record is discarded and later reads return `-1`. The trailing `-1` is
+    * unreachable but required by the compiler.
     *
     * Returns are used for early exit from the loop, which is idiomatic for this pattern.
     *
@@ -245,11 +249,16 @@ final class SSLSocketChannel private (
         return count
       }
 
+      if peerClosed then return -1
+
       if !netInBuffer.hasRemaining then {
         netInBuffer.clear()
         val bytesRead = rawRead(netInBuffer)
         log(s"  Read $bytesRead bytes from network")
-        if bytesRead < 0 then return -1
+        if bytesRead < 0 then {
+          peerClosed = true
+          return -1
+        }
         if bytesRead == 0 then return 0
         netInBuffer.flip(): Unit
       } else {
@@ -260,7 +269,7 @@ final class SSLSocketChannel private (
 
       var done = false
 
-      while !done && netInBuffer.hasRemaining do {
+      while !done && !peerClosed && netInBuffer.hasRemaining do {
         val result = engine.unwrap(netInBuffer, appInBuffer)
         log(
           s"  unwrap: status=${result.getStatus}, produced=${result.bytesProduced()}, consumed=${result.bytesConsumed()}"
@@ -273,6 +282,9 @@ final class SSLSocketChannel private (
             netInBuffer.compact()
             val extraBytes = rawRead(netInBuffer)
             if extraBytes < 0 then {
+              peerClosed = true
+              netInBuffer.clear()
+              netInBuffer.flip(): Unit
               done = true
             } else {
               netInBuffer.flip(): Unit
@@ -280,10 +292,11 @@ final class SSLSocketChannel private (
           case Status.BUFFER_OVERFLOW =>
             done = true
           case Status.CLOSED =>
-            return -1
+            peerClosed = true
+            done = true
         }
 
-        if result.getHandshakeStatus != HandshakeStatus.NOT_HANDSHAKING &&
+        if !peerClosed && result.getHandshakeStatus != HandshakeStatus.NOT_HANDSHAKING &&
           result.getHandshakeStatus != HandshakeStatus.FINISHED
         then {
           runHandshake()
