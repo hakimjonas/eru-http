@@ -51,6 +51,7 @@ class AcceptorResilienceSpec extends HostileTestBase {
   }.toOption.flatten
 
   test("Eru.forever stops on iteration failure (the mechanism the hardened acceptor guards against)") {
+    requireHostileMode()
     var ran = 0
     val loop = Eru.forever(Eru.effect {
       ran += 1

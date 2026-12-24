@@ -4,6 +4,7 @@ import munit.FunSuite
 
 import java.lang.foreign.{Arena, MemoryLayout, MemorySegment, ValueLayout}
 import java.nio.charset.StandardCharsets
+import java.nio.file.{Files, Path}
 
 import net.ghoula.eru.*
 
@@ -71,12 +72,26 @@ class WatchdogSpec extends FunSuite {
     )
     .nn
 
-  private val unlinkFn = linker
-    .downcallHandle(
-      libc.find("unlink").nn.get(),
-      java.lang.foreign.FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS)
-    )
-    .nn
+  /** Remove the bound socket path and its temporary directory, failing loudly if either remains. */
+  private def removeSocketAndDirectory(dir: Path, sockPath: String): Unit = {
+    val socket = Path.of(sockPath)
+    Files.deleteIfExists(socket): Unit
+    assert(!Files.exists(socket), s"unix socket still exists after cleanup: $socket")
+    Files.deleteIfExists(dir): Unit
+    assert(!Files.exists(dir), s"temporary directory still exists after cleanup: $dir")
+  }
+
+  /** Run `body`, clean up the socket and directory, and preserve any original failure. */
+  private def withSocketCleanup(dir: Path, sockPath: String)(body: => Unit): Unit = {
+    try body
+    catch {
+      case primary: Throwable =>
+        try removeSocketAndDirectory(dir, sockPath)
+        catch { case cleanup: Throwable => primary.addSuppressed(cleanup) }
+        throw primary
+    }
+    removeSocketAndDirectory(dir, sockPath)
+  }
 
   /** Bind a unix datagram socket to `path` and return its fd. */
   private def bindUnixDatagram(path: String): Int = {
@@ -108,46 +123,59 @@ class WatchdogSpec extends FunSuite {
   test("Watchdog - sends READY, WATCHDOG, and STOPPING messages to the notify socket") {
     assume(System.getProperty("os.name").toLowerCase.contains("linux"), "AF_UNIX datagram sockets")
 
-    val dir = java.nio.file.Files.createTempDirectory("watchdog-spec")
+    val dir = Files.createTempDirectory("watchdog-spec")
     val sockPath = dir.resolve("notify.sock").toString
-    val fd = bindUnixDatagram(sockPath)
-    try {
-      val watchdog = Watchdog.withSocketPath(Some(sockPath))
-      assert(watchdog.isAvailable)
-
-      watchdog.ready().attempt.unsafeRunSync() match {
-        case Result.Success(_) => ()
-        case Result.Failure(e) => fail(s"ready() failed: $e")
-      }
-      assertEquals(readDatagram(fd), "READY=1\n")
-
-      watchdog.heartbeat().attempt.unsafeRunSync() match {
-        case Result.Success(_) => ()
-        case Result.Failure(e) => fail(s"heartbeat() failed: $e")
-      }
-      assertEquals(readDatagram(fd), "WATCHDOG=1")
-
-      watchdog.stopping().attempt.unsafeRunSync() match {
-        case Result.Success(_) => ()
-        case Result.Failure(e) => fail(s"stopping() failed: $e")
-      }
-      assertEquals(readDatagram(fd), "STOPPING=1\n")
-    } finally {
-      val _: Int = closeFn.invokeExact(fd)
-      val arena = Arena.ofConfined().nn
+    withSocketCleanup(dir, sockPath) {
+      val fd = bindUnixDatagram(sockPath)
       try {
-        val seg = arena.allocate(ValueLayout.JAVA_BYTE, sockPath.getBytes(StandardCharsets.UTF_8).length).nn
-        MemorySegment.copy(MemorySegment.ofArray(sockPath.getBytes(StandardCharsets.UTF_8)), 0, seg, 0, seg.byteSize())
-        val _: Int = unlinkFn.invokeExact(seg)
-      } finally arena.close()
-      java.nio.file.Files.deleteIfExists(dir): Unit
+        val watchdog = Watchdog.withSocketPath(Some(sockPath))
+        assert(watchdog.isAvailable)
+
+        watchdog.ready().attempt.unsafeRunSync() match {
+          case Result.Success(_) => ()
+          case Result.Failure(e) => fail(s"ready() failed: $e")
+        }
+        assertEquals(readDatagram(fd), "READY=1\n")
+
+        watchdog.heartbeat().attempt.unsafeRunSync() match {
+          case Result.Success(_) => ()
+          case Result.Failure(e) => fail(s"heartbeat() failed: $e")
+        }
+        assertEquals(readDatagram(fd), "WATCHDOG=1")
+
+        watchdog.stopping().attempt.unsafeRunSync() match {
+          case Result.Success(_) => ()
+          case Result.Failure(e) => fail(s"stopping() failed: $e")
+        }
+        assertEquals(readDatagram(fd), "STOPPING=1\n")
+      } finally {
+        val _: Int = closeFn.invokeExact(fd)
+      }
     }
+  }
+
+  test("Watchdog - cleanup removes the bound socket and temporary directory") {
+    assume(System.getProperty("os.name").toLowerCase.contains("linux"), "AF_UNIX datagram sockets")
+
+    val dir = Files.createTempDirectory("watchdog-spec")
+    val sockPath = dir.resolve("notify.sock").toString
+    withSocketCleanup(dir, sockPath) {
+      val fd = bindUnixDatagram(sockPath)
+      try {
+        assert(Files.exists(Path.of(sockPath)), s"socket not bound: $sockPath")
+        assert(Files.isDirectory(dir), s"temp directory missing: $dir")
+      } finally {
+        val _: Int = closeFn.invokeExact(fd)
+      }
+    }
+    assert(!Files.exists(Path.of(sockPath)), s"socket still exists: $sockPath")
+    assert(!Files.exists(dir), s"directory still exists: $dir")
   }
 
   test("Watchdog - send to a missing socket fails with an IOException") {
     assume(System.getProperty("os.name").toLowerCase.contains("linux"), "AF_UNIX datagram sockets")
 
-    val dir = java.nio.file.Files.createTempDirectory("watchdog-spec")
+    val dir = Files.createTempDirectory("watchdog-spec")
     val missingPath = dir.resolve("does-not-exist.sock").toString
     try {
       val watchdog = Watchdog.withSocketPath(Some(missingPath))
@@ -156,7 +184,7 @@ class WatchdogSpec extends FunSuite {
         case other => fail(s"expected IOException, got: $other")
       }
     } finally {
-      java.nio.file.Files.deleteIfExists(dir): Unit
+      Files.deleteIfExists(dir): Unit
     }
   }
 
