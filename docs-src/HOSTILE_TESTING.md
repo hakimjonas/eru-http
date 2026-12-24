@@ -193,7 +193,8 @@ also appear in the hostile coverage tables above.
 | HttpClientSpec | client `client` | Always-run | QUERY redirects, credential stripping on cross-origin redirects, Host generation and scheme-aware default ports, HTTP/2 `:authority` formatting, cookie jar, decompression. |
 | TlsHardeningSpec | core `net.ghoula.eru.http` | Always-run | Protocol and cipher parameters, AEAD allowlist, DRBG SecureRandom, unknown cipher rejection. |
 | PostQuantumKeyExchangeSpec | core `net.ghoula.eru.http` | Always-run | X25519MLKEM768 default offer, pinned handshake, classical fallback, unknown named-group rejection. |
-| CoreTypesSpec | core shared `net.ghoula.eru.http` | Always-run | Method, status, header, URI, request/response validation, QUERY semantics. |
+| CoreTypesSpec | core shared `net.ghoula.eru.http` | Always-run | Method, status, header, URI builder validation boundaries, request/response validation, QUERY semantics. |
+| UriParserSpec | core shared `net.ghoula.eru.http` | Always-run | URI parsing and `parseEither` parity, path/query/fragment character and percent-encoding validation with the path control-character exception, IPv6 and authority rules, code-point query-parameter encoding, and resolution. |
 | HttpParserSpec | core `net.ghoula.eru.http` | Always-run | Request/response framing, Content-Length bounds, absolute-form Host with scheme-aware default ports, header syntax rejections, chunk sizes. |
 | MiddlewareSpec | server `server` | Always-run | CORS CR/LF rejection, auth, error mapping, compression, body limits. |
 | PerIpGovernorSpec | server `server` | Always-run | Connection cap, accept-rate and request-rate buckets, fail-closed tracked-IP cap, concurrency. |

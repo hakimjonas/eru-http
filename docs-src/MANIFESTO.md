@@ -20,7 +20,7 @@ The core module is the validated model. The client and server are thin layers th
 
 - `Request.validate` rejects a body on GET, HEAD, DELETE, or TRACE, and rejects `Content-Length` combined with `Transfer-Encoding`.
 - `Response.validate` rejects bodies on 1xx, 204, and 304 responses and enforces required headers such as `Location` on 201.
-- `Uri` parses per RFC 3986 and rejects malformed authority, port, and percent-encoding.
+- `Uri` parses per RFC 3986 and rejects malformed authority, port, and percent-encoding, plus invalid characters in path, query, and fragment. Control characters in the path are the documented exception: they reach the server, whose default `strictPathValidation` check rejects them (an explicit opt-out preserves the legacy byte-faithful behavior).
 
 ### Effects everywhere
 

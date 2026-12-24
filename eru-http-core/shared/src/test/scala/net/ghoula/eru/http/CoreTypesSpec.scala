@@ -436,6 +436,55 @@ class CoreTypesSpec extends FunSuite {
     assert(error.reason.contains("segment cannot be empty"))
   }
 
+  test("Uri validation - withScheme enforces RFC 3986 scheme grammar") {
+    val uri = Uri.https("example.com")
+    val leadingDigit = uri.withScheme("1http").assertFailure
+    assert(leadingDigit.reason.contains("must start with a letter"))
+    val leadingPlus = uri.withScheme("+ssh").assertFailure
+    assert(leadingPlus.reason.contains("must start with a letter"))
+    assertEquals(uri.withScheme("git+ssh").assertSuccess.scheme, Some("git+ssh"))
+    assertEquals(uri.withScheme("http").assertSuccess.scheme, Some("http"))
+  }
+
+  test("Uri validation - withHost uses the shared host syntax rules") {
+    val uri = Uri.https("example.com")
+    assert(uri.withHost("::1").assertFailure.reason.contains("IPv6 literals must be bracketed"))
+    assert(uri.withHost("[:::]").assertFailure.reason.contains("Invalid IPv6 literal"))
+    assert(uri.withHost("[::1]junk").assertFailure.reason.contains("Unexpected characters after IPv6 literal"))
+    assertEquals(uri.withHost("example.com").assertSuccess.host, Some("example.com"))
+    assertEquals(uri.withHost("[::1]").assertSuccess.host, Some("[::1]"))
+  }
+
+  test("Uri validation - withPath validates path characters and percent-encoding") {
+    val uri = Uri.https("example.com")
+    assertEquals(uri.withPath("/bad path").assertFailure.reason, "Invalid character in path: U+0020")
+    assertEquals(uri.withPath("/bad%ZZ").assertFailure.reason, "Invalid percent-encoding in path: %ZZ")
+    assertEquals(uri.withPath("/caf\u00e9").assertFailure.reason, "Invalid character in path: U+00E9")
+    assertEquals(uri.withPath("/good%20path").assertSuccess.path, "/good%20path")
+    assertEquals(uri.withPath("/users").assertSuccess.path, "/users")
+    assertEquals(uri.withPath("/").assertSuccess.path, "/")
+  }
+
+  test("Uri validation - / segment validates path characters and percent-encoding") {
+    val uri = Uri.https("example.com")
+    assert((uri / "bad seg").isFailure)
+    assert((uri / "bad%2G").isFailure)
+    assert((uri / "caf\u00e9").isFailure)
+    assertEquals((uri / "users").assertSuccess.path, "/users")
+    assertEquals((uri / "good%20seg").assertSuccess.path, "/good%20seg")
+  }
+
+  test("Uri.withQuery accepts raw query strings as the relaxed escape hatch") {
+    val uri = Uri.https("example.com")
+    // HttpWriterSpec relies on withQuery accepting raw UTF-8 query text.
+    val unicode = uri.withQuery("q=\u4e2d\u6587")
+    assertEquals(unicode.query, Some("q=\u4e2d\u6587"))
+    assertEquals(uri.withQuery("q=a b").query, Some("q=a b"))
+    // Raw characters may not reparse through Uri.parse.
+    assert(Uri.parse(unicode.value).isFailure)
+    assert(Uri.parse(uri.withQuery("q=a b").value).isFailure)
+  }
+
   test("Uri validation - invalid scheme fails") {
     val uri = Uri.https("example.com")
     val result = uri.withScheme("ht@tp")
