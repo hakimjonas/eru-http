@@ -1,6 +1,7 @@
 package net.ghoula.eru.http.client.hostile
 
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
@@ -75,6 +76,44 @@ class H2ResponseValidationSpec extends HostileTestBase {
       case other => fail(s"expected a protocol error containing '$expected', got $other")
     }
 
+  private val status200Block: Array[Byte] = headerBlock(List((":status", "200")))
+
+  private def consumeScopedStream(response: Response[Body]): Eru[HttpError, String] =
+    response.body match {
+      case Body.Stream(chunks, _, _) => chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+      case Body.Empty => Eru.succeed("")
+      case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+    }
+
+  private def scopedTrailerFailure(
+    script: (RawH2Server.Wire, RawH2Server.Handle) => Unit
+  ): Unit =
+    RawH2Server.withInteractiveServer() { (wire, handle) => script(wire, handle) } { handle =>
+      val outcome = HttpClient
+        .scoped(HttpClientConfig.default.withTls(TlsConfig.insecure).withMaxConnections(1)) { client =>
+          for {
+            uri <- Uri.parse(s"https://localhost:${handle.port}/").mapError(HttpError.InvalidUri.apply)
+            result <- client
+              .withStreamingResponse(Request.get(uri)) { response => consumeScopedStream(response) }
+              .attempt
+          } yield result
+        }
+        .assertSuccess
+      outcome match {
+        case Result.Failure(_: HttpError.ProtocolError) => ()
+        case other => fail(s"expected scoped ProtocolError, got $other")
+      }
+      def isGoAway(frame: H2ParsedFrame): Boolean = frame match {
+        case _: GoAwayFrame => true
+        case _ => false
+      }
+      val observed = handle.awaitObserved(3000)(_.exists(isGoAway))
+      assert(
+        observed.exists(isGoAway),
+        s"expected client GOAWAY after scoped trailer failure, frames=$observed"
+      )
+    }
+
   test("a duplicate :status pseudo-header is rejected") {
     requireHostileMode()
     protocolFailure(List((":status", "200"), (":status", "200")), ":status")
@@ -101,6 +140,73 @@ class H2ResponseValidationSpec extends HostileTestBase {
       case Result.Failure(HttpError.ProtocolError(message, _)) =>
         assert(message.toLowerCase.contains("uppercase"), message)
       case other => fail(s"expected an uppercase-name protocol error, got $other")
+    }
+  }
+
+  test("scoped streaming rejects a trailer with a pseudo-header") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value"), (":path", "/evil")))
+    scopedTrailerFailure { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, trailer, endStream = true)
+    }
+  }
+
+  test("scoped streaming rejects a trailer HEADERS block without END_STREAM") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    scopedTrailerFailure { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, trailer, endStream = false)
+    }
+  }
+
+  test("scoped streaming rejects an interleaved frame in a split trailer block") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    scopedTrailerFailure { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, trailer.take(split), endStream = true, endHeaders = false)
+      wire.send(H2FrameCodec.pingFrame(Array.fill[Byte](8)(0), ack = false))
+      wire.continuation(1, trailer.drop(split), endHeaders = true)
+    }
+  }
+
+  test("scoped streaming rejects a wrong-stream CONTINUATION during a split trailer block") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    scopedTrailerFailure { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, trailer.take(split), endStream = true, endHeaders = false)
+      wire.continuation(3, trailer.drop(split), endHeaders = true)
+    }
+  }
+
+  test("scoped streaming rejects a trailer block exceeding maxHeaderListSize") {
+    requireHostileMode()
+    scopedTrailerFailure { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, new Array[Byte](16000), endStream = true, endHeaders = false)
+      wire.continuation(1, new Array[Byte](16000), endHeaders = false)
+      wire.continuation(1, new Array[Byte](16000), endHeaders = false)
+      wire.continuation(1, new Array[Byte](16000), endHeaders = false)
+      wire.continuation(1, new Array[Byte](16000), endHeaders = true)
+    }
+  }
+
+  test("scoped streaming rejects a second final header block") {
+    requireHostileMode()
+    scopedTrailerFailure { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      wire.data(1, "body".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, status200Block, endStream = true)
     }
   }
 }

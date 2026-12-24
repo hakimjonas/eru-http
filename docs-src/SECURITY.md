@@ -196,7 +196,7 @@ PROXY-protocol + XFF resolution rules:
 | Bounded direct-buffer pool (cap: `maxConnections` × 4 KB) | Enforced | `HttpClientConfig.maxConnections` | `ConnectionPoolSpec` (buffer reuse); `ConnectionPool` sizes the pool from `maxConnections` |
 | Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `HttpClientPoolingSpec` (per-host and global limits), `RefContentionStressSpec` (contention stress) |
 | TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | Client TLS path (`SSLSocketChannel.scala`); no hostname-mismatch test yet (deferred, D-15) |
-| Bounded response bodies, raw and decompressed (64 MiB each by default); fixed streaming declared cap checks before allocation, fixed truncation failure, fixed pull timeout, and failed or unconsumed stream cleanup | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes` | `CompressionSpec`, `ResponseSizeLimitSpec`, `ResponseReaderSpec`, `HttpClientStreamingSpec` |
+| Bounded response bodies, raw and decompressed (64 MiB each by default); HTTP/1.1 fixed and chunked and HTTP/2 scoped streaming declared cap checks before allocation/use, cumulative streaming caps, truncation/protocol/trailer failures, headers/per-pull/send-fiber timeouts, and failed, early-return, or unconsumed stream cleanup and reuse rules | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes`, `requestTimeout` | `CompressionSpec`, `ResponseSizeLimitSpec`, `ResponseReaderSpec`, `HttpClientStreamingSpec`, `H2IntegrationSpec`, `H2ResponseValidationSpec` |
 | Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 | Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 
@@ -236,9 +236,13 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 ## Documented gaps
 
-- HTTP/2 streaming responses (`Body.Stream`, including `Response.sse` and `Response.withSSE`) are
-  rejected with `500 Internal Server Error` until HTTP/2 DATA streaming is implemented. HTTP/1.1
-  streaming responses are unchanged.
+- Server-side HTTP/2 response streaming (`Body.Stream`, including `Response.sse` and
+  `Response.withSSE`) remains rejected with `500 Internal Server Error` and no stream DATA; HTTP/1.1
+  server streaming responses are unchanged. Client-side HTTP/2 scoped response streaming is
+  supported through `HttpClient.withStreamingResponse` with pull-driven flow control, cumulative
+  `maxResponseBytes` caps, HTTP/2 headers/per-pull/send-fiber timeouts, decompression, trailer
+  validation, and connection reuse or removal cleanup (`HttpClientStreamingSpec`, `H2IntegrationSpec`,
+  `H2ResponseValidationSpec`).
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
 - A trusted response interceptor can install a `Body.Stream`; `execute` collects the stream under

@@ -194,6 +194,97 @@ object RawH2Server {
     } finally Files.deleteIfExists(keystorePath): Unit
   }
 
+  /** Like [[withInteractiveServer]], but accepts `connectionCount` sequential connections and
+    * passes each connection index to `script`. A connection is closed and the next one is accepted
+    * after the client closes the previous connection (observed by the frame observer). This covers
+    * scoped cleanup tests that assert a later request opens a fresh connection after the previous
+    * connection was removed.
+    */
+  def withSequentialInteractiveServer[A](connectionCount: Int)(
+    script: (Int, Wire, Handle) => Unit
+  )(client: Handle => A): A = {
+    val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
+    val serverSocket = ServerSocketChannel.open()
+
+    try {
+      serverSocket.bind(new InetSocketAddress("localhost", 0)): Unit
+      val port = serverSocket.socket().getLocalPort
+      val sslContext = createSSLContext(keystorePath, password)
+      val handle = new Handle(port, sslContext, new CountDownLatch(1))
+      @volatile var serverError: Option[Throwable] = None
+
+      val serverThread = new Thread(() => {
+        try {
+          var index = 0
+          while index < connectionCount do {
+            val clientSocket = serverSocket.accept()
+            val serverSsl = SSLSocketChannel.server(clientSocket, sslContext, SSLSocketChannel.Http2Protocols)
+            serverSsl.doHandshake()
+            serverSsl.readTimeoutMillis = 5000
+
+            val preface = readFully(serverSsl, H2Frame.ConnectionPreface.length)
+            if !preface.sameElements(H2Frame.ConnectionPreface) then
+              throw new IllegalStateException("client H2 preface mismatch")
+            readFrameBytes(serverSsl): Unit
+
+            val wire = new WireImpl(serverSsl)
+            wire.settings()
+
+            var sawRequest = false
+            while !sawRequest do {
+              val frame = readFrameBytes(serverSsl)
+              if frame(3) == H2Frame.FrameType.Headers then sawRequest = true
+            }
+
+            serverSsl.readTimeoutMillis = 0
+            val observing = new java.util.concurrent.atomic.AtomicBoolean(true)
+            val observer = new Thread(() => {
+              try {
+                while observing.get() do {
+                  val bytes = readFrameBytes(serverSsl)
+                  val parsed = H2FrameCodec.parseFrame(ByteBuffer.wrap(bytes)).unsafeRunSync()
+                  handle.recordFrame(parsed)
+                }
+              } catch {
+                case _: EOFException => ()
+                case _: java.io.IOException => ()
+                case _: Throwable => ()
+              }
+            })
+            observer.setDaemon(true)
+            observer.start()
+
+            script(index, wire, handle)
+
+            val deadline = System.nanoTime() + 10_000_000_000L
+            while observer.isAlive && handle.closeRequested.getCount > 0 && System.nanoTime() < deadline do {
+              observer.join(20)
+            }
+            observing.set(false)
+            serverSsl.close()
+            observer.join(2000)
+            index += 1
+          }
+        } catch {
+          case error: Throwable => serverError = Some(error)
+        }
+      })
+      serverThread.setDaemon(true)
+      serverThread.start()
+
+      val result =
+        try client(handle)
+        finally {
+          handle.close()
+          serverThread.join(10000)
+          serverSocket.close()
+        }
+
+      serverError.foreach(error => throw error)
+      result
+    } finally Files.deleteIfExists(keystorePath): Unit
+  }
+
   /** Like [[withServer]], but `script` also receives the raw client frames read before and
     * including the first request HEADERS frame (for example the SETTINGS ACK and the HEADERS
     * bytes). Each element is one complete frame: the 9-byte header plus its payload.

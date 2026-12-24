@@ -3,6 +3,7 @@ package net.ghoula.eru.http.client
 import munit.FunSuite
 
 import java.nio.file.Files
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import scala.concurrent.duration.*
 
 import net.ghoula.eru.*
@@ -82,6 +83,14 @@ class H2IntegrationSpec extends FunSuite {
 
   private def clientSend(config: HttpClientConfig, request: Request[Body]): Eru[HttpError, Response[Bytes]] =
     HttpClient.scoped(config) { client => client.send(request) }
+
+  private def streamText(response: Response[Body]): Eru[HttpError, String] =
+    response.body match {
+      case Body.Stream(chunks, _, _) => chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+      case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
+      case Body.Text(value, _, _) => Eru.succeed(value)
+      case Body.Empty => Eru.succeed("")
+    }
 
   test("HTTP/2 - simple GET request with HTTP/2") {
     val testProgram = withH2Server() { (host, port, clientConfig) =>
@@ -355,6 +364,205 @@ class H2IntegrationSpec extends FunSuite {
     assertEquals(validNoContent.status, StatusCode.NoContent)
     assertEquals(validNoContent.version, HttpVersion.HTTP_2_0)
     assertEquals(validNoContent.body.asString(Charset.UTF8), "")
+  }
+
+  test("HTTP/2 - scoped streaming GET, POST, and large in-memory responses deliver Body.Stream") {
+    val largeChunkCount = new AtomicInteger(0)
+    val testProgram = withH2Server() { (host, port, clientConfig) =>
+      for {
+        getUri <- parseUri(s"https://$host:$port/get")
+        postUri <- parseUri(s"https://$host:$port/post")
+        hugeUri <- parseUri(s"https://$host:$port/huge")
+        outcome <- HttpClient.scoped(clientConfig.withMaxConnections(1)) { client =>
+          for {
+            getResponse <- client.withStreamingResponse(Request.get(getUri)) { response =>
+              assertEquals(response.version, HttpVersion.HTTP_2_0)
+              response.body match {
+                case streamBody: Body.Stream =>
+                  assertEquals(streamBody.contentLength, None)
+                  streamText(response)
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            postRequest <- Request
+              .post(postUri, Body.text("hello h2", MediaType.textPlain))
+              .addHeader("Content-Type", "text/plain")
+              .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Header error: $e", "RFC 9110")))
+            postResponse <- client.withStreamingResponse(postRequest) { response =>
+              assertEquals(response.version, HttpVersion.HTTP_2_0)
+              response.body match {
+                case streamBody: Body.Stream =>
+                  assertEquals(streamBody.contentLength, None)
+                  streamText(response)
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            hugeResponse <- client.withStreamingResponse(Request.get(hugeUri)) { response =>
+              assertEquals(response.version, HttpVersion.HTTP_2_0)
+              response.body match {
+                case streamBody: Body.Stream =>
+                  assertEquals(streamBody.contentLength, None)
+                  streamBody.chunks.flatMap { stream =>
+                    def loop(current: ChunkStream, acc: String, count: Int): Eru[HttpError, (String, Int)] =
+                      current.pull.flatMap {
+                        case None => Eru.succeed((acc, count))
+                        case Some((chunk, rest)) =>
+                          loop(rest, acc + chunk.asString(Charset.UTF8), count + 1)
+                      }
+                    loop(stream, "", 0).map { case (body, count) =>
+                      largeChunkCount.set(count)
+                      body
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+          } yield (getResponse, postResponse, hugeResponse)
+        }
+      } yield outcome
+    }
+
+    val (getBody, postBody, hugeBody) = testProgram.assertSuccess
+    assert(getBody.contains("\"url\""), getBody)
+    assert(postBody.contains("hello h2"), postBody)
+    assertEquals(hugeBody, "x" * (128 * 1024))
+    assert(largeChunkCount.get() > 1, s"expected multiple streamed chunks, got ${largeChunkCount.get()}")
+  }
+
+  test("HTTP/2 - scoped streaming maps bodyless HEAD, 204, and 304 responses to Body.Empty") {
+    val handler: RequestHandler = req =>
+      req.uri.path match {
+        case "/head" => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Empty))
+        case "/no-content" => Eru.succeed(Response.noContent)
+        case "/not-modified" => Eru.succeed(Response(StatusCode.NotModified, Headers.empty, Body.Empty))
+        case _ => Eru.succeed(Response.ok(Body.text("ok")))
+      }
+
+    val testProgram = HttpServer.scoped(serverConfig)(handler) { server =>
+      for {
+        address <- server.start
+        base = s"https://${address.host}:${address.port}"
+        headUri <- parseUri(s"$base/head")
+        noContentUri <- parseUri(s"$base/no-content")
+        notModifiedUri <- parseUri(s"$base/not-modified")
+        okUri <- parseUri(s"$base/ok")
+        outcome <- HttpClient.scoped(HttpClientConfig.default.withTls(TlsConfig.insecure).withMaxConnections(1)) {
+          client =>
+            def bodyKind(request: Request[Body]): Eru[HttpError, String] =
+              client.withStreamingResponse(request) { response =>
+                assertEquals(response.version, HttpVersion.HTTP_2_0)
+                response.body match {
+                  case Body.Empty => Eru.succeed("Empty")
+                  case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Empty, got $other", "test"))
+                }
+              }
+            for {
+              head <- bodyKind(Request[Body](Method.HEAD, headUri, Headers.empty, Body.Empty))
+              noContent <- bodyKind(Request.get(noContentUri))
+              notModified <- bodyKind(Request.get(notModifiedUri))
+              ok <- client.withStreamingResponse(Request.get(okUri)) { response => streamText(response) }
+            } yield (head, noContent, notModified, ok)
+        }
+      } yield outcome
+    }
+
+    assertEquals(testProgram.assertSuccess, ("Empty", "Empty", "Empty", "ok"))
+  }
+
+  test("HTTP/2 - scoped streaming decompresses a compressed response and strips encoding headers") {
+    val testProgram = withH2Server(Middleware.compression()) { (host, port, clientConfig) =>
+      for {
+        uri <- parseUri(s"https://$host:$port/large")
+        outcome <- HttpClient.scoped(clientConfig) { client =>
+          client.withStreamingResponse(Request.get(uri)) { response =>
+            assertEquals(response.version, HttpVersion.HTTP_2_0)
+            assertEquals(response.headers.getFirst(HeaderNames.ContentEncoding).map(_.value), None)
+            assertEquals(response.headers.getFirst(HeaderNames.ContentLength).map(_.value), None)
+            response.body match {
+              case streamBody: Body.Stream =>
+                assertEquals(streamBody.contentLength, None)
+                streamText(response)
+              case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+            }
+          }
+        }
+      } yield outcome
+    }
+
+    val body = testProgram.assertSuccess
+    assert(body.contains("\"gzipped\": true"), body)
+  }
+
+  test("HTTP/2 - request and response interceptors run once and see the scoped stream") {
+    val requestCalls = new AtomicInteger(0)
+    val responseCalls = new AtomicInteger(0)
+    val seenHeader = new AtomicReference[Option[String]](None)
+    val seenKind = new AtomicReference[String]("")
+    val seenLength = new AtomicReference[Option[Long]](Some(-1L))
+
+    val handler: RequestHandler = req => {
+      seenHeader.set(req.headers.getFirst("X-H2-Intercepted").map(_.value))
+      Eru.succeed(Response.ok(Body.text("intercepted")))
+    }
+    val requestInterceptor: RequestInterceptor = request => {
+      requestCalls.incrementAndGet(): Unit
+      request
+        .addHeader("X-H2-Intercepted", "yes")
+        .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Header error: $e", "RFC 9110")))
+    }
+    val responseInterceptor: ResponseInterceptor = response => {
+      responseCalls.incrementAndGet(): Unit
+      seenKind.set(response.body.getClass.getSimpleName)
+      seenLength.set(response.body match {
+        case streamBody: Body.Stream => streamBody.contentLength
+        case _ => None
+      })
+      Eru.succeed(response)
+    }
+
+    val testProgram = HttpServer.scoped(serverConfig)(handler) { server =>
+      for {
+        address <- server.start
+        uri <- parseUri(s"https://${address.host}:${address.port}/intercept")
+        outcome <- HttpClient.scoped(HttpClientConfig.default.withTls(TlsConfig.insecure)) { client =>
+          client
+            .withRequestInterceptor(requestInterceptor)
+            .withResponseInterceptor(responseInterceptor)
+            .withStreamingResponse(Request.get(uri)) { response => streamText(response) }
+        }
+      } yield outcome
+    }
+
+    assertEquals(testProgram.assertSuccess, "intercepted")
+    assertEquals(requestCalls.get(), 1)
+    assertEquals(responseCalls.get(), 1)
+    assertEquals(seenHeader.get(), Some("yes"))
+    assertEquals(seenKind.get(), "Stream")
+    assertEquals(seenLength.get(), None)
+  }
+
+  test("HTTP/2 - whole-body send and execute remain unchanged alongside scoped streaming") {
+    val testProgram = withH2Server() { (host, port, clientConfig) =>
+      for {
+        uri <- parseUri(s"https://$host:$port/get")
+        outcome <- HttpClient.scoped(clientConfig.withMaxConnections(1)) { client =>
+          for {
+            streamed <- client.withStreamingResponse(Request.get(uri)) { response => streamText(response) }
+            sent <- client.send(Request.get(uri))
+            executed <- client.execute[Body, String](Request.get(uri))
+          } yield (streamed, sent, executed)
+        }
+      } yield outcome
+    }
+
+    val (streamed, sent, executed) = testProgram.assertSuccess
+    assert(streamed.contains("\"url\""), streamed)
+    assertEquals(sent.status, StatusCode.Ok)
+    assertEquals(sent.version, HttpVersion.HTTP_2_0)
+    assert(sent.body.asString(Charset.UTF8).contains("\"url\""))
+    assertEquals(executed.status, StatusCode.Ok)
+    assertEquals(executed.version, HttpVersion.HTTP_2_0)
+    assert(executed.body.contains("\"url\""), executed.body)
   }
 
   test("HTTP/2 - large request and response header blocks split across HEADERS and CONTINUATION") {
