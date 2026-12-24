@@ -247,6 +247,9 @@ fixes require JDK 25.0.5.1 or later.
 - Build runtime gate JDK 25.0.5.1: `sbt check` runs the version gate; the
   direct runtime dependencies are Eru core and runtime, Caffeine, and brotli4j.
 
+Caffeine integrates with JDK 25.0.5.1 deployments.
+Deployments on JDK 25.0.5.1 Caffeine runtimes are supported.
+
 See [SECURITY.md](SECURITY.md).
 EOF
 
@@ -369,6 +372,11 @@ mut_dep_version() {
   printf '\n- brotli4j 9.9.9 is pinned.\n' >> "$d/docs-src/README.md"
 }
 
+mut_dep_version_reverse() {
+  local d="$1"
+  printf '\n- 9.9.9 brotli4j is pinned.\n' >> "$d/docs-src/README.md"
+}
+
 mut_broken_link() {
   local d="$1"
   printf '\n[Missing](MISSING_DOC.md)\n' >> "$d/docs-src/QUICKSTART.md"
@@ -428,9 +436,10 @@ run_negative wrong-sbt-runner mut_wrong_sbt_runner "sbt-runner-version '9.9.9'"
 run_negative wrong-scala mut_wrong_scala "does not match the Scala 3.9 policy cap"
 run_negative wrong-jdk mut_wrong_jdk "pinned workflow java-version values disagree"
 run_negative dependency-version mut_dep_version "claimed brotli4j version '9.9.9'"
+run_negative dependency-version-reverse mut_dep_version_reverse "claimed brotli4j version '9.9.9'"
 run_negative broken-link mut_broken_link "relative link target 'MISSING_DOC.md'"
 run_negative broken-path mut_broken_path "backticked repository path 'scripts/no-such-script.sh'"
 run_negative root-copy mut_root_copy "docs-src/SECURITY.md and root SECURITY.md differ"
 run_negative drift-list mut_drift_list "drift-check list"
 
-echo "PASS self-test: 1 positive fixture and 13 negative mutations"
+echo "PASS self-test: 1 positive fixture and 14 negative mutations"

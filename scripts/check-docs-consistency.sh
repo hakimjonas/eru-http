@@ -761,6 +761,28 @@ expected_dep_version() {
     munit) printf '%s' "$munit_version" ;;
   esac
 }
+# A dependency version claim requires direct adjacency in a claim form
+# (name V, name version V, name@V, or V name / V@name). The version token is a
+# three-part version with an optional prerelease; the trailing boundary check
+# rejects a fourth numeric component so a JDK version such as 25.0.5.1 is not
+# read as 25.0.5.
+dep_claim_tail_ok() {
+  local tail="$1" c next
+  [ -z "$tail" ] && return 0
+  c="${tail:0:1}"
+  case "$c" in
+    [0-9A-Za-z_+-]) return 1 ;;
+    .)
+      next="${tail:1:1}"
+      if [[ "$next" =~ ^[0-9]$ ]]; then
+        return 1
+      fi
+      return 0
+      ;;
+    *) return 0 ;;
+  esac
+}
+
 shopt -s nocasematch
 for doc in "${current_docs[@]}"; do
   [ -f "$ROOT/$doc" ] || continue
@@ -768,22 +790,25 @@ for doc in "${current_docs[@]}"; do
   while IFS= read -r line || [ -n "$line" ]; do
     ln=$((ln + 1))
     rest="$line"
-    fwd_re='(eru-core|eru-runtime|brotli4j|caffeine|munit)([^0-9]{0,40})([0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?)'
+    fwd_re='(^|[^A-Za-z0-9_-])(eru-core|eru-runtime|brotli4j|caffeine|munit)(@|[[:space:]]+(version[[:space:]]+)?)([0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9]+(\.[A-Za-z0-9]+)*)?)'
     while [[ "$rest" =~ $fwd_re ]]; do
-      dep="${BASH_REMATCH[1],,}"
-      ver="${BASH_REMATCH[3]}"
-      expected="$(expected_dep_version "$dep")"
-      if [ -n "$expected" ] && [ "$ver" != "$expected" ]; then
-        fail "$doc:$ln" "claimed $dep version '$ver' disagrees with build version '$expected'"
-      fi
+      dep="${BASH_REMATCH[2],,}"
+      ver="${BASH_REMATCH[5]}"
       whole="${BASH_REMATCH[0]}"
-      rest="${rest#*"$whole"}"
+      tail="${rest#*"$whole"}"
+      if dep_claim_tail_ok "$tail"; then
+        expected="$(expected_dep_version "$dep")"
+        if [ -n "$expected" ] && [ "$ver" != "$expected" ]; then
+          fail "$doc:$ln" "claimed $dep version '$ver' disagrees with build version '$expected'"
+        fi
+      fi
+      rest="$tail"
     done
     rest="$line"
-    rev_re='([0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.-]+)?)([^A-Za-z0-9]{1,12})(eru-core|eru-runtime|brotli4j|caffeine|munit)'
+    rev_re='(^|[^0-9A-Za-z.+-])([0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9]+(\.[A-Za-z0-9]+)*)?)(@|[[:space:]]+)(eru-core|eru-runtime|brotli4j|caffeine|munit)'
     while [[ "$rest" =~ $rev_re ]]; do
-      ver="${BASH_REMATCH[1]}"
-      dep="${BASH_REMATCH[4],,}"
+      ver="${BASH_REMATCH[2]}"
+      dep="${BASH_REMATCH[6],,}"
       expected="$(expected_dep_version "$dep")"
       if [ -n "$expected" ] && [ "$ver" != "$expected" ]; then
         fail "$doc:$ln" "claimed $dep version '$ver' disagrees with build version '$expected'"
