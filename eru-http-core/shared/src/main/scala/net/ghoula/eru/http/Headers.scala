@@ -113,8 +113,8 @@ final case class Headers(private val underlying: TreeMap[CIString, List[HeaderVa
     *   list of (name, value) pairs for all headers
     */
   def toList: List[(String, String)] =
-    underlying.flatMap { case (name, values) =>
-      values.map(v => (name.original, v.value))
+    underlying.iterator.flatMap { case (name, values) =>
+      values.iterator.map(v => (name.original, v.value))
     }.toList
 
   /** Iterates all header name-value pairs without allocating an intermediate collection.

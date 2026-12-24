@@ -5,7 +5,7 @@ import munit.FunSuite
 import java.io.{DataInputStream, EOFException, OutputStream}
 import java.net.Socket
 import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets.UTF_8
+import java.nio.charset.StandardCharsets.{ISO_8859_1, US_ASCII, UTF_8}
 import java.nio.file.Files
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -341,6 +341,93 @@ class H2ResponseHeadersSpec extends FunSuite {
     assertEquals(calls.get(), 1, "handler must run exactly once")
   }
 
+  test("HTTP/2 response preserves duplicate allowed header values in order") {
+    val body = "duplicate body"
+    val responseHeaders = headersFrom(
+      List(
+        "Set-Cookie" -> "a=1",
+        "Set-Cookie" -> "b=2",
+        "X-Dup" -> "first",
+        "X-Dup" -> "second",
+        "content-type" -> "text/plain",
+        "content-length" -> body.getBytes(UTF_8).length.toString
+      )
+    )
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, responseHeaders, Body.text(body)))
+
+    val resp = performGet(handler)
+
+    assertEquals(resp.status, Some(200), s"expected 200; frames: ${describe(resp.frames)}")
+    assertEquals(resp.bodyText, body, s"unexpected body; frames: ${describe(resp.frames)}")
+    assertEquals(resp.headerValues("set-cookie"), List("a=1", "b=2"), s"unexpected headers: ${resp.decodedHeaders}")
+    assertEquals(resp.headerValues("x-dup"), List("first", "second"), s"unexpected headers: ${resp.decodedHeaders}")
+    assertEquals(
+      resp.regularHeaders,
+      List(
+        ("content-length", body.getBytes(UTF_8).length.toString),
+        ("content-type", "text/plain"),
+        ("set-cookie", "a=1"),
+        ("set-cookie", "b=2"),
+        ("x-dup", "first"),
+        ("x-dup", "second")
+      ),
+      s"unexpected regular headers: ${resp.decodedHeaders}"
+    )
+  }
+
+  test("HTTP/2 response filter observes every duplicate Connection and te value") {
+    val body = "filtered duplicate body"
+    val responseHeaders = headersFrom(
+      List(
+        "Connection" -> "X-Hop",
+        "Connection" -> "close",
+        "X-Hop" -> "secret",
+        "Keep-Alive" -> "timeout=5",
+        "te" -> "trailers",
+        "te" -> "gzip",
+        "X-Allowed" -> "yes-1",
+        "X-Allowed" -> "yes-2",
+        "content-type" -> "text/plain",
+        "content-length" -> body.getBytes(UTF_8).length.toString
+      )
+    )
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, responseHeaders, Body.text(body)))
+
+    val resp = performGet(handler)
+
+    assertEquals(resp.status, Some(200), s"expected 200; frames: ${describe(resp.frames)}")
+    assertEquals(resp.bodyText, body, s"unexpected body; frames: ${describe(resp.frames)}")
+    val forbiddenOrNominated = resp.regularHeaders.filter { case (name, _) =>
+      val lower = name.toLowerCase(java.util.Locale.ROOT)
+      forbiddenNames.contains(lower) || lower == "x-hop"
+    }
+    assert(forbiddenOrNominated.isEmpty, s"forbidden or nominated headers survived: $forbiddenOrNominated")
+    assertEquals(resp.headerValues("te"), List("trailers"), s"unexpected te headers: ${resp.decodedHeaders}")
+    assertEquals(
+      resp.regularHeaders,
+      List(
+        ("content-length", body.getBytes(UTF_8).length.toString),
+        ("content-type", "text/plain"),
+        ("te", "trailers"),
+        ("x-allowed", "yes-1"),
+        ("x-allowed", "yes-2")
+      ),
+      s"unexpected regular headers: ${resp.decodedHeaders}"
+    )
+  }
+
+  private def rawHttp1Get(address: ServerAddress): String = {
+    val socket = new Socket(address.host, address.port)
+    try {
+      socket.setSoTimeout(5000)
+      val out = socket.getOutputStream
+      val request = s"GET / HTTP/1.1\r\nHost: ${address.host}:${address.port}\r\nConnection: close\r\n\r\n"
+      out.write(request.getBytes(US_ASCII))
+      out.flush()
+      new String(socket.getInputStream.readAllBytes(), ISO_8859_1)
+    } finally Try(socket.close()): Unit
+  }
+
   test("HTTP/1.1 response keeps Connection and handler headers") {
     val body = "http1 body"
     val responseHeaders = headersFrom(
@@ -372,6 +459,49 @@ class H2ResponseHeadersSpec extends FunSuite {
             assertEquals(response.body, body)
           }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
         } yield ()
+      }
+      .assertSuccess
+  }
+
+  test("HTTP/1.1 response emits duplicate header lines in order") {
+    val body = "http1 duplicate body"
+    val responseHeaders = headersFrom(
+      List(
+        "Set-Cookie" -> "a=1",
+        "Set-Cookie" -> "b=2",
+        "X-Dup" -> "first",
+        "X-Dup" -> "second",
+        "content-type" -> "text/plain"
+      )
+    )
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, responseHeaders, Body.text(body)))
+
+    HttpServer
+      .scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
+        server.start.flatMap { address =>
+          Eru.effect {
+            val raw = rawHttp1Get(address)
+            val markerIndex = raw.indexOf("\r\n\r\n")
+            assert(markerIndex >= 0, s"missing header terminator in response: $raw")
+            val lines = raw.substring(0, markerIndex).split("\r\n", -1).toList
+            val rawBody = raw.substring(markerIndex + 4)
+
+            assertEquals(lines.head, "HTTP/1.1 200 OK")
+            assertEquals(
+              lines.filter(_.regionMatches(true, 0, "set-cookie:", 0, "set-cookie:".length)),
+              List("Set-Cookie: a=1", "Set-Cookie: b=2")
+            )
+            assertEquals(
+              lines.filter(_.regionMatches(true, 0, "x-dup:", 0, "x-dup:".length)),
+              List("X-Dup: first", "X-Dup: second")
+            )
+            assertEquals(
+              lines.find(_.regionMatches(true, 0, "content-length:", 0, "content-length:".length)),
+              Some(s"Content-Length: ${body.getBytes(UTF_8).length}")
+            )
+            assertEquals(rawBody, body)
+          }.mapError(e => HttpError.NetworkError(s"test: ${e.getMessage}", Some(e)))
+        }
       }
       .assertSuccess
   }

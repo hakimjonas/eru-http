@@ -129,6 +129,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Headers.toList` duplicate values** — `Headers.toList` now emits every stored value for a
+  duplicate field name, in insertion order, with distinct field names in the underlying
+  case-insensitive `TreeMap` order and the original stored field-name casing. Previously the
+  intermediate `TreeMap.flatMap` rebuilt a map keyed by field name, so duplicate values collapsed
+  to the last one. HTTP/1.1 writers already used `Headers.foreach` and are unchanged; HTTP/2 server
+  responses preserve duplicate allowed headers (such as multiple `Set-Cookie` fields) on the wire,
+  the response-header filter sees every duplicate `Connection` and `te` value, HTTP/2 client
+  requests send duplicate request fields in order, and `Headers.toString` renders every duplicate
+  value.
 - **HTTP/2 response headers** — `H2ServerConnection.sendResponse` filters connection-specific
   response headers before HPACK encoding per RFC 9113 Section 8.2.2. It removes `connection`,
   `keep-alive`, `proxy-connection`, `transfer-encoding`, and `upgrade`, every field named by a
