@@ -25,13 +25,6 @@ Without `HOSTILE=true`, tests that call `requireHostileMode()` are skipped
 (MUnit reports "Skipped", not "Passed"). This keeps the signal honest: a green
 run of `sbt testAll` does not imply hostile-suite coverage.
 
-One test is an exception to that rule: the `Eru.forever` mechanism test in
-`AcceptorResilienceSpec` has no `requireHostileMode()` call and runs in normal
-`testAll`; only the spec's vanish-burst test is gated. The mechanism test
-exercises `Eru.forever` with no hostile workload and passes normally. Gating that
-test is deferred as D-11 (owner: Maintainer; trigger: next hostile test-gating
-cleanup).
-
 `HOSTILE_TESTING` is read from the forked test JVM's environment by
 `HostileTestBase`; `build.sbt` forwards `HOSTILE` through `Test / envVars` and
 forwards `-Dhostile` through `Test / javaOptions`. `HostileTestBase` also accepts
@@ -60,7 +53,7 @@ eru-http-core/jvm/src/test/scala/net/ghoula/eru/http/h2/
   RawH2Server.scala                  — raw TLS HTTP/2 server helper for the two specs above
 
 eru-http-server/src/test/scala/net/ghoula/eru/http/server/hostile/
-  AcceptorResilienceSpec.scala           — acceptor survival (one mechanism test is ungated)
+  AcceptorResilienceSpec.scala           — `Eru.forever` mechanism test and vanish-burst survival pin
   BodyReadTimeoutSpec.scala              — per-read body deadline
   ChunkedTrailerSpec.scala               — chunked trailer section and pipeline alignment
   ClientAddressSpec.scala                — resolved client address from peer, XFF, PROXY v2
@@ -110,8 +103,7 @@ extend `HostileTestBase` and call `requireHostileMode()` in every test.
 ## Hostile coverage
 
 Every spec below is hostile-gated: its tests call `requireHostileMode()` and are
-skipped unless `HOSTILE=true` or `-Dhostile=true`. `AcceptorResilienceSpec` has
-one ungated mechanism test as noted under "Running".
+skipped unless `HOSTILE=true` or `-Dhostile=true`.
 
 ### Core hostile specs
 
@@ -129,7 +121,7 @@ one ungated mechanism test as noted under "Running".
 
 | Spec | Notes |
 |------|-------|
-| AcceptorResilienceSpec | `Eru.forever` stops on iteration failure (ungated mechanism test); acceptor survives a burst of peers that vanish before socket setup (gated survival pin). |
+| AcceptorResilienceSpec | `Eru.forever` stops on iteration failure (mechanism test); acceptor survives a burst of peers that vanish before socket setup (survival pin). Both tests are hostile-gated. |
 | BodyReadTimeoutSpec | Chunked body stalled mid-body is cut by `bodyReadTimeout`; a body trickling faster than the timeout is served normally. |
 | ChunkedTrailerSpec | Trailer field consumed with pipelined request aligned; multiple trailers; no trailers; forbidden trailer and malformed chunk size reach the client as 400. |
 | ClientAddressSpec | `Request.clientAddress` for direct peer, trusted XFF leftmost untrusted, all-trusted fallback, untrusted XFF ignored, and PROXY v2 preamble source. |
@@ -262,5 +254,5 @@ The hostile suite runs in CI and in the release test job:
   `HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull"` and
   `HOSTILE=true sbt "server/Test/testFull"`.
 
-Local runs use `HOSTILE=true sbt testAll`; without `HOSTILE=true` the gated
-tests are skipped except the ungated `AcceptorResilienceSpec` mechanism test.
+Local runs use `HOSTILE=true sbt testAll`; without `HOSTILE=true` the hostile-gated
+tests are skipped.

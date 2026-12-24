@@ -68,6 +68,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Test determinism** — `WatchdogSpec` deletes its temporary notify socket path directly and
+  asserts the socket and temporary directory are gone before returning, replacing a NUL-less FFM
+  `unlink` whose result was discarded. `AcceptorResilienceSpec` gates its `Eru.forever` mechanism
+  test with `requireHostileMode()`, so every hostile spec test is skipped under normal `sbt testAll`;
+  both tests still run under `HOSTILE=true`.
 - **Streaming body error contract** — parser-produced chunked request and response streams surface
   typed `HttpError` values through `ChunkStream.pull` (`PayloadTooLarge`, `TimeoutError`,
   `InvalidRequest`, `NetworkError`), with earlier chunks delivered and clean end reported as `None`.

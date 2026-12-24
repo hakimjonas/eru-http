@@ -327,7 +327,7 @@ the remaining deliberate design decisions.
 HOSTILE=true sbt testAll
 ```
 
-Gated behind `HOSTILE=true` so it doesn't slow the default dev loop. `testAll` forces the run; a plain `test` skips suites whose cached results are fresh. One `AcceptorResilienceSpec` mechanism test is ungated and runs in normal `testAll` (D-11); see `HOSTILE_TESTING.md`.
+Gated behind `HOSTILE=true` so it doesn't slow the default dev loop. `testAll` forces the run; a plain `test` skips suites whose cached results are fresh. All hostile specs call `requireHostileMode()` and are skipped under normal `testAll`; see `HOSTILE_TESTING.md`.
 All scenarios are expected to pass on HEAD; any failure is either a
 regression or a tightened invariant that requires spec updates.
 
