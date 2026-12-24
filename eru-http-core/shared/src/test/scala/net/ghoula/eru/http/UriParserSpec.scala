@@ -350,4 +350,108 @@ class UriParserSpec extends FunSuite {
     val dns = Uri.parse("http://example.com/").assertSuccess
     assertEquals(dns.host, Some("example.com"))
   }
+
+  // Parity tests pin both entry points to the shared parser. If either path ignores the shared
+  // result or changes error text, the equality assertions below fail.
+  test("Uri.parseEither - matches parse for valid URIs") {
+    val inputs = List(
+      "http://example.com/path",
+      "https://example.com:8443/path",
+      "https://api.example.com/users?page=1&limit=10",
+      "https://example.com/docs#section-1",
+      "https://user:pass@example.com/path",
+      "/relative/path",
+      "http://[::1]/",
+      "http://[::1]:8080/",
+      "http://user:pass@[::1]:8080/path",
+      "http://127.0.0.1:8080/",
+      "http://example.com:65535/path"
+    )
+
+    inputs.foreach { input =>
+      Uri.parseEither(input) match {
+        case Right(pureUri) =>
+          assertEquals(pureUri, Uri.parse(input).assertSuccess)
+        case Left(error) =>
+          fail(s"Expected success for '$input' but got ${error.message}")
+      }
+    }
+  }
+
+  test("Uri.parseEither - matches parse for invalid URIs") {
+    val cases = List(
+      "" -> "URI cannot be empty",
+      "http://example.com:99999/path" -> "Invalid port: 99999 (must be 1-65535)",
+      "http://example.com:0/path" -> "Invalid port: 0 (must be 1-65535)",
+      "http://example.com:-1/path" -> "Invalid port: -1 (must be 1-65535)",
+      "http://example.com:abc/path" -> "Invalid port: abc (not a number)",
+      "http://example.com:65536/" -> "Invalid port: 65536 (must be 1-65535)",
+      "http://[::1/" -> "Unclosed IPv6 literal bracket",
+      "http://[:::]/" -> "Invalid IPv6 literal: [:::]",
+      "http://[::1]junk/" -> "Unexpected characters after IPv6 literal: junk",
+      "http://::1/" -> "IPv6 literals must be bracketed",
+      "http://" -> "Authority cannot be empty"
+    )
+
+    cases.foreach { case (input, expectedReason) =>
+      Uri.parseEither(input) match {
+        case Left(error) =>
+          assertEquals(error, Uri.parse(input).assertFailure)
+          assertEquals(error.value, input)
+          assertEquals(error.reason, expectedReason)
+          assertEquals(error.rfc, "RFC 3986")
+        case Right(uri) =>
+          fail(s"Expected failure for '$input' but got ${uri.value}")
+      }
+    }
+  }
+
+  test("Uri.parseEither - pure synchronous result needs no runtime or effect execution") {
+    val valid = Uri.parseEither("https://example.com:8443/path?q=1#frag")
+    val invalid = Uri.parseEither("http://example.com:0/path")
+
+    valid match {
+      case Right(uri) =>
+        assertEquals(uri.scheme, Some("https"))
+        assertEquals(uri.host, Some("example.com"))
+        assertEquals(uri.port.map(_.value), Some(8443))
+        assertEquals(uri.path, "/path")
+        assertEquals(uri.query, Some("q=1"))
+        assertEquals(uri.fragment, Some("frag"))
+      case Left(error) =>
+        fail(s"Unexpected failure: ${error.message}")
+    }
+
+    invalid match {
+      case Left(error) =>
+        assertEquals(error, Uri.InvalidUri("http://example.com:0/path", "Invalid port: 0 (must be 1-65535)"))
+      case Right(uri) =>
+        fail(s"Unexpected success: ${uri.value}")
+    }
+  }
+
+  test("Uri.parseEither - boundary values and empty query/fragment match parse") {
+    val validInputs = List(
+      "http://example.com:65535/path",
+      "https://example.com:1/path"
+    )
+    validInputs.foreach { input =>
+      Uri.parseEither(input) match {
+        case Right(pureUri) =>
+          assertEquals(pureUri, Uri.parse(input).assertSuccess)
+        case Left(error) =>
+          fail(s"Expected success for '$input' but got ${error.message}")
+      }
+    }
+
+    val emptyQueryFragment = "http://example.com/?#"
+    Uri.parseEither(emptyQueryFragment) match {
+      case Right(pureUri) =>
+        assertEquals(pureUri.query, Some(""))
+        assertEquals(pureUri.fragment, Some(""))
+        assertEquals(pureUri, Uri.parse(emptyQueryFragment).assertSuccess)
+      case Left(error) =>
+        fail(s"Unexpected failure: ${error.message}")
+    }
+  }
 }

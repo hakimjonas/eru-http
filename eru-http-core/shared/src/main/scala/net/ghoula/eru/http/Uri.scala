@@ -73,19 +73,24 @@ object Uri {
     fragment: Option[String] = None
   ): Uri = Components(scheme, authority, path, query, fragment)
 
-  /** Parses a URI string per RFC 3986.
+  /** Parses a URI string into an `Either` synchronously without constructing or running an `Eru`.
     *
-    * URI = scheme ":" hier-part [ "?" query ] [ "#" fragment ] hier-part = "//" authority
-    * path-abempty / path-absolute / path-rootless / path-empty
+    * This is the pure validation entry point for URI strings. It runs the same parser and
+    * validation scope as [[parse]] and returns the same [[Uri]] values and [[InvalidUri]] errors,
+    * including the same messages and RFC tags. The validation scope matches [[parse]]: scheme,
+    * authority, IPv6 literal brackets, port range, and path/query/fragment extraction, with no
+    * additional character or percent-encoding checks.
+    *
+    * Parser validation failures become `Left`. Exceptions are not caught, so defects propagate.
     *
     * @param uri
     *   the URI string to parse
     * @return
     *   a parsed URI or an InvalidUri error
     */
-  def parse(uri: String): Eru[InvalidUri, Uri] = {
+  def parseEither(uri: String): Either[InvalidUri, Uri] = {
     if uri.isEmpty then {
-      Eru.fail(InvalidUri(uri, "URI cannot be empty"))
+      Left(InvalidUri(uri, "URI cannot be empty"))
     } else {
       val len = uri.length
       var pos = 0
@@ -100,7 +105,7 @@ object Uri {
         }
       }
 
-      val authorityEru: Eru[InvalidUri, (Option[Authority], Int)] =
+      val authorityResult: Either[InvalidUri, (Option[Authority], Int)] =
         if pos < len - 1 && uri.charAt(pos) == '/' && uri.charAt(pos + 1) == '/' then {
           val authorityStart = pos + 2
           var authorityEnd = authorityStart
@@ -111,43 +116,51 @@ object Uri {
             authorityEnd += 1
           }
           val authorityStr = uri.substring(authorityStart, authorityEnd)
-          parseAuthority(authorityStr, uri) match {
-            case Right(auth) => Eru.succeed((Some(auth), authorityEnd))
-            case Left(err) => Eru.fail(err)
-          }
+          parseAuthority(authorityStr, uri).map(auth => (Some(auth), authorityEnd))
         } else {
-          Eru.succeed((None, pos))
+          Right((None, pos))
         }
 
-      authorityEru.flatMap { case (authorityOpt, afterAuthority) =>
-        Eru.effect {
-          var p = afterAuthority
+      authorityResult.map { case (authorityOpt, afterAuthority) =>
+        var p = afterAuthority
 
-          val pathStart = p
-          while p < len && uri.charAt(p) != '?' && uri.charAt(p) != '#' do { p += 1 }
-          val path = if p > pathStart then uri.substring(pathStart, p) else ""
+        val pathStart = p
+        while p < len && uri.charAt(p) != '?' && uri.charAt(p) != '#' do { p += 1 }
+        val path = if p > pathStart then uri.substring(pathStart, p) else ""
 
-          var queryOpt: Option[String] = None
-          if p < len && uri.charAt(p) == '?' then {
-            p += 1
-            val queryStart = p
-            while p < len && uri.charAt(p) != '#' do { p += 1 }
-            queryOpt = Some(uri.substring(queryStart, p))
-          }
-
-          var fragmentOpt: Option[String] = None
-          if p < len && uri.charAt(p) == '#' then {
-            p += 1
-            fragmentOpt = Some(uri.substring(p))
-          }
-
-          Components(schemeOpt, authorityOpt, path, queryOpt, fragmentOpt)
-        }.mapError { e =>
-          InvalidUri(uri, Option(e.getMessage).getOrElse("Invalid URI"))
+        var queryOpt: Option[String] = None
+        if p < len && uri.charAt(p) == '?' then {
+          p += 1
+          val queryStart = p
+          while p < len && uri.charAt(p) != '#' do { p += 1 }
+          queryOpt = Some(uri.substring(queryStart, p))
         }
+
+        var fragmentOpt: Option[String] = None
+        if p < len && uri.charAt(p) == '#' then {
+          p += 1
+          fragmentOpt = Some(uri.substring(p))
+        }
+
+        Components(schemeOpt, authorityOpt, path, queryOpt, fragmentOpt)
       }
     }
   }
+
+  /** Parses a URI string per RFC 3986.
+    *
+    * URI = scheme ":" hier-part [ "?" query ] [ "#" fragment ] hier-part = "//" authority
+    * path-abempty / path-absolute / path-rootless / path-empty
+    *
+    * Delegates to [[parseEither]] through `Eru.fromEither`, so both entry points share one parser
+    * and the same validation scope, values, and errors.
+    *
+    * @param uri
+    *   the URI string to parse
+    * @return
+    *   a parsed URI or an InvalidUri error
+    */
+  def parse(uri: String): Eru[InvalidUri, Uri] = Eru.fromEither(parseEither(uri))
 
   /** Validates a scheme per RFC 3986. scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
     */
@@ -157,7 +170,7 @@ object Uri {
 
   /** Parses authority component. authority = [ userinfo "@" ] host [ ":" port ]
     *
-    * Returns Either for pure error handling within the Eru.effect block.
+    * Returns Either for pure error handling shared by the pure parser.
     */
   private def parseAuthority(authority: String, originalUri: String): Either[InvalidUri, Authority] = {
     if authority.isEmpty then {
