@@ -23,6 +23,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Check documentation consistency
+        run: |
+          ./scripts/check-docs-consistency.sh
+          ./scripts/test-check-docs-consistency.sh
+        timeout-minutes: 2
+
       - uses: hakimjonas/.github/.github/actions/scala-setup@59207cd94304ddcad0e5f75fe247baa881a9ce71
         with:
           java-version: '25.0.5'

@@ -7,6 +7,8 @@ eru-http is developed by Hakim Jonas Ghoula and licensed under the GNU Lesser Ge
 The build uses sbt 2.1.4, Scala @SCALA_VERSION@, and JDK 25.
 
 - `sbt check` — scalafix and scalafmt checks
+- `./scripts/check-docs-consistency.sh` — check docs against the hostile test inventory, security citations, toolchain pins, relative links, and generated root copies
+- `./scripts/test-check-docs-consistency.sh` — run the checker's fixture self-test
 - `sbt fmt` — apply formatting
 - `sbt testAll` — run every test suite (sbt 2 caches test runs; `testAll` forces them)
 - `sbt docs` — compile and run the documentation samples in `docs-src/` with mdoc, then copy the generated files to the repository root
