@@ -67,6 +67,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 streaming responses** — a handler response with `Body.Stream` (including `Response.sse`
+  and `Response.withSSE`) fails closed with `500 Internal Server Error`,
+  `Content-Type: text/plain; charset=utf-8`, a matching `Content-Length`, and body
+  `Internal Server Error`; stream chunks are not pulled and no DATA is emitted. HTTP/1.1 streaming
+  responses are unchanged.
 - **HTTP/2 request bodies** — the server enforces `HttpServerConfig.maxRequestSize` while
   accumulating DATA frames and rejects a declared `Content-Length` above the cap before buffering.
   Oversized streams are reset with `RST_STREAM(ENHANCE_YOUR_CALM)` without invoking the handler.
