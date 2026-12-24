@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Uri.parseEither(String): Either[Uri.InvalidUri, Uri]` — pure synchronous URI validation entry
+  point. `Uri.parse(String)` delegates to it through `Eru.fromEither`, so both entry points share one
+  parser and return the same `Uri` values, `Uri.InvalidUri` errors, messages, RFC tags, and
+  validation scope, including the existing limits on path/query/fragment characters and
+  percent-encoding. `parseEither` needs no `Eru` runtime or effect execution and catches no defects.
 - `HttpClient.withStreamingResponse[A, B](Request[A])(Response[Body] => Eru[HttpError, B])` — scoped,
   headers-first streaming response API. The trait default delegates to `send` and materializes
   `Body.Binary` for source compatibility; `NativeHttpClient` overrides it for HTTP/1.1. Chunked
