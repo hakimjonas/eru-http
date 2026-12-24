@@ -508,9 +508,11 @@ private[server] final class NativeHttpServer(
     * :path/:authority) are malformed requests per RFC 9113 Section 8.1.1 and answer 400 on the
     * stream, as do validation failures; neither tears the connection.
     *
-    * Streaming bodies are not implemented over HTTP/2 (a Body.Stream maps to no DATA bytes).
-    * Response body bytes are read from `unsafeArray` — zero-copy, since `sendResponse` only reads
-    * the array when serializing DATA frames.
+    * Streaming responses are not implemented over HTTP/2: a response with `Body.Stream` (including
+    * `Response.sse` and `Response.withSSE`) fails closed with a 500 Internal Server Error, and its
+    * chunks are never pulled, until HTTP/2 DATA streaming is implemented. Response body bytes are
+    * read from `unsafeArray` — zero-copy, since `sendResponse` only reads the array when
+    * serializing DATA frames.
     */
   private def handleHttp2Connection(channel: SSLSocketChannel, rawSocket: SocketChannel): Eru[HttpError, Unit] = {
     val connection = H2ServerConnection
@@ -588,17 +590,29 @@ private[server] final class NativeHttpServer(
       }
 
       responseEffect.flatMap { response =>
-        val statusCode = response.status.value
-        val responseHeaders = response.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
-
-        val bodyBytes = response.body match {
-          case Body.Empty => None
-          case t: Body.Text => Some(t.bytes.unsafeArray)
-          case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
-          case Body.Stream(_, _, _) => None
+        val resolvedEffect = response.body match {
+          case Body.Stream(_, _, _) =>
+            errorToResponse(
+              HttpError.InvalidResponse(
+                InvalidResponse("Streaming responses are not supported over HTTP/2", "RFC 9113")
+              )
+            )
+          case _ => Eru.succeed(response)
         }
 
-        h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
+        resolvedEffect.flatMap { resolved =>
+          val statusCode = resolved.status.value
+          val responseHeaders = resolved.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
+
+          val bodyBytes = resolved.body match {
+            case Body.Empty => None
+            case t: Body.Text => Some(t.bytes.unsafeArray)
+            case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
+            case Body.Stream(_, _, _) => None
+          }
+
+          h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
+        }
       }
     }
 

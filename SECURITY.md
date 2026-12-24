@@ -225,6 +225,9 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 
 ## Documented gaps
 
+- HTTP/2 streaming responses (`Body.Stream`, including `Response.sse` and `Response.withSSE`) are
+  rejected with `500 Internal Server Error` until HTTP/2 DATA streaming is implemented. HTTP/1.1
+  streaming responses are unchanged.
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
 - A trusted response interceptor can install a `Body.Stream`; it is bounded by
