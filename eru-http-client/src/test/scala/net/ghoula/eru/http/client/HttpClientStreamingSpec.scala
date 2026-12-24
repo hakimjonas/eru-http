@@ -32,6 +32,7 @@ private[client] final class RawExchange(private val socket: Socket) {
   private val input = socket.getInputStream
   private val output: OutputStream = socket.getOutputStream
   private var closeAfterResponse: Boolean = false
+  private var peerClosed: Boolean = false
 
   def setCloseAfterResponse(value: Boolean): Unit = closeAfterResponse = value
   def shouldCloseAfterResponse: Boolean = closeAfterResponse
@@ -84,46 +85,80 @@ private[client] final class RawExchange(private val socket: Socket) {
   def write(text: String): Unit = writeBytes(text.getBytes(StandardCharsets.ISO_8859_1))
 
   def writeBytes(bytes: Array[Byte]): Unit = {
-    output.write(bytes)
-    output.flush()
+    if !peerClosed then {
+      try {
+        output.write(bytes)
+        output.flush()
+      } catch {
+        case error: IOException if RawExchange.isPeerCloseWrite(error) =>
+          peerClosed = true
+      }
+    }
   }
 
   def writeChunk(text: String): Unit = writeChunkBytes(text.getBytes(StandardCharsets.UTF_8))
 
   def writeChunkBytes(bytes: Array[Byte]): Unit = {
-    output.write(s"${Integer.toHexString(bytes.length)}\r\n".getBytes(StandardCharsets.ISO_8859_1))
-    output.write(bytes)
-    output.write("\r\n".getBytes(StandardCharsets.ISO_8859_1))
-    output.flush()
+    if !peerClosed then {
+      val prefix = s"${Integer.toHexString(bytes.length)}\r\n".getBytes(StandardCharsets.ISO_8859_1)
+      val suffix = "\r\n".getBytes(StandardCharsets.ISO_8859_1)
+      val frame = new Array[Byte](prefix.length + bytes.length + suffix.length)
+      System.arraycopy(prefix, 0, frame, 0, prefix.length)
+      System.arraycopy(bytes, 0, frame, prefix.length, bytes.length)
+      System.arraycopy(suffix, 0, frame, prefix.length + bytes.length, suffix.length)
+      writeBytes(frame)
+    }
   }
 
   def finishChunks(): Unit = write("0\r\n\r\n")
 
   def awaitClientClose(timeoutMillis: Int): Boolean = {
-    val previousTimeout = socket.getSoTimeout
-    socket.setSoTimeout(timeoutMillis)
-    try {
-      val buffer = new Array[Byte](64)
-      var closed = false
-      var done = false
-      while !done do {
-        val read =
-          try input.read(buffer)
-          catch {
-            case _: SocketTimeoutException => -2
-            case _: IOException => -1
+    if peerClosed then true
+    else {
+      val previousTimeout = socket.getSoTimeout
+      socket.setSoTimeout(timeoutMillis)
+      try {
+        val buffer = new Array[Byte](64)
+        var closed = false
+        var done = false
+        while !done do {
+          val read =
+            try input.read(buffer)
+            catch {
+              case _: SocketTimeoutException => -2
+              case _: IOException => -1
+            }
+          if read == -1 then {
+            closed = true
+            done = true
+          } else if read < 0 then {
+            done = true
           }
-        if read == -1 then {
-          closed = true
-          done = true
-        } else if read < 0 then {
-          done = true
         }
+        closed
+      } finally {
+        try socket.setSoTimeout(previousTimeout)
+        catch { case _: Throwable => () }
       }
-      closed
-    } finally {
-      try socket.setSoTimeout(previousTimeout)
-      catch { case _: Throwable => () }
+    }
+  }
+}
+
+private[client] object RawExchange {
+  def isPeerCloseWrite(error: IOException): Boolean = {
+    def messageOf(throwable: Throwable): String =
+      Option(throwable.getMessage).getOrElse("").toLowerCase(Locale.ROOT)
+    def matches(message: String): Boolean =
+      message.contains("broken pipe") ||
+        message.contains("connection reset") ||
+        message.contains("connection aborted") ||
+        message.contains("socket closed") ||
+        message.contains("closed by interrupt") ||
+        message.contains("forcibly closed")
+    error match {
+      case _: SocketException => matches(messageOf(error))
+      case _: IOException =>
+        matches(messageOf(error)) || Option(error.getCause).exists(cause => matches(messageOf(cause)))
     }
   }
 }
@@ -188,6 +223,7 @@ private[client] final class RawServer(handler: (RawRequest, RawExchange) => Unit
         }
       }
     } catch {
+      case error: IOException if RawExchange.isPeerCloseWrite(error) => ()
       case error: Throwable if running && !socket.isClosed => serverErrors.add(error): Unit
       case _: Throwable => ()
     } finally {
