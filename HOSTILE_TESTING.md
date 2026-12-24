@@ -183,8 +183,8 @@ also appear in the hostile coverage tables above.
 | ServerSentEventStreamSpec | core shared `net.ghoula.eru.http` | Always-run | Incremental `parseChunks`: split frames and UTF-8, charsets, line endings, failure mapping, early stop, agreement with `parse`/`parseStream`. |
 | HttpClientStreamingSpec | client `net.ghoula.eru.http.client` | Always-run | Scoped streaming responses: headers-first chunked delivery, redirects including 303 POST, interceptors, caps and decompression, timeouts, cleanup, HTTP/2 ALPN rejection. |
 | SSLSocketChannelReadSpec | core `net.ghoula.eru.http` | Always-run | Coalesced final data and close-notify, separated records, clean close-notify EOF, partial-record EOF. |
-| H2ServerConnectionSpec | core `h2` | Always-run | Preface, frame bounds, header-list cap, response header filtering, GOAWAY, SETTINGS overflow. |
-| H2IntegrationSpec | client `client` | Always-run | HTTP/2 GET/POST, empty bodies, multiple requests, compressed response, response cap. |
+| H2ServerConnectionSpec | core `h2` | Always-run | Preface, frame bounds, header-list cap, response header filtering, split response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB, GOAWAY, SETTINGS overflow. |
+| H2IntegrationSpec | client `client` | Always-run | HTTP/2 GET/POST, empty bodies, multiple requests, compressed response, response cap, split request and response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB. |
 | H2ValidationSpec | examples `net.ghoula.eru.http` | Always-run | HTTP/2 wire validation: QUERY Content-Type, GET body, `:path` control characters, `:scheme`. |
 | HttpClientRedirectSpec | client `client` | Always-run | 303 method becomes bodyless GET with content headers removed; GET/HEAD retention; cross-origin credentials and content headers; 307/308 replay. |
 | HttpClientSpec | client `client` | Always-run | QUERY redirects, credential stripping on cross-origin redirects, Host generation, cookie jar, decompression. |

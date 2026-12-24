@@ -358,6 +358,20 @@ final class H2ServerConnection private (
     }.mapError(e => H2Error.NetworkError(s"Failed to write frame: ${e.getMessage}", Some(e)))
   }
 
+  /** Write a frame sequence inside one effect so another fiber cannot interleave frames between
+    * HEADERS and its CONTINUATION frames (RFC 9113 Section 6.10).
+    */
+  private def writeFrames(frames: List[H2ParsedFrame]): Eru[H2Error, Unit] = {
+    Eru.effect {
+      frames.foreach { frame =>
+        val encoded = H2FrameCodec.encode(frame)
+        while encoded.hasRemaining do {
+          channel.write(encoded): Unit
+        }
+      }
+    }.mapError(e => H2Error.NetworkError(s"Failed to write frames: ${e.getMessage}", Some(e)))
+  }
+
   /** Receive a request from a client.
     *
     * Reads HEADERS frame and optional DATA frames for request body. The expected Content-Length is
@@ -929,7 +943,7 @@ final class H2ServerConnection private (
             val allHeaders = pseudoHeaders ++ filterResponseHeaders(headers)
 
             connection.peerSettings.flatMap { peerSettings =>
-              val headerBuffer = ByteBuffer.allocate(peerSettings.maxFrameSize)
+              val headerBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
 
               connection.encodeHeaders(allHeaders, headerBuffer).mapError(_.toH2Error).flatMap { _ =>
                 headerBuffer.flip()
@@ -937,10 +951,10 @@ final class H2ServerConnection private (
                 headerBuffer.get(headerBlock)
 
                 val endStream = body.isEmpty || body.exists(_.isEmpty)
-                val headersFrame =
-                  H2FrameCodec.headersFrame(streamId, headerBlock, endStream = endStream, endHeaders = true)
+                val headerFrames =
+                  H2FrameCodec.headersFrames(streamId, headerBlock, peerSettings.maxFrameSize, endStream)
 
-                writeFrame(headersFrame).flatMap { _ =>
+                writeFrames(headerFrames).flatMap { _ =>
                   stream.sendHeaders(endStream).flatMap { _ =>
                     body match {
                       case Some(data) if data.nonEmpty =>

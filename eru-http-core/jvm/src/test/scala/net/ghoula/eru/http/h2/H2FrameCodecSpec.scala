@@ -450,6 +450,71 @@ class H2FrameCodecSpec extends FunSuite {
   }
 
   // ============================================================================
+  // HEADERS / CONTINUATION Splitting Tests
+  // ============================================================================
+
+  test("headersFrames returns one HEADERS frame with END_HEADERS when block fits maxFrameSize") {
+    val block = Array.fill[Byte](H2Frame.DefaultMaxFrameSize)(0x5a.toByte)
+    val frames = H2FrameCodec.headersFrames(3, block, H2Frame.DefaultMaxFrameSize, endStream = true)
+
+    assertEquals(frames.length, 1)
+    frames.head match {
+      case headers: HeadersFrame =>
+        assertEquals(headers.streamId, 3)
+        assert(headers.isEndStream, "END_STREAM must be set when requested")
+        assert(headers.isEndHeaders, "single HEADERS frame must set END_HEADERS")
+        assertEquals(headers.header.length, H2Frame.DefaultMaxFrameSize)
+        assert(headers.headerBlock.sameElements(block), "HEADERS payload mismatch")
+      case other =>
+        fail(s"Expected single HeadersFrame, got ${other.getClass.getSimpleName}")
+    }
+  }
+
+  test("headersFrames splits a block one byte past maxFrameSize") {
+    val block = Array.fill[Byte](H2Frame.DefaultMaxFrameSize + 1)(0x41.toByte)
+    val frames = H2FrameCodec.headersFrames(1, block, H2Frame.DefaultMaxFrameSize, endStream = true)
+
+    assertEquals(frames.length, 2)
+    frames match {
+      case List(headers: HeadersFrame, cont: ContinuationFrame) =>
+        assertEquals(headers.streamId, 1)
+        assertEquals(headers.header.length, H2Frame.DefaultMaxFrameSize)
+        assert(!headers.isEndHeaders, "HEADERS must not set END_HEADERS when CONTINUATION follows")
+        assert(headers.isEndStream, "HEADERS carries END_STREAM")
+        assertEquals(cont.streamId, 1)
+        assertEquals(cont.header.length, 1)
+        assert(cont.isEndHeaders, "final CONTINUATION must set END_HEADERS")
+        assert(!cont.header.isEndStream, "CONTINUATION must not carry END_STREAM")
+        assert(
+          (headers.headerBlock ++ cont.headerBlock).sameElements(block),
+          "concatenated chunks must equal the input block"
+        )
+      case other =>
+        fail(s"Expected HEADERS and CONTINUATION, got ${other.map(_.getClass.getSimpleName)}")
+    }
+  }
+
+  test("headersFrames uses 16384-byte chunks for a 40000-byte block") {
+    val block = Array.fill[Byte](40000)(0x2d.toByte)
+    val frames = H2FrameCodec.headersFrames(5, block, 16384, endStream = true)
+
+    assertEquals(frames.length, 3)
+    assertEquals(frames.map(_.header.length), List(16384, 16384, 7232))
+    assertEquals(
+      frames.map(_.header.frameType),
+      List(H2Frame.FrameType.Headers, H2Frame.FrameType.Continuation, H2Frame.FrameType.Continuation)
+    )
+    assertEquals(frames.map(_.streamId), List(5, 5, 5))
+    assertEquals(frames.map(_.header.isEndHeaders), List(false, false, true))
+    assertEquals(frames.map(_.header.isEndStream), List(true, false, false))
+    val assembled = frames.collect {
+      case headers: HeadersFrame => headers.headerBlock
+      case cont: ContinuationFrame => cont.headerBlock
+    }.foldLeft(Array.emptyByteArray)(_ ++ _)
+    assert(assembled.sameElements(block), "concatenated chunks must equal the input block")
+  }
+
+  // ============================================================================
   // Frame Size Validation Tests
   // ============================================================================
 

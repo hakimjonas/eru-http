@@ -276,4 +276,35 @@ class H2IntegrationSpec extends FunSuite {
     assertEquals(response.version, HttpVersion.HTTP_2_0)
     assertEquals(response.body.asString(Charset.UTF8), "first,second|alpha,beta")
   }
+
+  test("HTTP/2 - large request and response header blocks split across HEADERS and CONTINUATION") {
+    val largeValue = "~" * (24 * 1024)
+
+    val handler: RequestHandler = req => {
+      val received = req.headers.getFirst("x-large-request").map(_.value)
+      val bodyText = if received.contains(largeValue) then "matched" else "mismatch"
+      Response
+        .ok(Body.text(bodyText))
+        .addHeader("x-large-response", largeValue)
+        .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Header error: $e", "RFC 9110")))
+    }
+
+    val testProgram = HttpServer.scoped(serverConfig)(handler) { server =>
+      for {
+        address <- server.start
+        uri <- parseUri(s"https://${address.host}:${address.port}/large-headers")
+        headers <- Headers.empty
+          .add("x-large-request", largeValue)
+          .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Header error: $e", "RFC 9110")))
+        request = Request.get(uri).copy(headers = headers)
+        response <- clientSend(HttpClientConfig.default.withTls(TlsConfig.insecure), request)
+      } yield response
+    }
+
+    val response = testProgram.assertSuccess
+    assertEquals(response.version, HttpVersion.HTTP_2_0)
+    assertEquals(response.status.value, 200)
+    assertEquals(response.body.asString(Charset.UTF8), "matched")
+    assertEquals(response.headers.getFirst("x-large-response").map(_.value), Some(largeValue))
+  }
 }

@@ -414,6 +414,82 @@ class H2ServerConnectionSpec extends FunSuite {
     }
   }
 
+  test("sendResponse splits a large header block across HEADERS and CONTINUATION frames") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val largeValue = "~" * (24 * 1024)
+
+    conn.connection.registerPeerStream(1).assertSuccess
+    conn.connection.getStream(1).assertSuccess.get.receiveHeaders(endStream = true).assertSuccess
+
+    val probeHeaders = List((":status", "200"), ("x-large", largeValue), ("content-type", "text/plain"))
+    val probeBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
+    val encodedLength = new HpackEncoder().encode(probeHeaders, probeBuffer).assertSuccess
+    assert(
+      encodedLength > H2Frame.DefaultMaxFrameSize && encodedLength <= H2Frame.DefaultSettings.MaxHeaderListSize,
+      s"fixture header block length $encodedLength must exceed ${H2Frame.DefaultMaxFrameSize} and stay within ${H2Frame.DefaultSettings.MaxHeaderListSize}"
+    )
+
+    val body = "ok".getBytes("UTF-8")
+    conn
+      .sendResponse(1, 200, List(("x-large", largeValue), ("content-type", "text/plain")), Some(body))
+      .assertSuccess
+
+    val frames = scala.collection.mutable.ListBuffer[H2ParsedFrame]()
+    val buffer = ByteBuffer.wrap(channel.getWrittenData)
+    while buffer.hasRemaining do {
+      frames += H2FrameCodec.parseFrame(buffer, H2Frame.DefaultMaxFrameSize).assertSuccess
+    }
+    val frameList = frames.toList
+
+    val headerFrame = frameList.headOption match {
+      case Some(headers: HeadersFrame) => headers
+      case other => fail(s"expected first frame to be HEADERS, got ${other.map(_.getClass.getSimpleName)}")
+    }
+    assertEquals(headerFrame.streamId, 1)
+    assert(!headerFrame.isEndHeaders, "HEADERS must not carry END_HEADERS when CONTINUATION follows")
+    assert(!headerFrame.isEndStream, "HEADERS must not carry END_STREAM when DATA follows")
+    assert(
+      headerFrame.header.length <= H2Frame.DefaultMaxFrameSize,
+      s"HEADERS payload ${headerFrame.header.length} exceeds maxFrameSize"
+    )
+
+    val (continuationFrames, tail) = frameList.tail.span {
+      case _: ContinuationFrame => true
+      case _ => false
+    }
+    val continuations = continuationFrames.collect { case cont: ContinuationFrame => cont }
+    assert(continuations.nonEmpty, "expected at least one CONTINUATION frame")
+    assert(continuations.forall(_.streamId == 1), "all CONTINUATION frames must target stream 1")
+    assert(continuations.forall(cont => !cont.header.isEndStream), "CONTINUATION must not carry END_STREAM")
+    assert(
+      continuations.forall(_.header.length <= H2Frame.DefaultMaxFrameSize),
+      "every CONTINUATION payload must stay within maxFrameSize"
+    )
+    assert(continuations.dropRight(1).forall(cont => !cont.isEndHeaders), "only the final frame sets END_HEADERS")
+    assert(continuations.last.isEndHeaders, "final CONTINUATION must carry END_HEADERS")
+
+    tail match {
+      case List(data: DataFrame) =>
+        assert(data.isEndStream, "DATA after the final CONTINUATION must carry END_STREAM")
+        assertEquals(new String(data.data, "UTF-8"), "ok")
+      case other =>
+        fail(s"expected a single DATA frame after the final CONTINUATION, got ${other.map(_.getClass.getSimpleName)}")
+    }
+
+    val assembled = (List(headerFrame.headerBlock) ++ continuations.map(_.headerBlock))
+      .foldLeft(Array.emptyByteArray)(_ ++ _)
+    assertEquals(assembled.length, encodedLength, "assembled header block length mismatch")
+    val decoded = new HpackDecoder()
+      .decode(ByteBuffer.wrap(assembled))
+      .assertSuccess
+      .map { case (name, value, _) => (name, value) }
+      .toMap
+    assertEquals(decoded.get(":status"), Some("200"))
+    assertEquals(decoded.get("x-large"), Some(largeValue))
+    assertEquals(decoded.get("content-type"), Some("text/plain"))
+  }
+
   // ============================================================================
   // Shutdown
   // ============================================================================

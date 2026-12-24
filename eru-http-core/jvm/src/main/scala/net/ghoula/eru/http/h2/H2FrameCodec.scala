@@ -492,6 +492,55 @@ object H2FrameCodec {
     HeadersFrame(H2FrameHeader(headerBlock.length, H2Frame.FrameType.Headers, flags, streamId), headerBlock)
   }
 
+  /** Split an encoded header block into a HEADERS frame followed by CONTINUATION frames.
+    *
+    * RFC 9113 Section 6.10 requires the frame sequence for one header block to be contiguous on the
+    * same stream: no other frame may be sent until the final frame sets END_HEADERS. Blocks up to
+    * `maxFrameSize` produce one HEADERS frame; larger blocks are split with the first
+    * `maxFrameSize` bytes in HEADERS and each remaining chunk in a CONTINUATION frame of at most
+    * `maxFrameSize` bytes. END_STREAM appears only on HEADERS and END_HEADERS only on the final
+    * frame. Callers bound the block size with the 64 KiB header-list limit before calling this
+    * method.
+    *
+    * @param streamId
+    *   stream carrying the header block
+    * @param headerBlock
+    *   HPACK-encoded header block
+    * @param maxFrameSize
+    *   peer's SETTINGS_MAX_FRAME_SIZE
+    * @param endStream
+    *   whether HEADERS should set END_STREAM
+    * @return
+    *   HEADERS followed by zero or more CONTINUATION frames
+    */
+  def headersFrames(
+    streamId: Int,
+    headerBlock: Array[Byte],
+    maxFrameSize: Int,
+    endStream: Boolean
+  ): List[H2ParsedFrame] = {
+    require(maxFrameSize > 0, s"maxFrameSize must be positive, got $maxFrameSize")
+    if headerBlock.length <= maxFrameSize then {
+      List(headersFrame(streamId, headerBlock, endStream = endStream, endHeaders = true))
+    } else {
+      val frames = scala.collection.mutable.ListBuffer.empty[H2ParsedFrame]
+      frames += headersFrame(
+        streamId,
+        java.util.Arrays.copyOfRange(headerBlock, 0, maxFrameSize),
+        endStream = endStream,
+        endHeaders = false
+      )
+      var offset = maxFrameSize
+      while offset < headerBlock.length do {
+        val end = math.min(offset + maxFrameSize, headerBlock.length)
+        val chunk = java.util.Arrays.copyOfRange(headerBlock, offset, end)
+        frames += continuationFrame(streamId, chunk, endHeaders = end == headerBlock.length)
+        offset = end
+      }
+      frames.toList
+    }
+  }
+
   /** Create a SETTINGS frame. */
   def settingsFrame(settings: List[SettingsEntry]): SettingsFrame = {
     val length = settings.length * 6

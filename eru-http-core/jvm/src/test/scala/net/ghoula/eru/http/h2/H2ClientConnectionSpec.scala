@@ -214,6 +214,75 @@ class H2ClientConnectionSpec extends FunSuite {
     }
   }
 
+  test("sendRequest splits a large header block across HEADERS and CONTINUATION frames") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val largeValue = "~" * (24 * 1024)
+    val allHeaders = List(
+      (":method", "GET"),
+      (":scheme", "https"),
+      (":authority", "localhost"),
+      (":path", "/"),
+      ("x-large", largeValue)
+    )
+
+    val probeBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
+    val encodedLength = new HpackEncoder().encode(allHeaders, probeBuffer).assertSuccess
+    assert(
+      encodedLength > H2Frame.DefaultMaxFrameSize && encodedLength <= H2Frame.DefaultSettings.MaxHeaderListSize,
+      s"fixture header block length $encodedLength must exceed ${H2Frame.DefaultMaxFrameSize} and stay within ${H2Frame.DefaultSettings.MaxHeaderListSize}"
+    )
+
+    val streamId = conn.sendRequest("GET", "/", "localhost", headers = List(("x-large", largeValue))).assertSuccess
+    assertEquals(streamId, 1)
+
+    val frames = parseFrames(channel.getWrittenData)
+    val headerFrame = frames.headOption match {
+      case Some(headers: HeadersFrame) => headers
+      case other => fail(s"expected first frame to be HEADERS, got ${other.map(_.getClass.getSimpleName)}")
+    }
+    assertEquals(headerFrame.streamId, 1)
+    assert(!headerFrame.isEndHeaders, "HEADERS must not carry END_HEADERS when CONTINUATION follows")
+    assert(headerFrame.isEndStream, "bodyless GET must carry END_STREAM on HEADERS")
+    assert(
+      headerFrame.header.length <= H2Frame.DefaultMaxFrameSize,
+      s"HEADERS payload ${headerFrame.header.length} exceeds maxFrameSize"
+    )
+
+    val continuations = frames.tail.map {
+      case cont: ContinuationFrame => cont
+      case other => fail(s"expected CONTINUATION frames after HEADERS, got ${other.getClass.getSimpleName}")
+    }
+    assert(continuations.nonEmpty, "expected at least one CONTINUATION frame")
+    assert(continuations.forall(_.streamId == 1), "all CONTINUATION frames must target stream 1")
+    assert(continuations.forall(cont => !cont.header.isEndStream), "CONTINUATION must not carry END_STREAM")
+    assert(
+      continuations.forall(_.header.length <= H2Frame.DefaultMaxFrameSize),
+      "every CONTINUATION payload must stay within maxFrameSize"
+    )
+    assert(continuations.dropRight(1).forall(cont => !cont.isEndHeaders), "only the final frame sets END_HEADERS")
+    assert(continuations.last.isEndHeaders, "final CONTINUATION must carry END_HEADERS")
+
+    val assembled = (List(headerFrame.headerBlock) ++ continuations.map(_.headerBlock))
+      .foldLeft(Array.emptyByteArray)(_ ++ _)
+    assertEquals(assembled.length, encodedLength, "assembled header block length mismatch")
+    val decoded = new HpackDecoder()
+      .decode(ByteBuffer.wrap(assembled))
+      .assertSuccess
+      .map { case (name, value, _) => (name, value) }
+      .toMap
+    assertEquals(decoded.get("x-large"), Some(largeValue))
+    assertEquals(decoded.get(":method"), Some("GET"))
+    assertEquals(decoded.get(":path"), Some("/"))
+    assert(
+      !frames.exists {
+        case _: DataFrame => true
+        case _ => false
+      },
+      "no DATA frame expected for a bodyless GET"
+    )
+  }
+
   test("sendRequest with an empty body array sets END_STREAM on the wire") {
     val status200 = Array(0x88.toByte) // HPACK static-table index 8: :status: 200
     RawH2Server.withServerObservingRequest { (wire, requestFrames) =>
