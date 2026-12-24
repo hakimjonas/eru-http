@@ -924,17 +924,20 @@ private[client] final class NativeHttpClient(
   /** Handle HTTP redirect.
     *
     * Location carries a URI reference; it is resolved against the effective request URI (RFC 9110
-    * Section 10.2.2, RFC 3986 Section 5.2). Per RFC 10008 Section 2.5, a 303 redirect converts a
-    * QUERY to a GET on the new target URI without the query content; all other redirect statuses
-    * repeat the QUERY with the same content (the POST-to-GET exceptions of RFC 9110 Section 15.4.2
-    * do not apply to QUERY). On a cross-origin redirect, origin-scoped credentials (Authorization,
-    * Proxy-Authorization, and an explicitly set Cookie) are dropped, following the RFC 9110 Section
-    * 11.5 protection-space reasoning (a protection space cannot extend outside its server);
-    * jar-managed cookies are re-evaluated against the target URI with RFC 6265 domain matching, so
-    * a cookie whose domain spans both origins (for example Domain=example.com set from
-    * www.example.com) may still be attached after a redirect to a sibling subdomain. The copied
-    * request carries the old Host header, so standard headers are regenerated from the new target
-    * URI (RFC 9110 Section 7.2).
+    * Section 10.2.2, RFC 3986 Section 5.2). On a 303 See Other response, any method other than GET
+    * or HEAD becomes GET, the request body and content headers are removed, and other headers are
+    * preserved subject to the credential policy (RFC 9110 Section 15.4.4); a 303 after GET or HEAD
+    * keeps that method and carries no body. Per RFC 10008 Section 2.5, this also converts a QUERY
+    * to a GET on the new target URI without the query content. For 301, 302, 307, and 308, the
+    * request method, body, and headers are repeated unchanged (the POST-to-GET exceptions of RFC
+    * 9110 Section 15.4.2 do not apply to QUERY). On a cross-origin redirect, origin-scoped
+    * credentials (Authorization, Proxy-Authorization, and an explicitly set Cookie) are dropped,
+    * following the RFC 9110 Section 11.5 protection-space reasoning (a protection space cannot
+    * extend outside its server); jar-managed cookies are re-evaluated against the target URI with
+    * RFC 6265 domain matching, so a cookie whose domain spans both origins (for example
+    * Domain=example.com set from www.example.com) may still be attached after a redirect to a
+    * sibling subdomain. The copied request carries the old Host header, so standard headers are
+    * regenerated from the new target URI (RFC 9110 Section 7.2).
     */
   private def handleRedirect(
     originalRequest: Request[Body],
@@ -969,8 +972,30 @@ private[client] final class NativeHttpClient(
       }
 
       newRequest =
-        if originalRequest.method == Method.QUERY && response.status == StatusCode.SeeOther then Request.get(newUri)
-        else originalRequest.copy(uri = newUri)
+        if response.status == StatusCode.SeeOther then {
+          val redirectMethod =
+            if originalRequest.method == Method.GET || originalRequest.method == Method.HEAD then originalRequest.method
+            else Method.GET
+          val contentHeaders = List(
+            HeaderNames.ContentLength,
+            HeaderNames.ContentType,
+            HeaderNames.ContentEncoding,
+            HeaderNames.TransferEncoding,
+            HeaderNames.ContentLanguage,
+            HeaderNames.ContentLocation,
+            HeaderNames.ContentRange,
+            HeaderNames.ContentMD5,
+            HeaderNames.ContentDisposition
+          )
+          val headersWithoutContent =
+            contentHeaders.foldLeft(originalRequest.headers)((headers, name) => headers.remove(name))
+          originalRequest.copy(
+            method = redirectMethod,
+            uri = newUri,
+            headers = headersWithoutContent,
+            body = Body.Empty
+          )
+        } else originalRequest.copy(uri = newUri)
 
       requestWithoutCredentials =
         if sameOrigin(originalRequest.uri, newUri) then newRequest

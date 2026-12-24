@@ -67,6 +67,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP client 303 redirects** — a 303 See Other converts any method other than GET or HEAD to a
+  bodyless GET, removes the request body and content headers (`Content-Length`, `Content-Type`,
+  `Content-Encoding`, `Transfer-Encoding`, and content metadata fields), and preserves other
+  headers subject to the existing same-origin and cross-origin credential policy. A 303 after GET
+  or HEAD keeps that method without a body; 301, 302, 307, and 308 keep their existing method,
+  body, and header replay.
 - **HTTP/2 request rate** — HTTP/2 requests pass through the same per-IP request-rate check as
   HTTP/1.1 before the handler runs. Over-budget streams return 429 with `Retry-After`,
   `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and the same body as HTTP/1.1,
