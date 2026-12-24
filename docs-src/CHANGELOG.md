@@ -200,8 +200,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5.1, 6.6, 8.4). The client advertises `ENABLE_PUSH=0` and caps the completed-response buffer at
   `maxConcurrentStreams`; a hostile server can no longer grow client memory with phantom or
   pushed streams.
-- **Client response caps** — a `Body.Text` or `Body.Binary` installed by a response interceptor is
-  checked against `maxResponseBytes` before decoding.
+- **Client response caps** — a `Body.Text`, `Body.Binary`, or `Body.Stream` installed by a response
+  interceptor is checked against `maxResponseBytes` before decoding; a stream is collected chunk by
+  chunk and the check fails before appending a chunk that would cross the cap.
 - **HTTP/2 client frames** — a header block split across CONTINUATION frames is assembled, and a
   frame interleaved between HEADERS and CONTINUATION is a connection `PROTOCOL_ERROR`. Peer
   SETTINGS and PING floods are bounded at 50 and 20 per 10 seconds; a frame larger than the
