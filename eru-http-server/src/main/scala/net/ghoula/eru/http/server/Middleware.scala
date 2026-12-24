@@ -277,22 +277,11 @@ object Middleware {
   inline def errorHandler(handle: HttpError => Response[Body]): Middleware = handler =>
     req => handler(req).recover(error => handle(error))
 
-  /** Default error handler that returns appropriate status codes. */
-  inline def errorHandlerDefault: Middleware =
-    errorHandler {
-      case HttpError.InvalidRequest(err) =>
-        Response.badRequest(Body.text(err.reason))
-      case HttpError.InvalidMethod(_) =>
-        Response.badRequest(Body.empty)
-      case HttpError.InvalidUri(_) =>
-        Response.badRequest(Body.empty)
-      case HttpError.InvalidResponse(_) =>
-        Response.internalServerError(Body.empty)
-      case HttpError.NetworkError(msg, _) =>
-        Response.internalServerError(Body.text(msg))
-      case _ =>
-        Response.internalServerError(Body.empty)
-    }
+  /** Default error handler that returns the same status, body, and headers as the server's built-in
+    * `HttpError`-to-response mapping.
+    */
+  def errorHandlerDefault: Middleware =
+    errorHandler(ErrorResponses.toResponse)
 
   /** Request body size limits: answers 413 before the handler runs when the request declares a
     * Content-Length over the matching limit. `perContentTypePrefix` keys are lowercase Content-Type
