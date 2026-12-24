@@ -388,6 +388,9 @@ class HttpClientStreamingSpec extends FunSuite {
   private def h2GoAwayCount(handle: RawH2Server.Handle): Int =
     handle.observedFrames.count(h2IsGoAway)
 
+  private def h2AwaitGoAwayCount(handle: RawH2Server.Handle, minimum: Int): Int =
+    handle.awaitObserved(3000)(_.count(h2IsGoAway) >= minimum).count(h2IsGoAway)
+
   private val chunkedHeaders =
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
 
@@ -2875,8 +2878,9 @@ class HttpClientStreamingSpec extends FunSuite {
               Eru.succeed("early-none")
             }
             .attempt
-          goAwayAfterFirst = h2GoAwayCount(handle)
           noReadAheadAfterFirst = !handle.observedFrames.exists(h2IsWindowUpdate)
+          goAwayAfterFirst <- Eru.effect { h2AwaitGoAwayCount(handle, 1) }
+            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
           second <- client
             .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
               callbackCount.incrementAndGet()
@@ -2892,7 +2896,11 @@ class HttpClientStreamingSpec extends FunSuite {
               }
             }
             .attempt
-          goAwayAfterSecond = h2GoAwayCount(handle)
+          goAwayAfterSecond <- Eru.effect {
+            if goAwayAfterFirst >= 1 then h2AwaitGoAwayCount(handle, 2)
+            else h2GoAwayCount(handle)
+          }
+            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
           third <- client
             .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
             .attempt
@@ -3109,7 +3117,7 @@ class HttpClientStreamingSpec extends FunSuite {
           first <- configured.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
             streamText(response)
           }
-          _ <- Eru.effect { goAwayAfterFirst.set(h2GoAwayCount(handle)); () }
+          _ <- Eru.effect { goAwayAfterFirst.set(h2AwaitGoAwayCount(handle, 1)); () }
             .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
           second <- client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
             streamText(response)
