@@ -141,6 +141,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Content-Length` together with `Transfer-Encoding` answer 500 through the existing
   `errorToResponse` mapping; valid responses keep their status, headers, body, keep-alive behavior,
   and HTTP/2 framing. The `CompleteApp` POST `/articles` 201 response now sets `Location`.
+- **Client response validation** — the HTTP/1.1 and HTTP/2 client parse paths call
+  `Response.validate` on every parsed response before decompression, response interceptors, or
+  body decoding. A missing required header such as `Location` on 201 or `Allow` on 405, a response
+  body on 1xx, 204, 205, or 304, and `Content-Length` together with `Transfer-Encoding` fail with
+  `HttpError.InvalidResponse` and remove the connection. `ResponseReader` and `HttpParser` remain
+  raw parsers, and valid 204/304 responses with `Content-Length` and 201 responses with `Location`
+  still pass.
 - **HTTP/1.1 response framing** — the server derives HTTP/1.1 framing from the response body and rejects explicit framing headers that disagree with that body framing before writing. A handler-set `Content-Length` on `Body.Stream` without a declared content length, a mismatched, malformed, or duplicate `Content-Length`, `Content-Length` together with `Transfer-Encoding`, a duplicate or non-`chunked` `Transfer-Encoding`, and `Transfer-Encoding: chunked` on a fixed-length body answer 500 before writing; matching explicit fixed and chunked framing, automatic framing for fixed, chunked, and empty bodies, and HTTP/2 response handling are unchanged.
 - **`Headers.toList` duplicate values** — `Headers.toList` now emits every stored value for a
   duplicate field name, in insertion order, with distinct field names in the underlying

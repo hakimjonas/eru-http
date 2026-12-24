@@ -337,6 +337,10 @@ private[client] final class NativeHttpClient(
     * ensures WINDOW_UPDATE frames are processed (in the receive loop), which unblocks the send —
     * preventing a flow-control deadlock. The expected stream ID is captured before sending, and the
     * send fiber's reported stream ID is checked against it.
+    *
+    * The parsed response is validated with `Response.validate` before decompression or body
+    * conversion; a validation failure maps to `HttpError.InvalidResponse` and the connection is
+    * removed through the existing request failure path.
     */
   private def useH2Connection(
     conn: PooledConnection,
@@ -465,11 +469,13 @@ private[client] final class NativeHttpClient(
         version = HttpVersion.HTTP_2_0
       )
 
-      encoded = hadSupportedEncoding(response)
+      validated <- response.validate.mapError(HttpError.InvalidResponse.apply)
+
+      encoded = hadSupportedEncoding(validated)
 
       decompressedResponse <-
-        if config.automaticDecompression then decompressResponse(response)
-        else Eru.succeed(response)
+        if config.automaticDecompression then decompressResponse(validated)
+        else Eru.succeed(validated)
 
       responseBytes <- convertBodyToBytes(
         decompressedResponse,
@@ -931,6 +937,12 @@ private[client] final class NativeHttpClient(
       pool.getReader(conn)
     }
 
+  /** Parse an HTTP/1.1 response and validate it with `Response.validate`.
+    *
+    * A validation failure maps to `HttpError.InvalidResponse`; the connection is removed through
+    * the existing request failure path. Validation runs before decompression, redirect handling,
+    * response interceptors, or body decoding.
+    */
   private def parseHttp1Response(
     reader: BufferedSocketReader,
     method: Method
@@ -945,6 +957,7 @@ private[client] final class NativeHttpClient(
         case e: HttpError => e
         case e: Throwable => HttpError.NetworkError(s"Read error: ${e.getMessage}", Some(e))
       }
+      .flatMap(response => response.validate.mapError(HttpError.InvalidResponse.apply))
 
   /** Add Content-Type from the body's declared media type if the header is not already set.
     *
