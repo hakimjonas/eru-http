@@ -706,7 +706,8 @@ final class H2ServerConnection private (
     * above the cap is rejected with `RST_STREAM(ENHANCE_YOUR_CALM)` before it is appended, and the
     * frame's window credit is not replenished. A peer reset of the stream being read finalizes
     * whatever bytes have been collected, after a rapid-reset budget check. A trailer HEADERS on
-    * this stream must set END_STREAM per RFC 9113 Section 8.1 and must not contain pseudo-headers.
+    * this stream must set END_STREAM per RFC 9113 Section 8.1, may be split across CONTINUATION
+    * frames, and must not contain pseudo-headers.
     */
   private def receiveData(
     streamId: Int,
@@ -828,32 +829,37 @@ final class H2ServerConnection private (
                 )
               }
             } else {
-              val buffer = java.nio.ByteBuffer.wrap(headers.headerBlock)
-              connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
-                val hasPseudoHeader = decoded.exists { case (name, _, _) => name.startsWith(":") }
-                if hasPseudoHeader then {
-                  sendRstStreamOnly(streamId, H2ErrorCode.ProtocolError).flatMap { _ =>
-                    Eru.fail(
-                      H2Error.StreamError(streamId, H2ErrorCode.ProtocolError, Some("Pseudo-header in trailers"))
-                    )
-                  }
-                } else {
-                  connection
-                    .getStream(streamId)
-                    .flatMap {
-                      case Some(stream) => stream.receiveData(true).map(_ => ())
-                      case None => Eru.unit
+              val completeBlock: Eru[H2Error, Array[Byte]] =
+                if headers.isEndHeaders then Eru.succeed(headers.headerBlock)
+                else readContinuationFrames(streamId, headers.headerBlock)
+              completeBlock.flatMap { trailerBlock =>
+                val buffer = java.nio.ByteBuffer.wrap(trailerBlock)
+                connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
+                  val hasPseudoHeader = decoded.exists { case (name, _, _) => name.startsWith(":") }
+                  if hasPseudoHeader then {
+                    sendRstStreamOnly(streamId, H2ErrorCode.ProtocolError).flatMap { _ =>
+                      Eru.fail(
+                        H2Error.StreamError(streamId, H2ErrorCode.ProtocolError, Some("Pseudo-header in trailers"))
+                      )
                     }
-                    .flatMap { _ =>
-                      val totalSize = chunks.map(_.length).sum
-                      val result = new Array[Byte](totalSize)
-                      var offset = 0
-                      chunks.foreach { chunk =>
-                        System.arraycopy(chunk, 0, result, offset, chunk.length)
-                        offset += chunk.length
+                  } else {
+                    connection
+                      .getStream(streamId)
+                      .flatMap {
+                        case Some(stream) => stream.receiveData(true).map(_ => ())
+                        case None => Eru.unit
                       }
-                      Eru.succeed(result)
-                    }
+                      .flatMap { _ =>
+                        val totalSize = chunks.map(_.length).sum
+                        val result = new Array[Byte](totalSize)
+                        var offset = 0
+                        chunks.foreach { chunk =>
+                          System.arraycopy(chunk, 0, result, offset, chunk.length)
+                          offset += chunk.length
+                        }
+                        Eru.succeed(result)
+                      }
+                  }
                 }
               }
             }

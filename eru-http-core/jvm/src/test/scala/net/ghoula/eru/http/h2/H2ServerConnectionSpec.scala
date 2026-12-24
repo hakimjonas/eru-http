@@ -62,6 +62,58 @@ class H2ServerConnectionSpec extends FunSuite {
     override def close(): Unit = _isOpen = false
   }
 
+  private def encodeHeaderBlock(headers: List[(String, String)]): Array[Byte] = {
+    val buffer = ByteBuffer.allocate(4096)
+    val _ = new HpackEncoder().encode(headers, buffer).assertSuccess
+    buffer.flip()
+    val block = new Array[Byte](buffer.remaining)
+    buffer.get(block)
+    block
+  }
+
+  private def encodeHeaderChunks(chunks: List[List[(String, String)]]): List[Array[Byte]] = {
+    val encoder = new HpackEncoder()
+    chunks.map { headers =>
+      val buffer = ByteBuffer.allocate(4096)
+      val _ = encoder.encode(headers, buffer).assertSuccess
+      buffer.flip()
+      val block = new Array[Byte](buffer.remaining)
+      buffer.get(block)
+      block
+    }
+  }
+
+  private def encodeFrames(frames: List[H2ParsedFrame]): Array[Byte] = {
+    val encoded = frames.map(H2FrameCodec.encode)
+    val buffer = ByteBuffer.allocate(encoded.map(_.remaining).sum)
+    encoded.foreach(buffer.put)
+    buffer.flip()
+    val bytes = new Array[Byte](buffer.remaining)
+    buffer.get(bytes)
+    bytes
+  }
+
+  private def parseFrames(bytes: Array[Byte]): List[H2ParsedFrame] = {
+    val buffer = ByteBuffer.wrap(bytes)
+    val frames = List.newBuilder[H2ParsedFrame]
+    while buffer.remaining >= H2Frame.HeaderSize do {
+      frames += H2FrameCodec.parseFrame(buffer).assertSuccess
+    }
+    frames.result()
+  }
+
+  private val getRequestHeaders = List(
+    (":method", "GET"),
+    (":scheme", "https"),
+    (":authority", "localhost"),
+    (":path", "/")
+  )
+
+  private def requestPrefix(): List[H2ParsedFrame] = List(
+    H2FrameCodec.headersFrame(1, encodeHeaderBlock(getRequestHeaders), endStream = false, endHeaders = true),
+    H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false)
+  )
+
   // ============================================================================
   // Connection Creation
   // ============================================================================
@@ -686,5 +738,194 @@ class H2ServerConnectionSpec extends FunSuite {
         assert(goaway.lastStreamId <= 1, s"last stream ID ${goaway.lastStreamId} beyond the peer stream")
       case None => fail(s"Expected a GOAWAY frame, got ${frames.map(_.getClass.getSimpleName)}")
     }
+  }
+
+  // ============================================================================
+  // Trailer HEADERS across CONTINUATION frames
+  // ============================================================================
+
+  test("receiveRequest accepts a single-frame trailer HEADERS block") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val frames = requestPrefix() :+ H2FrameCodec.headersFrame(
+      1,
+      trailer,
+      endStream = true,
+      endHeaders = true
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (streamId, headers, body) = conn.receiveRequest().assertSuccess
+    assertEquals(streamId, 1)
+    assertEquals(headers.find(_._1 == ":method").map(_._2), Some("GET"))
+    assertEquals(body.map(bytes => new String(bytes, "UTF-8")), Some("body"))
+    val written = parseFrames(channel.getWrittenData)
+    assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"unexpected RST_STREAM: $written")
+    assert(!written.exists { case _: GoAwayFrame => true; case _ => false }, s"unexpected GOAWAY: $written")
+  }
+
+  test("receiveRequest accepts a trailer HEADERS block split across one CONTINUATION frame") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = requestPrefix() ++ List(
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (streamId, _, body) = conn.receiveRequest().assertSuccess
+    assertEquals(streamId, 1)
+    assertEquals(body.map(bytes => new String(bytes, "UTF-8")), Some("body"))
+    val written = parseFrames(channel.getWrittenData)
+    assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"unexpected RST_STREAM: $written")
+    assert(!written.exists { case _: GoAwayFrame => true; case _ => false }, s"unexpected GOAWAY: $written")
+  }
+
+  test("receiveRequest accepts a trailer HEADERS block split across two CONTINUATION frames") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val first = trailer.length / 3
+    val second = (2 * trailer.length) / 3
+    val frames = requestPrefix() ++ List(
+      H2FrameCodec.headersFrame(1, trailer.take(first), endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.slice(first, second), endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(second), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (streamId, _, body) = conn.receiveRequest().assertSuccess
+    assertEquals(streamId, 1)
+    assertEquals(body.map(bytes => new String(bytes, "UTF-8")), Some("body"))
+    val written = parseFrames(channel.getWrittenData)
+    assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"unexpected RST_STREAM: $written")
+    assert(!written.exists { case _: GoAwayFrame => true; case _ => false }, s"unexpected GOAWAY: $written")
+  }
+
+  test("receiveRequest rejects a pseudo-header carried in a trailer CONTINUATION fragment") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val fragments = encodeHeaderChunks(List(List(("x-trailer", "value")), List((":path", "/evil"))))
+    val frames = requestPrefix() ++ List(
+      H2FrameCodec.headersFrame(1, fragments.head, endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, fragments(1), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveRequest().assertFailure match {
+      case H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message)) =>
+        assert(message.contains("Pseudo-header in trailers"), message)
+      case other => fail(s"Expected StreamError(PROTOCOL_ERROR, Pseudo-header in trailers), got $other")
+    }
+    val written = parseFrames(channel.getWrittenData)
+    val rst = written.collectFirst { case rst: RstStreamFrame => rst }
+    assert(
+      rst.exists(frame => frame.streamId == 1 && frame.errorCode == H2ErrorCode.ProtocolError.value),
+      s"expected RST_STREAM(PROTOCOL_ERROR) on stream 1, got $written"
+    )
+    assert(!written.exists { case _: GoAwayFrame => true; case _ => false }, s"unexpected GOAWAY: $written")
+  }
+
+  test("receiveRequest rejects an interleaved frame during a split trailer block with GOAWAY(PROTOCOL_ERROR)") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = requestPrefix() ++ List(
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+      H2FrameCodec.pingFrame(Array.fill[Byte](8)(0), ack = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveRequest().assertFailure match {
+      case H2Error.ConnectionError(H2ErrorCode.ProtocolError, Some(message)) =>
+        assert(message.contains("Expected CONTINUATION"), message)
+      case other => fail(s"Expected ConnectionError(PROTOCOL_ERROR), got $other")
+    }
+    val written = parseFrames(channel.getWrittenData)
+    val goaway = written.collectFirst { case goaway: GoAwayFrame => goaway }
+    assert(
+      goaway.exists(_.errorCode == H2ErrorCode.ProtocolError.value),
+      s"expected GOAWAY(PROTOCOL_ERROR), got $written"
+    )
+  }
+
+  test("receiveRequest rejects a trailer HEADERS without END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val frames = requestPrefix() :+ H2FrameCodec.headersFrame(
+      1,
+      trailer,
+      endStream = false,
+      endHeaders = true
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveRequest().assertFailure match {
+      case H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message)) =>
+        assert(message.contains("Second HEADERS without END_STREAM"), message)
+      case other => fail(s"Expected StreamError(PROTOCOL_ERROR), got $other")
+    }
+    val written = parseFrames(channel.getWrittenData)
+    val rst = written.collectFirst { case rst: RstStreamFrame => rst }
+    assert(
+      rst.exists(frame => frame.streamId == 1 && frame.errorCode == H2ErrorCode.ProtocolError.value),
+      s"expected RST_STREAM(PROTOCOL_ERROR), got $written"
+    )
+  }
+
+  test("receiveRequest rejects a split trailer HEADERS without END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = requestPrefix() ++ List(
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = false, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveRequest().assertFailure match {
+      case H2Error.StreamError(1, H2ErrorCode.ProtocolError, Some(message)) =>
+        assert(message.contains("Second HEADERS without END_STREAM"), message)
+      case other => fail(s"Expected StreamError(PROTOCOL_ERROR), got $other")
+    }
+    val written = parseFrames(channel.getWrittenData)
+    val rst = written.collectFirst { case rst: RstStreamFrame => rst }
+    assert(
+      rst.exists(frame => frame.streamId == 1 && frame.errorCode == H2ErrorCode.ProtocolError.value),
+      s"expected RST_STREAM(PROTOCOL_ERROR), got $written"
+    )
+  }
+
+  test("receiveRequest rejects oversized trailer continuation bytes with GOAWAY(COMPRESSION_ERROR)") {
+    val channel = new MockChannel()
+    val settings = H2Settings.create(maxHeaderListSize = 200).assertSuccess
+    val conn = H2ServerConnection(channel, settings).assertSuccess
+    val initialFragment = new Array[Byte](100)
+    val continuationFragment = new Array[Byte](150)
+    val frames = requestPrefix() ++ List(
+      H2FrameCodec.headersFrame(1, initialFragment, endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, continuationFragment, endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveRequest().assertFailure match {
+      case H2Error.ConnectionError(H2ErrorCode.CompressionError, Some(message)) =>
+        assert(message.contains("exceeds limit"), message)
+      case other => fail(s"Expected ConnectionError(COMPRESSION_ERROR), got $other")
+    }
+    val written = parseFrames(channel.getWrittenData)
+    val goaway = written.collectFirst { case goaway: GoAwayFrame => goaway }
+    assert(
+      goaway.exists(_.errorCode == H2ErrorCode.CompressionError.value),
+      s"expected GOAWAY(COMPRESSION_ERROR), got $written"
+    )
+    assert(!written.exists { case _: RstStreamFrame => true; case _ => false }, s"unexpected RST_STREAM: $written")
   }
 }

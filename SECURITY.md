@@ -116,6 +116,7 @@ does not decode.
 | HPACK header-list size cap (default 64 KiB) | Enforced | `H2Settings.maxHeaderListSize` | `H2ContinuationFloodSpec` | RFC 9113 §6.5.2 |
 | CONTINUATION flood bounded + GOAWAY | Enforced | `maxHeaderListSize` | `H2ContinuationFloodSpec` | CVE-2024-27316 |
 | Cross-stream CONTINUATION rejected | Enforced | (automatic) | `H2ContinuationFloodSpec` | RFC 9113 §6.10 |
+| Trailer HEADERS across CONTINUATION assembled and validated; interleaved or wrong-stream CONTINUATION and trailer pseudo-headers rejected | Enforced | `maxHeaderListSize` | `H2ServerConnectionSpec`, `H2ClientHostileSpec` | RFC 9113 §§6.10, 8.1 |
 | Rapid-reset budget (100 RST/10s) + GOAWAY(ENHANCE_YOUR_CALM) | Enforced | `H2ServerConnection.Reset{Budget,WindowNanos}` | `H2RapidResetSpec` | CVE-2023-44487 |
 | Reset streams removed from state map (not just marked Closed) | Enforced | (automatic) | `H2RapidResetSpec` | CVE-2023-44487 |
 | Max concurrent streams default (128) | Enforced | `H2Settings.maxConcurrentStreams` | `H2StreamExhaustionSpec` | Stream-exhaustion class |

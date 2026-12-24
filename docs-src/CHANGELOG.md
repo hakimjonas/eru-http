@@ -258,6 +258,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body; a server `SETTINGS_ENABLE_PUSH`, an unknown pseudo-header, a pseudo-header after a regular
   field, a duplicate `:status`, or an uppercase field name is a connection error; a zero
   `WINDOW_UPDATE` increment is rejected.
+- **HTTP/2 trailers** — trailer `HEADERS` blocks split across `CONTINUATION` frames are assembled
+  and validated on the server and client connections. Interleaved or wrong-stream `CONTINUATION`
+  sequences are connection protocol errors, a trailer block without `END_STREAM` or with a
+  pseudo-header fails the stream or connection with a protocol error, and continuation bytes are
+  bounded by `maxHeaderListSize` (RFC 9113 Sections 6.10 and 8.1).
 - **HTTP/1.1 transfer coding** — a response carrying both `Transfer-Encoding` and `Content-Length`,
   or a transfer coding other than `chunked`, is rejected with a protocol error instead of trusting
   the ambiguous framing (RFC 9112 Section 6.1).
