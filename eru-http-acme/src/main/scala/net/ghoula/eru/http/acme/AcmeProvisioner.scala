@@ -331,7 +331,7 @@ object AcmeProvisioner {
   )(using runtime: EruRuntime): Eru[AcmeError, AcmeProvisioner] =
     for {
       _ <- Eru
-        .effect(Files.createDirectories(config.storePath))
+        .effect(SecureFiles.createDirectories(config.storePath))
         .mapError(e => AcmeError.Storage(s"cannot create store path: ${e.getMessage}"))
       accountKey <- AcmeClient.loadOrCreateKey(config.storePath.resolve("account-key.pem"), "ACME account key")
       serverKey <- AcmeClient.loadOrCreateKey(config.storePath.resolve("server-key.pem"), "certificate key")

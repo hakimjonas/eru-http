@@ -323,6 +323,24 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
   // Tests
   // ------------------------------------------------------------------
 
+  private def writeAcmeKeyPair(storePath: Path, baseName: String): Unit = {
+    val (privatePem, publicPem) = Pem.encodeKeyPair(AcmeClient.generateKeyPair())
+    Files.writeString(storePath.resolve(s"$baseName.pem"), privatePem): Unit
+    Files.writeString(storePath.resolve(s"$baseName-public.pem"), publicPem): Unit
+  }
+
+  private def deleteRecursively(root: Path): Unit =
+    Try {
+      if Files.exists(root) then {
+        val stream = Files.walk(root)
+        try stream.sorted(java.util.Comparator.reverseOrder()).forEach(p => Try(Files.delete(p)): Unit)
+        finally stream.close()
+      }
+    }: Unit
+
+  private def posixMode(path: Path): String =
+    java.nio.file.attribute.PosixFilePermissions.toString(Files.getPosixFilePermissions(path))
+
   test("AcmeProvisioner: full issuance flow produces a loadable PKCS12 TlsConfig") {
     val certPem = stubCertificatePem
     val stub = startStubServer(certPem).assertSuccess
@@ -383,6 +401,81 @@ class AcmeProvisionerIntegrationSpec extends FunSuite {
     // The responder saw and registered the challenge key authorization.
     val responderSnapshot = p.responder.snapshot
     assert(responderSnapshot.isEmpty, "challenge registry must be cleared after issuance")
+  }
+
+  test("AcmeProvisioner: existing permissive storePath is tightened to 0700 on POSIX") {
+    val root = Files.createTempDirectory("acme-store-mode")
+    try {
+      assume(Files.getFileStore(root).supportsFileAttributeView("posix"), "POSIX file attributes unavailable")
+      val storePath = root.resolve("store")
+      Files.createDirectories(storePath)
+      Files.setPosixFilePermissions(
+        storePath,
+        java.nio.file.attribute.PosixFilePermissions.fromString("rwxr-xr-x")
+      )
+      // Pre-existing key files keep loadOrCreateKey from tightening the store path itself, so this
+      // arm observes startWith's own store-path permission step.
+      writeAcmeKeyPair(storePath, "account-key")
+      writeAcmeKeyPair(storePath, "server-key")
+
+      val certPem = stubCertificatePem
+      val stub = startStubServer(certPem).assertSuccess
+      val responder = AcmeHttp01.create()
+      val config = AcmeConfig(
+        domains = List("issued.example.com"),
+        contactEmail = "ops@example.com",
+        directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
+        storePath = storePath,
+        keyStorePassword = "test-keystore-password",
+        renewalCheckInterval = java.time.Duration.ofHours(24)
+      )
+      var provisioner: Option[AcmeProvisioner] = None
+      try {
+        provisioner = Some(
+          AcmeProvisioner
+            .startWith(config, responder, () => Instant.now(), () => 0.0, startLoop = false)
+            .assertSuccess
+        )
+        assertEquals(posixMode(storePath), "rwx------", "store path must be 0700")
+      } finally {
+        provisioner.foreach(_.stop().unsafeRunSync())
+        stub.shutdown.attempt.unsafeRunSync(): Unit
+      }
+    } finally deleteRecursively(root)
+  }
+
+  test("AcmeProvisioner: fresh storePath is created with mode 0700 on POSIX") {
+    val root = Files.createTempDirectory("acme-store-fresh-mode")
+    try {
+      assume(Files.getFileStore(root).supportsFileAttributeView("posix"), "POSIX file attributes unavailable")
+      val storePath = root.resolve("fresh-store")
+      assert(!Files.exists(storePath), "fresh store path must not exist before provisioning")
+
+      val certPem = stubCertificatePem
+      val stub = startStubServer(certPem).assertSuccess
+      val responder = AcmeHttp01.create()
+      val config = AcmeConfig(
+        domains = List("issued.example.com"),
+        contactEmail = "ops@example.com",
+        directoryUrl = Some(s"http://localhost:${stub.address.port}/directory"),
+        storePath = storePath,
+        keyStorePassword = "test-keystore-password",
+        renewalCheckInterval = java.time.Duration.ofHours(24)
+      )
+      var provisioner: Option[AcmeProvisioner] = None
+      try {
+        provisioner = Some(
+          AcmeProvisioner
+            .startWith(config, responder, () => Instant.now(), () => 0.0, startLoop = false)
+            .assertSuccess
+        )
+        assert(Files.exists(storePath), "store path must exist after provisioning")
+        assertEquals(posixMode(storePath), "rwx------", "fresh store path must be 0700")
+      } finally {
+        provisioner.foreach(_.stop().unsafeRunSync())
+        stub.shutdown.attempt.unsafeRunSync(): Unit
+      }
+    } finally deleteRecursively(root)
   }
 
   test("AcmeProvisioner: a still-valid stored certificate is reused without issuance") {
