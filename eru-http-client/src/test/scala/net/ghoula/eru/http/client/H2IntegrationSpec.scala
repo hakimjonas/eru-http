@@ -246,4 +246,34 @@ class H2IntegrationSpec extends FunSuite {
       case Result.Success(response) => fail(s"expected the body cap to fail, got ${response.status}")
     }
   }
+
+  test("HTTP/2 - duplicate request headers reach the server in order") {
+    val handler: RequestHandler = req => {
+      val dup = req.headers.get("X-Dup").map(_.map(_.value)).getOrElse(Nil)
+      val tag = req.headers.get("X-Tag").map(_.map(_.value)).getOrElse(Nil)
+      Eru.succeed(Response.ok(Body.text(s"${dup.mkString(",")}|${tag.mkString(",")}")))
+    }
+
+    val testProgram = HttpServer.scoped(serverConfig)(handler) { server =>
+      for {
+        address <- server.start
+        uri <- parseUri(s"https://${address.host}:${address.port}/dup")
+        headers = Headers.empty
+          .add("X-Dup", "first")
+          .assertSuccess
+          .add("X-Dup", "second")
+          .assertSuccess
+          .add("X-Tag", "alpha")
+          .assertSuccess
+          .add("X-Tag", "beta")
+          .assertSuccess
+        request = Request.get(uri).copy(headers = headers)
+        response <- clientSend(HttpClientConfig.default.withTls(TlsConfig.insecure), request)
+      } yield response
+    }
+
+    val response = testProgram.assertSuccess
+    assertEquals(response.version, HttpVersion.HTTP_2_0)
+    assertEquals(response.body.asString(Charset.UTF8), "first,second|alpha,beta")
+  }
 }
