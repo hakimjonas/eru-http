@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `HttpClient.withStreamingResponse[A, B](Request[A])(Response[Body] => Eru[HttpError, B])` — scoped,
+  headers-first streaming response API. The trait default delegates to `send` and materializes
+  `Body.Binary` for source compatibility; `NativeHttpClient` overrides it for HTTP/1.1. Chunked
+  responses deliver a live `Body.Stream` after headers before body chunks are pulled, fixed
+  `Content-Length` responses arrive as `Body.Binary` after bounded parsing, and HEAD/204/304 arrive
+  as `Body.Empty`. Request preparation, validation/encoding failures, redirects, FIFO interceptors,
+  caps, and timeouts match `send`; live stream reads use the pooled reader's per-read timeout and
+  map expiry to `HttpError.TimeoutError`. Automatic decompression wraps chunked streams with
+  `Compression.decompressChunks` bounded by `maxDecompressedBytes` and strips `Content-Encoding` and
+  `Content-Length`; raw and decompressed cap failures keep the `maxResponseBytes` and
+  `maxDecompressedBytes` shapes. The scope owns the connection and decompressor on every exit path,
+  reusing the connection only after a cleanly completed, keep-alive-eligible response and removing
+  it on callback failure, early return, stream failure, `Connection: close`, or redirect hops.
+  HTTP/2 ALPN selection is rejected before writing a request with `HttpError.InvalidRequest` and
+  the connection is released. Live fixed-length streaming and HTTP/2 scoped streaming are recorded
+  follow-ups (next core parser increment and frame-level HTTP/2 body streaming, respectively).
 - `TlsConfig.namedGroups` — an optional JSSE named-group allowlist, honored by
   `HttpServerConfig`, `HttpClientConfig`, and `WebSocketClientConfig`. Unknown names, and a runtime
   that exposes no named groups, throw `IllegalArgumentException` at connection setup.
