@@ -136,6 +136,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Default error response mapping** — `Middleware.errorHandlerDefault` now shares the server's `HttpError`-to-response mapping: `TimeoutError` answers 408, `PayloadTooLarge` answers 413 with the payload message, `BodyDecodeError` answers 400 with the decode message bounded by `take(200)`, `InvalidMethod`, `InvalidUri`, and `InvalidRequest` answer 400 with generic messages, and other errors answer 500 with `Internal Server Error`. Both paths set `Content-Type: text/plain; charset=utf-8` and `Content-Length` from the UTF-8 message bytes. Middleware responses no longer echo `InvalidRequest` reasons or `NetworkError` messages.
 - **URI validation and encoding** — `Uri.parse` and `Uri.parseEither` reject malformed
   percent-encoding, raw spaces, raw non-ASCII characters, and printable characters outside the RFC
   3986 path/query/fragment sets, and reject raw control characters in the query and fragment; raw

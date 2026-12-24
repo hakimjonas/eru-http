@@ -149,7 +149,7 @@ val app: RequestHandler =
 
 ## Errors
 
-The error channel of the client and server is `HttpError`, an enum of invalid-input errors, network errors, timeouts, and protocol errors. `errorHandlerDefault` converts an `HttpError` into a `Response` with the matching status code. Without the middleware, the server still converts a handler `HttpError` into a status response (400 for invalid requests, 408 for timeouts, 413 for payload limits, 400 for body decode failures, 500 otherwise).
+The error channel of the client and server is `HttpError`, an enum of invalid-input errors, network errors, timeouts, and protocol errors. The server's built-in handler-error path and `Middleware.errorHandlerDefault` share one `HttpError`-to-`Response` mapping: 400 for an invalid method, invalid URI, invalid request, or body decode failure (the decode message is bounded to 200 characters), 408 for timeouts, 413 for payload limits, and 500 with a generic `Internal Server Error` body for other errors. Error responses carry `Content-Type: text/plain; charset=utf-8` and a matching `Content-Length`.
 
 ## QUERY
 

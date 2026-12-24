@@ -73,6 +73,40 @@ class ServerResponseValidationSpec extends FunSuite {
       }
       .assertSuccess
 
+  private def fetchHandler(handler: RequestHandler): RawResponse =
+    HttpServer
+      .scoped(HttpServerConfig.localhost.withPort(0))(handler) { server =>
+        server.start.map(address => exchange(address, "/", "close"))
+      }
+      .assertSuccess
+
+  private def fetchError(error: HttpError): RawResponse =
+    fetchHandler(_ => Eru.fail(error))
+
+  private def assertErrorRaw(
+    response: RawResponse,
+    expectedStatusLine: String,
+    expectedBody: String
+  ): Unit = {
+    assertEquals(response.statusLine, expectedStatusLine)
+    assertEquals(response.header("Content-Type"), Some("text/plain; charset=utf-8"))
+    assertEquals(
+      response.header("Content-Length"),
+      Some(expectedBody.getBytes(StandardCharsets.UTF_8).length.toString)
+    )
+    assertEquals(response.body, expectedBody)
+  }
+
+  private def assertErrorPathParity(error: HttpError): Unit = {
+    val failing: RequestHandler = _ => Eru.fail(error)
+    val bare = fetchHandler(failing)
+    val wrapped = fetchHandler(Middleware.errorHandlerDefault.apply(failing))
+    assertEquals(wrapped.statusLine, bare.statusLine)
+    assertEquals(wrapped.header("Content-Type"), bare.header("Content-Type"))
+    assertEquals(wrapped.header("Content-Length"), bare.header("Content-Length"))
+    assertEquals(wrapped.body, bare.body)
+  }
+
   private def withHeaders(entries: (String, String)*): Headers =
     entries.foldLeft(Headers.empty) { case (headers, (name, value)) =>
       headers.add(name, value).assertSuccess
@@ -210,5 +244,42 @@ class ServerResponseValidationSpec extends FunSuite {
     assertEquals(second.statusLine, "HTTP/1.1 200 OK")
     assertEquals(second.header(HeaderNames.ContentLength), Some("2"))
     assertEquals(second.body, "ok")
+  }
+
+  test("server errorToResponse maps TimeoutError to 408") {
+    val response = fetchError(HttpError.TimeoutError("request timed out"))
+    assertErrorRaw(response, "HTTP/1.1 408 Request Timeout", "Request Timeout")
+  }
+
+  test("server errorToResponse maps PayloadTooLarge to 413") {
+    val error = HttpError.PayloadTooLarge(20L, 10)
+    val response = fetchError(error)
+    assertErrorRaw(response, "HTTP/1.1 413 Content Too Large", error.message)
+  }
+
+  test("server errorToResponse maps BodyDecodeError to 400") {
+    val response = fetchError(HttpError.BodyDecodeError(DecodeError("bad json")))
+    assertErrorRaw(response, "HTTP/1.1 400 Bad Request", "Bad Request: bad json")
+  }
+
+  test("server errorToResponse bounds the BodyDecodeError message to 200 characters") {
+    val response = fetchError(HttpError.BodyDecodeError(DecodeError("x" * 250)))
+    assertErrorRaw(response, "HTTP/1.1 400 Bad Request", "Bad Request: " + ("x" * 200))
+  }
+
+  test("server error path and errorHandlerDefault agree on TimeoutError") {
+    assertErrorPathParity(HttpError.TimeoutError("request timed out"))
+  }
+
+  test("server error path and errorHandlerDefault agree on PayloadTooLarge") {
+    assertErrorPathParity(HttpError.PayloadTooLarge(20L, 10))
+  }
+
+  test("server error path and errorHandlerDefault agree on BodyDecodeError") {
+    assertErrorPathParity(HttpError.BodyDecodeError(DecodeError("bad json")))
+  }
+
+  test("server error path and errorHandlerDefault agree on NetworkError") {
+    assertErrorPathParity(HttpError.NetworkError("secret internal detail", None))
   }
 }

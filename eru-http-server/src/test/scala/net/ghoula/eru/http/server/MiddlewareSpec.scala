@@ -2,6 +2,8 @@ package net.ghoula.eru.http.server
 
 import munit.FunSuite
 
+import java.nio.charset.StandardCharsets
+
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
 import net.ghoula.eru.prelude.*
@@ -390,6 +392,130 @@ class MiddlewareSpec extends FunSuite {
     val response = app(request).assertSuccess
 
     assertEquals(response.status, StatusCode.InternalServerError)
+  }
+
+  private def bodyMessage(response: Response[Body]): String =
+    response.body match {
+      case Body.Text(value, _, _) => value
+      case other => fail(s"Expected Body.Text but got: $other")
+    }
+
+  private def assertErrorResponse(
+    error: HttpError,
+    expectedStatus: StatusCode,
+    expectedBody: String
+  ): Unit = {
+    val handler: RequestHandler = _ => Eru.fail(error)
+    val app = Middleware.errorHandlerDefault.apply(handler)
+    val response = app(Request.get(uri("http://localhost/"))).assertSuccess
+
+    assertEquals(response.status, expectedStatus)
+    assertEquals(bodyMessage(response), expectedBody)
+    assertEquals(
+      response.headers.getFirst(HeaderNames.ContentType).map(_.value),
+      Some("text/plain; charset=utf-8")
+    )
+    assertEquals(
+      response.headers.getFirst(HeaderNames.ContentLength).map(_.value),
+      Some(expectedBody.getBytes(StandardCharsets.UTF_8).length.toString)
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps TimeoutError to 408") {
+    assertErrorResponse(HttpError.TimeoutError("request timed out"), StatusCode.RequestTimeout, "Request Timeout")
+  }
+
+  test("Middleware - errorHandlerDefault maps PayloadTooLarge to 413") {
+    val error = HttpError.PayloadTooLarge(20L, 10)
+    assertErrorResponse(error, StatusCode.ContentTooLarge, error.message)
+  }
+
+  test("Middleware - errorHandlerDefault maps BodyDecodeError to 400") {
+    assertErrorResponse(
+      HttpError.BodyDecodeError(DecodeError("bad json")),
+      StatusCode.BadRequest,
+      "Bad Request: bad json"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps InvalidRequest to 400 without echoing the reason") {
+    assertErrorResponse(
+      HttpError.InvalidRequest(InvalidRequest("Invalid input", "RFC")),
+      StatusCode.BadRequest,
+      "Bad Request"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps InvalidMethod to 400") {
+    assertErrorResponse(
+      HttpError.InvalidMethod(Method.InvalidMethod("BAD METHOD", "contains space")),
+      StatusCode.BadRequest,
+      "Bad Request: Invalid HTTP method"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps InvalidUri to 400") {
+    assertErrorResponse(
+      HttpError.InvalidUri(Uri.InvalidUri("http://[", "unclosed bracket")),
+      StatusCode.BadRequest,
+      "Bad Request: Invalid URI"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps InvalidResponse to 500") {
+    assertErrorResponse(
+      HttpError.InvalidResponse(InvalidResponse("bad", "RFC 9110")),
+      StatusCode.InternalServerError,
+      "Internal Server Error"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps NetworkError to 500 without exposing the message") {
+    assertErrorResponse(
+      HttpError.NetworkError("secret internal detail", None),
+      StatusCode.InternalServerError,
+      "Internal Server Error"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault maps ProtocolError to 500") {
+    assertErrorResponse(
+      HttpError.ProtocolError("proto", "RFC 9113"),
+      StatusCode.InternalServerError,
+      "Internal Server Error"
+    )
+  }
+
+  test("Middleware - errorHandlerDefault bounds the BodyDecodeError message to 200 characters") {
+    val decodeMessage = "x" * 250
+    assertErrorResponse(
+      HttpError.BodyDecodeError(DecodeError(decodeMessage)),
+      StatusCode.BadRequest,
+      "Bad Request: " + ("x" * 200)
+    )
+  }
+
+  test("Middleware - errorHandlerDefault computes Content-Length from UTF-8 bytes") {
+    val expectedBody = "Bad Request: décode échoué"
+    assertErrorResponse(
+      HttpError.BodyDecodeError(DecodeError("décode échoué")),
+      StatusCode.BadRequest,
+      expectedBody
+    )
+    assert(expectedBody.getBytes(StandardCharsets.UTF_8).length > expectedBody.length)
+  }
+
+  test("Middleware - errorHandlerDefault passes a successful response through unchanged") {
+    val headers = Headers.empty.add("X-Test", "1").assertSuccess
+    val expected = Response(StatusCode.Ok, headers, Body.text("ok"))
+    val handler: RequestHandler = _ => Eru.succeed(expected)
+    val app = Middleware.errorHandlerDefault.apply(handler)
+
+    val response = app(Request.get(uri("http://localhost/"))).assertSuccess
+
+    assertEquals(response.status, expected.status)
+    assertEquals(bodyMessage(response), "ok")
+    assertEquals(response.headers.toList, expected.headers.toList)
   }
 
   test("Middleware - when applies middleware conditionally") {
