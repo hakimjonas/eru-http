@@ -297,6 +297,66 @@ class H2IntegrationSpec extends FunSuite {
     assertEquals(response.body.asString(Charset.UTF8), s"${address.host}:${address.port}")
   }
 
+  test("HTTP/2 - server validates handler responses and answers 500 for invalid ones") {
+    val handler: RequestHandler = req =>
+      req.uri.path match {
+        case "/no-content-body" =>
+          Eru.succeed(Response(StatusCode.NoContent, Headers.empty, Body.Text("invalid")))
+        case "/created-no-location" =>
+          Eru.succeed(Response(StatusCode.Created, Headers.empty, Body.Text("created")))
+        case "/valid-created" =>
+          Uri
+            .parse("/items/1")
+            .mapError(HttpError.InvalidUri.apply)
+            .flatMap(location =>
+              Response
+                .created(location, Body.text("created"))
+                .mapError(e =>
+                  HttpError.InvalidResponse(InvalidResponse(s"invalid 201 response: $e", "RFC 9110 Section 15"))
+                )
+            )
+        case "/valid-no-content" =>
+          Eru.succeed(Response.noContent)
+        case _ =>
+          Eru.succeed(Response.ok(Body.text("ok")))
+      }
+
+    val clientConfig = HttpClientConfig.default.withTls(TlsConfig.insecure)
+    val testProgram = HttpServer.scoped(serverConfig)(handler) { server =>
+      for {
+        address <- server.start
+        base = s"https://${address.host}:${address.port}"
+        invalidNoContentUri <- parseUri(s"$base/no-content-body")
+        invalidNoContent <- clientSend(clientConfig, Request.get(invalidNoContentUri))
+        missingLocationUri <- parseUri(s"$base/created-no-location")
+        missingLocation <- clientSend(clientConfig, Request.get(missingLocationUri))
+        validCreatedUri <- parseUri(s"$base/valid-created")
+        validCreated <- clientSend(clientConfig, Request.get(validCreatedUri))
+        validNoContentUri <- parseUri(s"$base/valid-no-content")
+        validNoContent <- clientSend(clientConfig, Request.get(validNoContentUri))
+      } yield (invalidNoContent, missingLocation, validCreated, validNoContent)
+    }
+
+    val (invalidNoContent, missingLocation, validCreated, validNoContent) = testProgram.assertSuccess
+
+    assertEquals(invalidNoContent.status, StatusCode.InternalServerError)
+    assertEquals(invalidNoContent.version, HttpVersion.HTTP_2_0)
+    assertEquals(invalidNoContent.body.asString(Charset.UTF8), "Internal Server Error")
+
+    assertEquals(missingLocation.status, StatusCode.InternalServerError)
+    assertEquals(missingLocation.version, HttpVersion.HTTP_2_0)
+    assertEquals(missingLocation.body.asString(Charset.UTF8), "Internal Server Error")
+
+    assertEquals(validCreated.status, StatusCode.Created)
+    assertEquals(validCreated.version, HttpVersion.HTTP_2_0)
+    assertEquals(validCreated.headers.getFirst(HeaderNames.Location).map(_.value), Some("/items/1"))
+    assertEquals(validCreated.body.asString(Charset.UTF8), "created")
+
+    assertEquals(validNoContent.status, StatusCode.NoContent)
+    assertEquals(validNoContent.version, HttpVersion.HTTP_2_0)
+    assertEquals(validNoContent.body.asString(Charset.UTF8), "")
+  }
+
   test("HTTP/2 - large request and response header blocks split across HEADERS and CONTINUATION") {
     val largeValue = "~" * (24 * 1024)
 
