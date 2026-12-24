@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Uri.parseEither(String): Either[Uri.InvalidUri, Uri]` — pure synchronous URI validation entry
   point. `Uri.parse(String)` delegates to it through `Eru.fromEither`, so both entry points share one
   parser and return the same `Uri` values, `Uri.InvalidUri` errors, messages, RFC tags, and
-  validation scope, including the existing limits on path/query/fragment characters and
-  percent-encoding. `parseEither` needs no `Eru` runtime or effect execution and catches no defects.
+  validation scope: scheme, authority, IPv6 literal brackets, port range, and path/query/fragment
+  extraction, with no character or percent-encoding checks. `parseEither` needs no `Eru` runtime or
+  effect execution and catches no defects.
 - `HttpClient.withStreamingResponse[A, B](Request[A])(Response[Body] => Eru[HttpError, B])` — scoped,
   headers-first streaming response API. The trait default delegates to `send` and materializes
   `Body.Binary` for source compatibility; `NativeHttpClient` overrides it for HTTP/1.1. Chunked
@@ -80,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   trailing chunks. `ChunkStream` and `Body.Stream` scaladoc and `API.md` document the contract.
 - **HTTP/2 server** — `H2ServerConnection.receiveRequest` is now `private[http]`; the peer GOAWAY
   control signal is internal. The request lifecycle is unchanged.
-- **Runtime** — minimum runtime is JDK 25.0.5.1 or later. TLS 1.3 hybrid post-quantum key exchange
+- **Runtime** — minimum supported runtime is JDK 25.0.5.1 or later; the published artifact loads on
+  JDK 25.0.0+ and has no runtime version check. TLS 1.3 hybrid post-quantum key exchange
   (X25519MLKEM768) is on by default. No API change.
 - **TLS configuration** — an unknown cipher suite or named-group name throws
   `IllegalArgumentException` at connection setup instead of falling back silently;
