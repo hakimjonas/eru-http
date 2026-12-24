@@ -863,7 +863,48 @@ final class H2ServerConnection private (
     loop()
   }
 
+  /** Filter connection-specific response headers per RFC 9113 Section 8.2.2.
+    *
+    * Filtering is silent and happens before HPACK encoding, so a handler response or middleware
+    * that carries connection-specific fields still produces a valid HTTP/2 response. Field-name
+    * matching is case-insensitive with `Locale.ROOT`. The fields removed are:
+    *   - `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding`, and `upgrade`
+    *   - every field whose lowercased name matches a comma-separated token of any incoming
+    *     `Connection` header; tokens are trimmed, lowercased, and empty tokens are ignored
+    *   - every `te` field whose trimmed value is not `trailers` case-insensitively; only the exact
+    *     single token `trailers` is preserved, while multi-token values such as `trailers, deflate`
+    *     are removed
+    *
+    * All other headers are preserved in their original order. The caller's header list is not
+    * mutated.
+    */
+  private def filterResponseHeaders(headers: List[(String, String)]): List[(String, String)] = {
+    val lower = (value: String) => value.toLowerCase(java.util.Locale.ROOT)
+    val nominatedTokens = headers.iterator.filter { case (name, _) => lower(name) == "connection" }.flatMap {
+      case (_, value) => value.split(",", -1).iterator
+    }
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .map(lower)
+      .toSet
+    val removed = H2ServerConnection.ForbiddenResponseHeaders ++ nominatedTokens
+
+    headers.filter { case (name, value) =>
+      val nameLower = lower(name)
+      if removed.contains(nameLower) then false
+      else if nameLower == "te" then lower(value.trim) == "trailers"
+      else true
+    }
+  }
+
   /** Send a response on a stream.
+    *
+    * The `:status` pseudo-header is prepended first, and the caller-provided headers pass through
+    * [[filterResponseHeaders]] before HPACK encoding. Connection-specific fields (`connection`,
+    * `keep-alive`, `proxy-connection`, `transfer-encoding`, `upgrade`), fields nominated by any
+    * incoming `Connection` token, and any `te` header whose trimmed value is not exactly `trailers`
+    * (case-insensitive) are dropped silently; all other fields keep their order. Status, body
+    * framing, flow control, and error mapping are unchanged.
     *
     * Pending control frames are not processed here because the main loop handles all frame reading;
     * sendChunks' yield-and-recheck picks up window changes from SETTINGS processed by the main
@@ -885,7 +926,7 @@ final class H2ServerConnection private (
             Eru.unit
           } else {
             val pseudoHeaders = List((":status", status.toString))
-            val allHeaders = pseudoHeaders ++ headers
+            val allHeaders = pseudoHeaders ++ filterResponseHeaders(headers)
 
             connection.peerSettings.flatMap { peerSettings =>
               val headerBuffer = ByteBuffer.allocate(peerSettings.maxFrameSize)
@@ -1125,6 +1166,10 @@ object H2ServerConnection {
 
   /** Default request-body cap for callers that use the public `apply`/`accept` entry points. */
   private[http] val DefaultMaxRequestSize: Long = 10L * 1024 * 1024
+
+  /** Response fields forbidden on HTTP/2 regardless of `Connection` token nomination. */
+  private val ForbiddenResponseHeaders: Set[String] =
+    Set("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
 
   private def create(
     channel: WritableByteChannel & ReadableByteChannel,

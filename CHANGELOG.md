@@ -127,6 +127,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 response headers** — `H2ServerConnection.sendResponse` filters connection-specific
+  response headers before HPACK encoding per RFC 9113 Section 8.2.2. It removes `connection`,
+  `keep-alive`, `proxy-connection`, `transfer-encoding`, and `upgrade`, every field named by a
+  comma-separated token in any response `Connection` header, and any `te` field whose trimmed value
+  is not `trailers` (case-insensitive), including multi-token values such as `trailers, deflate`.
+  Filtering is silent: handler responses that carry forbidden fields no longer emit them over
+  HTTP/2, while `:status`, allowed headers, body framing, and HTTP/1.1 behavior are unchanged.
 - **HTTP/2 empty request bodies** — `H2ClientConnection.sendRequest` sends `END_STREAM` on the
   request `HEADERS` frame and no `DATA` frames when the body is absent or a present-but-empty byte
   array. HTTP/2 requests whose body is `Body.Text("")` or an empty `Body.Binary`, such as a `POST`

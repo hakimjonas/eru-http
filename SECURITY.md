@@ -120,7 +120,8 @@ does not decode.
 | PING flood budget (20/10s) | Enforced | `H2ServerConnection.Ping{Budget,WindowNanos}` | `H2PingFloodSpec` | CVE-2019-9512 |
 | Frame-size bounds enforced at read time | Enforced | (automatic, from peer settings) | `H2ServerConnectionSpec` | RFC 9113 §4.2 |
 | Pseudo-header validation (required + uniqueness + position) | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.3 |
-| Connection-specific headers in H2 rejected | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.2.2 |
+| Connection-specific request headers in H2 rejected | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.2.2 |
+| Connection-specific response headers filtered before HPACK; only exact `te: trailers` preserved | Enforced (silent filter) | (automatic) | `H2ServerConnectionSpec`, `H2ResponseHeadersSpec` | RFC 9113 §8.2.2 |
 | Server rejects client PUSH_PROMISE | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.4 |
 | Client advertises ENABLE_PUSH=0; PUSH_PROMISE and peer-initiated HEADERS are connection errors | Enforced | (automatic) | `H2PhantomDataSpec` | RFC 9113 §§6.6, 8.4 |
 | Content-Length vs DATA mismatch → RST_STREAM | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.1.1 |
