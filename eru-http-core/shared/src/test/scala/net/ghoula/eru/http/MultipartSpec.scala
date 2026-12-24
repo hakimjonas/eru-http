@@ -324,6 +324,115 @@ $binaryString\r
     assert(result.isFailure)
   }
 
+  test("Multipart.parse wraps malformed Content-Disposition as BodyDecodeError") {
+    val boundary = "----BadDispositionBoundary"
+    val content =
+      s"""--$boundary\r
+Content-Disposition: attachment; name="x"\r
+\r
+value\r
+--$boundary--\r
+"""
+
+    val body = Body.text(content, MediaType.textPlain)
+    val error = Multipart.parse(body, boundary).assertFailure
+
+    error match {
+      case HttpError.BodyDecodeError(decodeError) =>
+        assert(decodeError.message.startsWith("Failed to parse multipart body"))
+        assert(decodeError.cause.isDefined)
+      case other =>
+        fail(s"Expected HttpError.BodyDecodeError but got: $other")
+    }
+  }
+
+  test("Multipart.parse ignores invalid part Content-Type and keeps valid ones") {
+    val boundary = "----ContentTypeBoundary"
+    val content =
+      s"""--$boundary\r
+Content-Disposition: form-data; name="bad"\r
+Content-Type: not a media type\r
+\r
+bad-body\r
+--$boundary\r
+Content-Disposition: form-data; name="good"\r
+Content-Type: text/plain\r
+\r
+good-body\r
+--$boundary--\r
+"""
+
+    val body = Body.text(content, MediaType.textPlain)
+    val multipart = Multipart.parse(body, boundary).assertSuccess
+
+    assertEquals(multipart.parts.length, 2)
+    assertEquals(multipart.parts(0).contentType, Some(MediaType.applicationOctetStream))
+    assertEquals(multipart.parts(1).contentType, Some(MediaType.textPlain))
+  }
+
+  test("Multipart.parse drops invalid part headers and keeps valid ones") {
+    val boundary = "----PartHeaderBoundary"
+    val content =
+      s"""--$boundary\r
+Content-Disposition: form-data; name="fields"\r
+Bad Header: x\r
+X-Good: yes\r
+\r
+value\r
+--$boundary--\r
+"""
+
+    val body = Body.text(content, MediaType.textPlain)
+    val multipart = Multipart.parse(body, boundary).assertSuccess
+
+    assertEquals(multipart.parts.length, 1)
+    val headers = multipart.parts(0).headers
+    assert(headers.getFirst("Bad Header").isEmpty)
+    assertEquals(headers.getFirst("X-Good").map(_.value), Some("yes"))
+  }
+
+  test("Multipart.parse skips parts without Content-Disposition") {
+    val boundary = "----MissingDispositionBoundary"
+    val content =
+      s"""--$boundary\r
+Content-Type: text/plain\r
+\r
+orphan\r
+--$boundary\r
+Content-Disposition: form-data; name="kept"\r
+\r
+value\r
+--$boundary--\r
+"""
+
+    val body = Body.text(content, MediaType.textPlain)
+    val multipart = Multipart.parse(body, boundary).assertSuccess
+
+    assertEquals(multipart.parts.length, 1)
+    assertEquals(multipart.parts(0).name, "kept")
+  }
+
+  test("Multipart.parse fails when every part lacks Content-Disposition") {
+    val boundary = "----AllMissingDispositionBoundary"
+    val content =
+      s"""--$boundary\r
+Content-Type: text/plain\r
+\r
+orphan\r
+--$boundary--\r
+"""
+
+    val body = Body.text(content, MediaType.textPlain)
+    val error = Multipart.parse(body, boundary).assertFailure
+
+    error match {
+      case HttpError.BodyDecodeError(decodeError) =>
+        assertEquals(decodeError.message, "No valid parts found in multipart body")
+      case other =>
+        fail(s"Expected HttpError.BodyDecodeError but got: $other")
+    }
+  }
+
   test("Multipart round-trip: encode then decode") {
     val originalParts = List(
       Part.formField("username", "alice"),

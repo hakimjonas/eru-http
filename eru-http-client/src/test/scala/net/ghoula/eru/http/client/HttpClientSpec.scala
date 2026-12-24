@@ -489,6 +489,11 @@ class HttpClientSpec extends FunSuite {
             assertEquals(response.body.length, 10240)
             assertEquals(response.body.asString(Charset.UTF8), "x" * 10240)
             assert(response.headers.getFirst(HeaderNames.ContentEncoding).isEmpty)
+            assertEquals(response.headers.get(HeaderNames.ContentLength).map(_.size), Some(1))
+            assertEquals(
+              response.headers.getFirst(HeaderNames.ContentLength).map(_.value),
+              Some("10240")
+            )
           }
         }
         .assertSuccess
@@ -524,6 +529,12 @@ class HttpClientSpec extends FunSuite {
             } yield {
               assertEquals(response.body.length, 10240)
               assertEquals(response.body.asString(Charset.UTF8), largeText)
+              assert(response.headers.getFirst(HeaderNames.ContentEncoding).isEmpty)
+              assertEquals(response.headers.get(HeaderNames.ContentLength).map(_.size), Some(1))
+              assertEquals(
+                response.headers.getFirst(HeaderNames.ContentLength).map(_.value),
+                Some("10240")
+              )
             }
           }
           .assertSuccess

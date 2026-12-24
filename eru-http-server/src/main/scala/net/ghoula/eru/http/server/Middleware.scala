@@ -95,13 +95,12 @@ object Middleware {
 
   /** Simple logging without error handling (fails silently). */
   inline def loggingSimple(log: String => Unit): Middleware = handler =>
-    req => {
-      Eru.effect(log(s"${req.method} ${req.uri.path}")).attempt.unsafeRunSync()
-      handler(req).flatMap { resp =>
-        Eru.effect(log(s"  -> ${resp.status}")).attempt.unsafeRunSync()
-        Eru.succeed(resp)
+    req =>
+      Eru.effect(log(s"${req.method} ${req.uri.path}")).attempt.flatMap { _ =>
+        handler(req).flatMap { resp =>
+          Eru.effect(log(s"  -> ${resp.status}")).attempt.map(_ => resp)
+        }
       }
-    }
 
   /** CORS (Cross-Origin Resource Sharing) middleware.
     *

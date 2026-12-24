@@ -3,6 +3,7 @@ package net.ghoula.eru.http.server
 import munit.FunSuite
 
 import java.nio.charset.StandardCharsets
+import scala.collection.mutable.ListBuffer
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
@@ -135,6 +136,90 @@ class MiddlewareSpec extends FunSuite {
 
     assert(logs.exists(_.contains("GET /not-found")))
     assert(logs.exists(_.contains("404")))
+  }
+
+  test("Middleware - loggingSimple preserves request, handler, response order") {
+    val events = ListBuffer.empty[String]
+
+    val handler: RequestHandler = _ =>
+      Eru.effect { events += "handler" }
+        .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+        .map(_ => Response(StatusCode.Ok, Headers.empty, Body.text("ok")))
+
+    val app = Middleware.loggingSimple(msg => events += msg).apply(handler)
+
+    val response = app(Request.get(uri("http://localhost/ordered"))).assertSuccess
+
+    assertEquals(events.length, 3)
+    assert(events(0).contains("GET /ordered"))
+    assertEquals(events(1), "handler")
+    assert(events(2).contains("200"))
+    response.body match {
+      case Body.Text(value, _, _) => assertEquals(value, "ok")
+      case other => fail(s"Expected Body.Text but got: $other")
+    }
+  }
+
+  test("Middleware - loggingSimple swallows request and response log failures") {
+    var handlerRan = false
+
+    val handler: RequestHandler = _ =>
+      Eru.effect { handlerRan = true }
+        .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+        .map(_ => Response(StatusCode.Ok, Headers.empty, Body.text("ok")))
+
+    val app = Middleware
+      .loggingSimple(_ => throw new RuntimeException("log failed"))
+      .apply(handler)
+
+    val response = app(Request.get(uri("http://localhost/failing-log"))).assertSuccess
+
+    assert(handlerRan)
+    assertEquals(response.status, StatusCode.Ok)
+    response.body match {
+      case Body.Text(value, _, _) => assertEquals(value, "ok")
+      case other => fail(s"Expected Body.Text but got: $other")
+    }
+  }
+
+  test("Middleware - loggingSimple keeps the response when only the response log throws") {
+    val events = ListBuffer.empty[String]
+    var calls = 0
+
+    val log: String => Unit = msg => {
+      calls += 1
+      if calls == 2 then throw new RuntimeException("response log failed")
+      events += msg
+    }
+
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text("ok")))
+
+    val app = Middleware.loggingSimple(log).apply(handler)
+
+    val response = app(Request.get(uri("http://localhost/second-log-failure"))).assertSuccess
+
+    assertEquals(calls, 2)
+    assertEquals(events.length, 1)
+    assert(events.head.contains("GET /second-log-failure"))
+    assertEquals(response.status, StatusCode.Ok)
+  }
+
+  test("Middleware - loggingSimple propagates a handler failure without a response log") {
+    val events = ListBuffer.empty[String]
+
+    val handler: RequestHandler = _ => Eru.fail(HttpError.InvalidRequest(InvalidRequest("bad input", "RFC 9110")))
+
+    val app = Middleware.loggingSimple(msg => events += msg).apply(handler)
+
+    val error = app(Request.get(uri("http://localhost/fail"))).assertFailure
+
+    error match {
+      case HttpError.InvalidRequest(invalid) =>
+        assertEquals(invalid.reason, "bad input")
+      case other => fail(s"Expected HttpError.InvalidRequest but got: $other")
+    }
+    assertEquals(events.length, 1)
+    assert(events.head.contains("GET /fail"))
   }
 
   test("Middleware - cors adds CORS headers to response") {

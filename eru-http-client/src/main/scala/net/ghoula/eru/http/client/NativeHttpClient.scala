@@ -1041,8 +1041,9 @@ private[client] final class NativeHttpClient(
     *
     * If Content-Encoding header is present and matches a supported encoding (gzip, deflate, br),
     * decompress the body and remove the Content-Encoding header. For binary bodies the
-    * Content-Length header is updated to the decompressed length; for streams it is removed because
-    * the length becomes unknown. `identity` and unsupported encodings return the body unchanged.
+    * Content-Length header is replaced with the decompressed length; for streams it is removed
+    * because the length becomes unknown. `identity` and unsupported encodings return the body
+    * unchanged.
     */
   private def decompressResponse(response: Response[Body]): Eru[HttpError, Response[Body]] = {
     response.headers.getFirst(HeaderNames.ContentEncoding) match {
@@ -1076,23 +1077,24 @@ private[client] final class NativeHttpClient(
                   .decompress(bytes, enc, config.maxDecompressedBytes)
                   .flatMap { decompressed =>
                     val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
-                    val updatedHeaders = response.headers.getFirst(HeaderNames.ContentLength) match {
-                      case Some(_) =>
-                        headersWithoutEncoding
-                          .add(HeaderNames.ContentLength, decompressed.length.toString)
-                          .attempt
-                          .unsafeRunSync() match {
-                          case Result.Success(h) => h
-                          case Result.Failure(_) => headersWithoutEncoding
-                        }
-                      case None => headersWithoutEncoding
-                    }
-                    Eru.succeed(
+                    val updatedHeaders =
+                      response.headers.getFirst(HeaderNames.ContentLength) match {
+                        case Some(_) =>
+                          headersWithoutEncoding
+                            .set(HeaderNames.ContentLength, decompressed.length.toString)
+                            .attempt
+                            .map {
+                              case Result.Success(h) => h
+                              case Result.Failure(_) => headersWithoutEncoding
+                            }
+                        case None => Eru.succeed(headersWithoutEncoding)
+                      }
+                    updatedHeaders.map { headers =>
                       response.copy(
-                        headers = updatedHeaders,
+                        headers = headers,
                         body = Body.Binary(decompressed, mediaType)
                       )
-                    )
+                    }
                   }
                   .mapError(decompressionFailure)
 

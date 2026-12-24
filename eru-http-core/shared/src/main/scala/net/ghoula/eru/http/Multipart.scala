@@ -452,6 +452,70 @@ object Multipart {
     }
   }
 
+  private final case class RawPart(headerLines: List[String], bodyBytes: Bytes)
+
+  private final case class PartFields(
+    name: Option[String] = None,
+    filename: Option[String] = None,
+    contentType: Option[MediaType] = None,
+    headers: List[(String, String)] = Nil
+  )
+
+  private def wrapMultipartBodyError(error: HttpError): HttpError = {
+    val cause = EruException(error)
+    HttpError.BodyDecodeError(
+      DecodeError(s"Failed to parse multipart body: ${cause.getMessage}", Some(cause))
+    )
+  }
+
+  private def parsePartFields(rawPart: RawPart): Eru[HttpError, PartFields] =
+    rawPart.headerLines.foldLeft(Eru.succeed(PartFields())) { (accEru, line) =>
+      accEru.flatMap { acc =>
+        val colonIndex = line.indexOf(':')
+        if colonIndex > 0 then {
+          val headerName = line.substring(0, colonIndex).trim
+          val headerValue = line.substring(colonIndex + 1).trim
+
+          headerName.toLowerCase(java.util.Locale.ROOT) match {
+            case "content-disposition" =>
+              Part
+                .parseContentDisposition(headerValue)
+                .map { case (n, fn) => acc.copy(name = Some(n), filename = fn) }
+                .mapError(wrapMultipartBodyError)
+            case "content-type" =>
+              MediaType.parse(headerValue).attempt.map {
+                case Result.Success(mt) => acc.copy(contentType = Some(mt))
+                case Result.Failure(_) => acc
+              }
+            case _ =>
+              Eru.succeed(acc.copy(headers = acc.headers :+ (headerName -> headerValue)))
+          }
+        } else Eru.succeed(acc)
+      }
+    }
+
+  private def buildPartHeaders(entries: List[(String, String)]): Eru[HttpError, Headers] =
+    entries.foldLeft(Eru.succeed(Headers.empty): Eru[HttpError, Headers]) { (headersEru, entry) =>
+      val (name, value) = entry
+      headersEru.flatMap { headers =>
+        headers.add(name, value).attempt.map {
+          case Result.Success(updated) => updated
+          case Result.Failure(_) => headers
+        }
+      }
+    }
+
+  private def buildPart(fields: PartFields, bodyBytes: Bytes): Eru[HttpError, Option[Part]] =
+    buildPartHeaders(fields.headers).map { headers =>
+      fields.name.map { name =>
+        val partBody = fields.contentType match {
+          case Some(ct) => Body.Binary(bodyBytes, Some(ct))
+          case None => Body.Binary(bodyBytes, Some(MediaType.applicationOctetStream))
+        }
+        Part(name, headers, fields.filename, partBody)
+      }
+    }
+
   /** Parses multipart bytes with a given boundary.
     *
     * Content is decoded as ISO-8859-1 to preserve arbitrary binary data. Raw parts are matched
@@ -465,99 +529,54 @@ object Multipart {
     *   the parsed Multipart or an error
     */
   private def parseBytes(bytes: Bytes, boundary: String): Eru[HttpError, Multipart] = {
-    Eru.effect {
-      val content = bytes.asString(Charset.ISO_8859_1)
+    val boundaryMarker = s"--$boundary"
+    val finalBoundaryMarker = s"--$boundary--"
 
-      val boundaryMarker = s"--$boundary"
-      val finalBoundaryMarker = s"--$boundary--"
+    val rawPartsEru: Eru[HttpError, List[RawPart]] =
+      Eru.effect {
+        val content = bytes.asString(Charset.ISO_8859_1)
+        content.split(s"(?=--$boundary)").toList.flatMap { rawPart =>
+          if rawPart.startsWith(boundaryMarker) && !rawPart.startsWith(finalBoundaryMarker) then {
+            val withoutBoundary = rawPart.substring(boundaryMarker.length).stripPrefix("\r\n").stripPrefix("\n")
 
-      val rawParts = content.split(s"(?=--$boundary)")
-
-      val parts = scala.collection.mutable.ListBuffer[Part]()
-
-      rawParts.foreach { rawPart =>
-        if rawPart.startsWith(boundaryMarker) && !rawPart.startsWith(finalBoundaryMarker) then {
-          val withoutBoundary = rawPart.substring(boundaryMarker.length).stripPrefix("\r\n").stripPrefix("\n")
-
-          val headerBodySplit = withoutBoundary.indexOf("\r\n\r\n") match {
-            case -1 => withoutBoundary.indexOf("\n\n")
-            case i => i
-          }
-
-          if headerBodySplit >= 0 then {
-            val headerSection = withoutBoundary.substring(0, headerBodySplit)
-            val separatorLen = if withoutBoundary.substring(headerBodySplit).startsWith("\r\n\r\n") then 4 else 2
-            val bodySection = withoutBoundary.substring(headerBodySplit + separatorLen)
-
-            val headerLines = headerSection.split("\r?\n")
-            var name: Option[String] = None
-            var filename: Option[String] = None
-            var contentType: Option[MediaType] = None
-            val partHeaders = scala.collection.mutable.ListBuffer[(String, String)]()
-
-            headerLines.foreach { line =>
-              val colonIndex = line.indexOf(':')
-              if colonIndex > 0 then {
-                val headerName = line.substring(0, colonIndex).trim
-                val headerValue = line.substring(colonIndex + 1).trim
-
-                headerName.toLowerCase(java.util.Locale.ROOT) match {
-                  case "content-disposition" =>
-                    Part.parseContentDisposition(headerValue).unsafeRunSync() match {
-                      case (n, fn) =>
-                        name = Some(n)
-                        filename = fn
-                    }
-                  case "content-type" =>
-                    MediaType.parse(headerValue).attempt.unsafeRunSync() match {
-                      case Result.Success(mt) => contentType = Some(mt)
-                      case Result.Failure(_) =>
-                    }
-                  case _ =>
-                    partHeaders += ((headerName, headerValue))
-                }
-              }
+            val headerBodySplit = withoutBoundary.indexOf("\r\n\r\n") match {
+              case -1 => withoutBoundary.indexOf("\n\n")
+              case i => i
             }
 
-            var cleanBodySection = bodySection
-            if cleanBodySection.endsWith("\r\n") then {
-              cleanBodySection = cleanBodySection.substring(0, cleanBodySection.length - 2)
-            } else if cleanBodySection.endsWith("\n") then {
-              cleanBodySection = cleanBodySection.substring(0, cleanBodySection.length - 1)
-            }
+            if headerBodySplit >= 0 then {
+              val headerSection = withoutBoundary.substring(0, headerBodySplit)
+              val separatorLen = if withoutBoundary.substring(headerBodySplit).startsWith("\r\n\r\n") then 4 else 2
+              val bodySection = withoutBoundary.substring(headerBodySplit + separatorLen)
+              val headerLines = headerSection.split("\r?\n").toList
 
-            val bodyBytes = Bytes.fromString(cleanBodySection, Charset.ISO_8859_1)
+              val cleanBodySection =
+                if bodySection.endsWith("\r\n") then bodySection.substring(0, bodySection.length - 2)
+                else if bodySection.endsWith("\n") then bodySection.substring(0, bodySection.length - 1)
+                else bodySection
 
-            name match {
-              case Some(n) =>
-                val partBody = contentType match {
-                  case Some(ct) => Body.Binary(bodyBytes, Some(ct))
-                  case None => Body.Binary(bodyBytes, Some(MediaType.applicationOctetStream))
-                }
-
-                val headers = partHeaders.foldLeft(Headers.empty) { case (h, (name, value)) =>
-                  h.add(name, value).attempt.unsafeRunSync() match {
-                    case Result.Success(updated) => updated
-                    case Result.Failure(_) => h
-                  }
-                }
-
-                parts += Part(n, headers, filename, partBody)
-              case None =>
-            }
-          }
+              val bodyBytes = Bytes.fromString(cleanBodySection, Charset.ISO_8859_1)
+              Some(RawPart(headerLines, bodyBytes))
+            } else None
+          } else None
         }
+      }.mapError { e =>
+        HttpError.BodyDecodeError(
+          DecodeError(s"Failed to parse multipart body: ${e.getMessage}", Some(e))
+        )
       }
 
-      parts.toList
-    }.mapError { e =>
-      HttpError.BodyDecodeError(
-        DecodeError(s"Failed to parse multipart body: ${e.getMessage}", Some(e))
-      )
-    }.flatMap { partList =>
-      if partList.isEmpty then
-        Eru.fail(HttpError.BodyDecodeError(DecodeError("No valid parts found in multipart body")))
-      else Eru.succeed(Multipart(partList, boundary))
+    rawPartsEru.flatMap { rawParts =>
+      Eru
+        .foreach(rawParts) { rawPart =>
+          parsePartFields(rawPart).flatMap(fields => buildPart(fields, rawPart.bodyBytes))
+        }
+        .flatMap { parsedParts =>
+          val partList = parsedParts.flatten
+          if partList.isEmpty then
+            Eru.fail(HttpError.BodyDecodeError(DecodeError("No valid parts found in multipart body")))
+          else Eru.succeed(Multipart(partList, boundary))
+        }
     }
   }
 
