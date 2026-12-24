@@ -57,6 +57,39 @@ class H2ClientConnectionSpec extends FunSuite {
     override def close(): Unit = _isOpen = false
   }
 
+  private val status200Block = Array(0x88.toByte)
+
+  private def encodeHeaderBlock(headers: List[(String, String)]): Array[Byte] = {
+    val buffer = ByteBuffer.allocate(4096)
+    val _ = new HpackEncoder().encode(headers, buffer).assertSuccess
+    buffer.flip()
+    val block = new Array[Byte](buffer.remaining)
+    buffer.get(block)
+    block
+  }
+
+  private def encodeHeaderChunks(chunks: List[List[(String, String)]]): List[Array[Byte]] = {
+    val encoder = new HpackEncoder()
+    chunks.map { headers =>
+      val buffer = ByteBuffer.allocate(4096)
+      val _ = encoder.encode(headers, buffer).assertSuccess
+      buffer.flip()
+      val block = new Array[Byte](buffer.remaining)
+      buffer.get(block)
+      block
+    }
+  }
+
+  private def encodeFrames(frames: List[H2ParsedFrame]): Array[Byte] = {
+    val encoded = frames.map(H2FrameCodec.encode)
+    val buffer = ByteBuffer.allocate(encoded.map(_.remaining).sum)
+    encoded.foreach(buffer.put)
+    buffer.flip()
+    val bytes = new Array[Byte](buffer.remaining)
+    buffer.get(bytes)
+    bytes
+  }
+
   // ============================================================================
   // Connection Creation
   // ============================================================================
@@ -465,5 +498,177 @@ class H2ClientConnectionSpec extends FunSuite {
     val protocols = SSLSocketChannel.Http1Protocols
     assertEquals(protocols.length, 1)
     assertEquals(protocols.head, "http/1.1")
+  }
+
+  // ============================================================================
+  // Trailer HEADERS across CONTINUATION frames
+  // ============================================================================
+
+  test("receiveResponse assembles a trailer HEADERS block split across CONTINUATION frames") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 3)
+
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val first = trailer.length / 3
+    val second = (2 * trailer.length) / 3
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer.take(first), endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.slice(first, second), endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(second), endHeaders = true),
+      H2FrameCodec.headersFrame(3, status200Block, endStream = true, endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (headers, body) = conn.receiveResponse(1, 1024L).assertSuccess
+    assertEquals(headers.find(_._1 == ":status").map(_._2), Some("200"))
+    assertEquals(body.map(bytes => new String(bytes, "UTF-8")), Some("body"))
+    val secondResponse = conn.receiveResponse(3, 1024L).assertSuccess
+    assertEquals(secondResponse._1.find(_._1 == ":status").map(_._2), Some("200"))
+  }
+
+  test("receiveResponse rejects a trailer HEADERS without END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer, endStream = false, endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+        assert(message.contains("without END_STREAM"), message)
+      case other => fail(s"Expected ProtocolViolation(PROTOCOL_ERROR), got $other")
+    }
+  }
+
+  test("receiveResponse rejects a split trailer HEADERS without END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = false, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+        assert(message.contains("without END_STREAM"), message)
+      case other => fail(s"Expected ProtocolViolation(PROTOCOL_ERROR), got $other")
+    }
+  }
+
+  test("receiveResponse rejects a pseudo-header in a single-frame trailer block") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value"), (":path", "/evil")))
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer, endStream = true, endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+        assert(message.contains("Pseudo-header"), message)
+      case other => fail(s"Expected ProtocolViolation(PROTOCOL_ERROR), got $other")
+    }
+  }
+
+  test("receiveResponse rejects a pseudo-header in a split trailer CONTINUATION fragment") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val fragments = encodeHeaderChunks(List(List(("x-trailer", "value")), List((":path", "/evil"))))
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, fragments.head, endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, fragments(1), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+        assert(message.contains("Pseudo-header"), message)
+      case other => fail(s"Expected ProtocolViolation(PROTOCOL_ERROR), got $other")
+    }
+  }
+
+  test("receiveResponse rejects a frame interleaved in a split trailer block") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+      H2FrameCodec.pingFrame(Array.fill[Byte](8)(0), ack = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+        assert(message.toLowerCase(java.util.Locale.ROOT).contains("interleaved"), message)
+      case other => fail(s"Expected ProtocolViolation(PROTOCOL_ERROR), got $other")
+    }
+  }
+
+  test("receiveResponse rejects a wrong-stream CONTINUATION during a split trailer block") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(3, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+        assert(message.contains("CONTINUATION"), message)
+      case other => fail(s"Expected ProtocolViolation(PROTOCOL_ERROR), got $other")
+    }
+  }
+
+  test("receiveResponse rejects a split trailer block exceeding maxHeaderListSize") {
+    val channel = new MockChannel()
+    val settings = H2Settings.create(maxHeaderListSize = 100).assertSuccess
+    val conn = H2ClientConnection(channel, settings).assertSuccess
+    val _ = conn.sendRequest("GET", "/", "localhost").assertSuccess
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, new Array[Byte](60), endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, new Array[Byte](60), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    conn.receiveResponse(1, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.EnhanceYourCalm)) =>
+        assert(message.contains("maxHeaderListSize"), message)
+      case other => fail(s"Expected ProtocolViolation(ENHANCE_YOUR_CALM), got $other")
+    }
   }
 }

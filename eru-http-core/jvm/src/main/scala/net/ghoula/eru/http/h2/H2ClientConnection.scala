@@ -47,8 +47,12 @@ final class H2ClientConnection private (
   private val completedResponses =
     new java.util.concurrent.ConcurrentHashMap[Int, (List[(String, String)], Option[Array[Byte]])]()
 
-  /** Header block being assembled across CONTINUATION frames: stream ID, END_STREAM, bytes. */
-  private var pendingHeaderBlock: Option[(Int, Boolean, java.io.ByteArrayOutputStream)] = None
+  /** Header block being assembled across CONTINUATION frames.
+    *
+    * Tuple fields: stream ID, END_STREAM, whether the block is a trailer or informational block,
+    * accumulated bytes.
+    */
+  private var pendingHeaderBlock: Option[(Int, Boolean, Boolean, java.io.ByteArrayOutputStream)] = None
 
   private val SettingsBudget = 50
   private val SettingsWindowNanos = 10L * 1_000_000_000L
@@ -475,6 +479,46 @@ final class H2ClientConnection private (
     }
   }
 
+  /** Decode and apply a trailer or informational header block for a stream. */
+  private def handleTrailerHeaders(
+    sid: Int,
+    headerBlock: Array[Byte],
+    isEndStream: Boolean,
+    targetStreamId: Int
+  ): Eru[H2Error, Option[(List[(String, String)], Option[Array[Byte]])]] = {
+    val buffer = ByteBuffer.wrap(headerBlock)
+    connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
+      val headerList = decoded.map { case (name, value, _) => (name, value) }
+      headerList.find(_._1 == ":status") match {
+        case Some((":status", value)) if value.startsWith("1") =>
+          Eru.succeed(None)
+        case Some(_) =>
+          Eru.fail(
+            H2Error.ProtocolViolation(
+              s"Second final header block on stream $sid",
+              H2ErrorCode.ProtocolError
+            )
+          )
+        case None =>
+          if headerList.exists { case (name, _) => name.startsWith(":") } then
+            Eru.fail(
+              H2Error.ProtocolViolation(
+                "Pseudo-header in trailers",
+                H2ErrorCode.ProtocolError
+              )
+            )
+          else if isEndStream then completeResponse(sid, targetStreamId)
+          else
+            Eru.fail(
+              H2Error.ProtocolViolation(
+                s"Trailer block on stream $sid without END_STREAM",
+                H2ErrorCode.ProtocolError
+              )
+            )
+      }
+    }
+  }
+
   /** Assemble the response for a stream that has reached END_STREAM: initial headers + body. */
   private def completeResponse(
     sid: Int,
@@ -509,7 +553,7 @@ final class H2ClientConnection private (
     frame match {
       case cont: ContinuationFrame =>
         pendingHeaderBlock match {
-          case Some((sid, endStream, block)) if sid == cont.streamId =>
+          case Some((sid, endStream, isTrailer, block)) if sid == cont.streamId =>
             val max = connection.localSettings.maxHeaderListSize
             if block.size().toLong + cont.headerBlock.length > max then
               Eru.fail(
@@ -522,10 +566,11 @@ final class H2ClientConnection private (
               block.write(cont.headerBlock)
               if cont.isEndHeaders then {
                 pendingHeaderBlock = None
-                handleHeaders(sid, block.toByteArray, endStream, targetStreamId)
+                if isTrailer then handleTrailerHeaders(sid, block.toByteArray, endStream, targetStreamId)
+                else handleHeaders(sid, block.toByteArray, endStream, targetStreamId)
               } else Eru.succeed(None)
             }
-          case Some((sid, _, _)) =>
+          case Some((sid, _, _, _)) =>
             Eru.fail(
               H2Error.ProtocolViolation(
                 s"CONTINUATION on stream ${cont.streamId} while stream $sid has an open header block",
@@ -552,29 +597,21 @@ final class H2ClientConnection private (
       case headers: HeadersFrame if pendingHeaders.containsKey(headers.streamId) =>
         // A HEADERS frame after the initial header block is either an informational response or
         // the trailer section. Trailers have no :status; informational blocks do.
-        val buffer = ByteBuffer.wrap(headers.headerBlock)
-        connection.decodeHeaders(buffer).mapError(_.toH2Error).flatMap { decoded =>
-          val headerList = decoded.map { case (name, value, _) => (name, value) }
-          headerList.find(_._1 == ":status") match {
-            case Some((":status", value)) if value.startsWith("1") =>
-              Eru.succeed(None)
-            case Some(_) =>
-              Eru.fail(
-                H2Error.ProtocolViolation(
-                  s"Second final header block on stream ${headers.streamId}",
-                  H2ErrorCode.ProtocolError
-                )
-              )
-            case None =>
-              if headers.isEndStream then completeResponse(headers.streamId, targetStreamId)
-              else
-                Eru.fail(
-                  H2Error.ProtocolViolation(
-                    s"Trailer block on stream ${headers.streamId} without END_STREAM",
-                    H2ErrorCode.ProtocolError
-                  )
-                )
-          }
+        if headers.isEndHeaders then
+          handleTrailerHeaders(headers.streamId, headers.headerBlock, headers.isEndStream, targetStreamId)
+        else if headers.headerBlock.length.toLong > connection.localSettings.maxHeaderListSize then
+          Eru.fail(
+            H2Error.ProtocolViolation(
+              s"Header block on stream ${headers.streamId} exceeds maxHeaderListSize " +
+                s"${connection.localSettings.maxHeaderListSize}",
+              H2ErrorCode.EnhanceYourCalm
+            )
+          )
+        else {
+          val block = new java.io.ByteArrayOutputStream()
+          block.write(headers.headerBlock)
+          pendingHeaderBlock = Some((headers.streamId, headers.isEndStream, true, block))
+          Eru.succeed(None)
         }
 
       case headers: HeadersFrame if headers.streamId % 2 == 0 =>
@@ -602,7 +639,7 @@ final class H2ClientConnection private (
         } else {
           val block = new java.io.ByteArrayOutputStream()
           block.write(headers.headerBlock)
-          pendingHeaderBlock = Some((headers.streamId, headers.isEndStream, block))
+          pendingHeaderBlock = Some((headers.streamId, headers.isEndStream, false, block))
           Eru.succeed(None)
         }
 

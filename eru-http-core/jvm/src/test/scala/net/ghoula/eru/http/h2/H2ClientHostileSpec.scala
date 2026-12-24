@@ -375,4 +375,107 @@ class H2ClientHostileSpec extends HostileTestBase {
       }
     }
   }
+
+  test("a split trailer block with a pseudo-header in its CONTINUATION is rejected") {
+    requireHostileMode()
+    val regular = headerBlock(List(("x-trailer", "value")))
+    val pseudo = headerBlock(List((":path", "/evil")))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, regular, endStream = true, endHeaders = false)
+      wire.continuation(1, pseudo, endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("Pseudo-header"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a pseudo-header trailer, got $other")
+      }
+    }
+  }
+
+  test("a frame interleaved in a split trailer block is a connection protocol error") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer.take(trailer.length / 2), endStream = true, endHeaders = false)
+      wire.data(3, "x".getBytes("UTF-8"), endStream = false)
+      wire.continuation(1, trailer.drop(trailer.length / 2), endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.toLowerCase(java.util.Locale.ROOT).contains("interleaved"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for an interleaved trailer frame, got $other")
+      }
+    }
+  }
+
+  test("a wrong-stream CONTINUATION during a split trailer block is rejected") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer, endStream = true, endHeaders = false)
+      wire.continuation(3, Array(0x88.toByte), endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("CONTINUATION"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a wrong-stream CONTINUATION, got $other")
+      }
+    }
+  }
+
+  test("a split trailer block without END_STREAM is rejected") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value")))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer.take(trailer.length / 2), endStream = false, endHeaders = false)
+      wire.continuation(1, trailer.drop(trailer.length / 2), endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("without END_STREAM"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a trailer without END_STREAM, got $other")
+      }
+    }
+  }
+
+  test("a single-frame trailer block with a pseudo-header is rejected") {
+    requireHostileMode()
+    val trailer = headerBlock(List(("x-trailer", "value"), (":path", "/evil")))
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, trailer, endStream = true, endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.ProtocolError)) =>
+          assert(message.contains("Pseudo-header"), message)
+        case other => fail(s"expected PROTOCOL_ERROR for a pseudo-header trailer, got $other")
+      }
+    }
+  }
+
+  test("a split trailer block exceeding maxHeaderListSize fails without completing the response") {
+    requireHostileMode()
+    val settings = H2Settings.create(maxHeaderListSize = 100).assertSuccess
+    withConnection(settings) { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "body".getBytes("UTF-8"), endStream = false)
+      wire.headers(1, new Array[Byte](60), endStream = true, endHeaders = false)
+      wire.continuation(1, new Array[Byte](60), endHeaders = true)
+    } { (conn, _) =>
+      receive(conn, 1) match {
+        case Outcome.H2(H2Error.ProtocolViolation(message, H2ErrorCode.EnhanceYourCalm)) =>
+          assert(message.contains("maxHeaderListSize"), message)
+        case other => fail(s"expected ENHANCE_YOUR_CALM for an oversized trailer block, got $other")
+      }
+    }
+  }
 }
