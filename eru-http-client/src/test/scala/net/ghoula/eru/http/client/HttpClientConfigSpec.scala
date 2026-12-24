@@ -16,7 +16,7 @@ class HttpClientConfigSpec extends FunSuite {
     assertEquals(config.followRedirects, true)
     assertEquals(config.maxRedirects, 5)
     assertEquals(config.enableHttp2, true)
-    assertEquals(config.userAgent, Some("eru-http/0.1.0"))
+    assertEquals(config.userAgent, Some("eru-http/1.0.0-alpha.9"))
   }
 
   test("HttpClientConfig - lowLatency preset optimizes for speed") {

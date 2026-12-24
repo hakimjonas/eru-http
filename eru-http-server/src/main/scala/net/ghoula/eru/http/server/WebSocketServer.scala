@@ -187,8 +187,8 @@ object WebSocketServer {
     config.allowedOrigins match {
       case None => None
       case Some(allowed) =>
-        val origin = request.headers.getFirst(HeaderNames.Origin).map(_.value.trim.toLowerCase)
-        val allowedLower = allowed.map(_.trim.toLowerCase).toSet
+        val origin = request.headers.getFirst(HeaderNames.Origin).map(_.value.trim.toLowerCase(java.util.Locale.ROOT))
+        val allowedLower = allowed.map(_.trim.toLowerCase(java.util.Locale.ROOT)).toSet
         origin match {
           case Some(o) if allowedLower.contains(o) => None
           case _ =>

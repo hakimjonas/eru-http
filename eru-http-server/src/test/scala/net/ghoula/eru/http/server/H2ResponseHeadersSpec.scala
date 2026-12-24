@@ -229,6 +229,13 @@ class H2ResponseHeadersSpec extends FunSuite {
       }
     }.assertSuccess
 
+  private def withTurkishLocale[A](body: => A): A = {
+    val previous = java.util.Locale.getDefault
+    java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+    try body
+    finally java.util.Locale.setDefault(previous)
+  }
+
   private def headersFrom(pairs: List[(String, String)]): Headers =
     pairs.foldLeft(Headers.empty: Headers) { case (headers, (name, value)) =>
       headers.add(name, value).assertSuccess
@@ -286,6 +293,18 @@ class H2ResponseHeadersSpec extends FunSuite {
       ),
       s"unexpected regular headers: ${resp.decodedHeaders}"
     )
+  }
+
+  test("HTTP/2 response header names fold with Locale.ROOT under Turkish default locale") {
+    val responseHeaders = headersFrom(List("If-None-Match" -> "\"v1\""))
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, responseHeaders, Body.text("ok")))
+
+    withTurkishLocale {
+      val resp = performGet(handler)
+
+      assertEquals(resp.status, Some(200), s"expected 200; frames: ${describe(resp.frames)}")
+      assertEquals(resp.header("if-none-match"), Some("\"v1\""), s"unexpected headers: ${resp.decodedHeaders}")
+    }
   }
 
   test("HTTP/2 response preserves Content-Length on a valid fixed response") {

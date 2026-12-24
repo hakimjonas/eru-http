@@ -28,6 +28,13 @@ class HttpParserSpec extends FunSuite {
   private def reader(bytes: String): BufferedSocketReader =
     new BufferedSocketReader(new MockChannel(bytes.getBytes("UTF-8")))
 
+  private def withTurkishLocale[A](body: => A): A = {
+    val previous = java.util.Locale.getDefault
+    java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+    try body
+    finally java.util.Locale.setDefault(previous)
+  }
+
   // ===== Baseline parsing =====
 
   test("parseRequest parses a simple GET") {
@@ -263,6 +270,20 @@ class HttpParserSpec extends FunSuite {
         assertEquals(e.reason, "Bare LF line ending")
         assertEquals(e.rfc, "RFC 9112 Section 2.2")
       case other => fail(s"Expected InvalidRequest, got $other")
+    }
+  }
+
+  test("parseRequest folds header names with Locale.ROOT under Turkish default locale") {
+    withTurkishLocale {
+      val req =
+        "GET / HTTP/1.1\r\nHost: example.com\r\nIf-None-Match: \"v1\"\r\nX-Inline-ID: abc\r\n\r\n"
+      val request = HttpParser.parseRequest(reader(req)).assertSuccess
+      assert(request.headers.getFirst("if-none-match").exists(_.value == "\"v1\""))
+      assert(request.headers.getFirst("x-inline-id").exists(_.value == "abc"))
+      val names = request.headers.toList.map(_._1)
+      assert(names.contains("If-None-Match"), s"stored header names: $names")
+      assert(names.contains("X-Inline-ID"), s"stored header names: $names")
+      assert(names.forall(_.forall(c => c < 128)), s"non-ASCII header name stored: $names")
     }
   }
 }

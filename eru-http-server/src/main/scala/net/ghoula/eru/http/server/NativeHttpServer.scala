@@ -617,7 +617,9 @@ private[server] final class NativeHttpServer(
 
           resolvedEffect.flatMap { resolved =>
             val statusCode = resolved.status.value
-            val responseHeaders = resolved.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
+            val responseHeaders = resolved.headers.toList.map { case (name, value) =>
+              (name.toLowerCase(java.util.Locale.ROOT), value)
+            }
 
             val bodyBytes = resolved.body match {
               case Body.Empty => None
@@ -1118,11 +1120,13 @@ private[server] final class NativeHttpServer(
     * keep-alive; HTTP/1.0 stays open only when the response explicitly says `keep-alive`.
     */
   private def shouldKeepAlive(request: Request[Body], response: Response[Body]): Boolean = {
-    val responseConnection = response.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase)
+    val responseConnection =
+      response.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase(java.util.Locale.ROOT))
 
     if responseConnection.contains("close") then false
     else {
-      val requestConnection = request.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase)
+      val requestConnection =
+        request.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase(java.util.Locale.ROOT))
 
       if requestConnection.contains("close") then false
       else {
@@ -1266,7 +1270,8 @@ private[server] final class NativeHttpServer(
       if resp.headers.contains(HeaderNames.Connection) then {
         Eru.succeed(resp)
       } else {
-        val requestConnection = request.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase)
+        val requestConnection =
+          request.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase(java.util.Locale.ROOT))
         val connectionValue = if requestConnection.contains("close") then "close" else "keep-alive"
 
         resp.headers

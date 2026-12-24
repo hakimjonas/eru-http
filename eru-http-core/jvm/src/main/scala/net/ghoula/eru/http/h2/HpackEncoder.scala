@@ -55,7 +55,7 @@ final class HpackEncoder(maxDynamicTableSize: Int = HpackDynamicTable.DefaultMax
     headers match {
       case Nil => Eru.succeed(totalBytes)
       case (name, value) :: rest =>
-        val isSensitive = sensitive.contains(name.toLowerCase)
+        val isSensitive = sensitive.contains(name.toLowerCase(java.util.Locale.ROOT))
         encodeHeader(name, value, isSensitive, buffer).flatMap { bytes =>
           encodeLoop(rest, buffer, sensitive, totalBytes + bytes)
         }
@@ -78,7 +78,7 @@ final class HpackEncoder(maxDynamicTableSize: Int = HpackDynamicTable.DefaultMax
     sensitive: Boolean,
     buffer: ByteBuffer
   ): Eru[HpackError, Int] = {
-    val normalizedName = name.toLowerCase
+    val normalizedName = name.toLowerCase(java.util.Locale.ROOT)
 
     if sensitive then {
       encodeLiteralNeverIndexed(normalizedName, value, buffer)

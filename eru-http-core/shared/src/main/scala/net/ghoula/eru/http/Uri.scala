@@ -105,7 +105,7 @@ object Uri {
       if colonIdx > 0 then {
         val potentialScheme = uri.substring(0, colonIdx)
         if isValidScheme(potentialScheme) then {
-          schemeOpt = Some(potentialScheme.toLowerCase)
+          schemeOpt = Some(potentialScheme.toLowerCase(java.util.Locale.ROOT))
           pos = colonIdx + 1
         }
       }
@@ -552,7 +552,7 @@ object Uri {
       } else if !isValidScheme(newScheme) then {
         Eru.fail(InvalidUri(newScheme, "Scheme must start with a letter"))
       } else {
-        Eru.succeed(uri.copy(scheme = Some(newScheme.toLowerCase)))
+        Eru.succeed(uri.copy(scheme = Some(newScheme.toLowerCase(java.util.Locale.ROOT))))
       }
     }
 

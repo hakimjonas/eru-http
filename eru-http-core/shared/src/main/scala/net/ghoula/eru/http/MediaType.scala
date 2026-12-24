@@ -207,7 +207,7 @@ object MediaType {
     typeStr.split("/") match {
       case Array(main, sub) if main.nonEmpty && sub.nonEmpty =>
         if isValidToken(main) && isValidToken(sub) then {
-          Eru.succeed((main.toLowerCase, sub.toLowerCase))
+          Eru.succeed((main.toLowerCase(java.util.Locale.ROOT), sub.toLowerCase(java.util.Locale.ROOT)))
         } else {
           Eru.fail(InvalidMediaType(typeStr, "Type and subtype must be valid tokens"))
         }
@@ -221,7 +221,7 @@ object MediaType {
       for {
         params <- accEru
         (key, value) <- parseParameter(paramStr.trim)
-      } yield params + (key.toLowerCase -> value)
+      } yield params + (key.toLowerCase(java.util.Locale.ROOT) -> value)
     }
   }
 

@@ -306,7 +306,7 @@ object Middleware {
       val declared =
         req.headers.getFirst(HeaderNames.ContentLength).flatMap(h => h.value.trim.toLongOption)
       val contentType =
-        req.headers.getFirst(HeaderNames.ContentType).map(_.value.trim.toLowerCase).getOrElse("")
+        req.headers.getFirst(HeaderNames.ContentType).map(_.value.trim.toLowerCase(java.util.Locale.ROOT)).getOrElse("")
       val limit = perContentTypePrefix.collectFirst {
         case (prefix, max) if contentType.startsWith(prefix) => max
       }.getOrElse(defaultMaxBytes)
@@ -386,7 +386,7 @@ object Middleware {
         } else {
           val acceptedEncodings = req.headers
             .getFirst(HeaderNames.AcceptEncoding)
-            .map(_.value.split(',').map(_.trim.toLowerCase).toList)
+            .map(_.value.split(',').map(_.trim.toLowerCase(java.util.Locale.ROOT)).toList)
             .getOrElse(List.empty)
 
           val shouldCompress = resp.body.contentLength match {
@@ -417,7 +417,7 @@ object Middleware {
     preferred: List[ContentEncoding]
   ): Option[ContentEncoding] = {
     preferred.find { enc =>
-      val clientAccepts = accepted.contains(enc.value.toLowerCase) || accepted.contains("*")
+      val clientAccepts = accepted.contains(enc.value.toLowerCase(java.util.Locale.ROOT)) || accepted.contains("*")
       clientAccepts && Compression.isSupported(enc)
     }
   }

@@ -187,7 +187,7 @@ object Part {
     if parts.isEmpty then {
       Eru.fail(HttpError.ProtocolError("Empty Content-Disposition header", "RFC 7578"))
     } else {
-      val disposition = parts.head.trim.toLowerCase
+      val disposition = parts.head.trim.toLowerCase(java.util.Locale.ROOT)
       if disposition != "form-data" then {
         Eru.fail(
           HttpError.ProtocolError(
@@ -294,7 +294,7 @@ object Part {
         } else {
           trimmedValue
         }
-        (trimmedKey.toLowerCase, unquotedValue)
+        (trimmedKey.toLowerCase(java.util.Locale.ROOT), unquotedValue)
       case _ => ("", "")
     }
   }
@@ -501,7 +501,7 @@ object Multipart {
                 val headerName = line.substring(0, colonIndex).trim
                 val headerValue = line.substring(colonIndex + 1).trim
 
-                headerName.toLowerCase match {
+                headerName.toLowerCase(java.util.Locale.ROOT) match {
                   case "content-disposition" =>
                     Part.parseContentDisposition(headerValue).unsafeRunSync() match {
                       case (n, fn) =>

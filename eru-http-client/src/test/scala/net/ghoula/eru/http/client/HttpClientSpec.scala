@@ -23,6 +23,13 @@ class HttpClientSpec extends FunSuite {
     super.afterAll()
   }
 
+  private def withTurkishLocale[A](body: => A): A = {
+    val previous = java.util.Locale.getDefault
+    java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+    try body
+    finally java.util.Locale.setDefault(previous)
+  }
+
   private def parseUri(url: String): Eru[HttpError, Uri] =
     Uri
       .parse(url)
@@ -490,6 +497,42 @@ class HttpClientSpec extends FunSuite {
     }
   }
 
+  test("HttpClient - decompresses uppercase Content-Encoding under Turkish locale") {
+    val largeText = "x" * 10240
+    val compressed =
+      Compression.compress(Bytes.fromString(largeText, Charset.UTF8), ContentEncoding.Gzip).unsafeRunSync()
+    val server = TestHttpServer.create(handler =
+      (_, _) =>
+        TestHttpServer.ResponseConfig(
+          status = StatusCode.Ok,
+          binaryBody = Some(compressed),
+          headers = Map(
+            "Content-Encoding" -> "GZIP",
+            "Content-Length" -> compressed.length.toString
+          )
+        )
+    )
+
+    try {
+      withTurkishLocale {
+        HttpClient
+          .scoped(HttpClientConfig.default) { client =>
+            for {
+              uri <- parseUri(server.url())
+              request <- createRequest("get", uri)
+              response <- client.send(request)
+            } yield {
+              assertEquals(response.body.length, 10240)
+              assertEquals(response.body.asString(Charset.UTF8), largeText)
+            }
+          }
+          .assertSuccess
+      }
+    } finally {
+      server.shutdown()
+    }
+  }
+
   test("HttpClient - skips decompression when automaticDecompression is false") {
     val server = TestHttpServer.create(handler = (_, _) => {
       val largeText = "x" * 10240
@@ -643,7 +686,10 @@ class HttpClientSpec extends FunSuite {
             response <- client.send(request)
           } yield {
             val echoed = response.body.asString(Charset.UTF8)
-            assert(echoed.contains("user-agent"), s"missing user-agent in: $echoed")
+            assert(
+              echoed.contains("\"user-agent\":\"eru-http/1.0.0-alpha.9\""),
+              s"unexpected user-agent in: $echoed"
+            )
           }
         }
         .assertSuccess

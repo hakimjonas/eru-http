@@ -40,7 +40,12 @@ object HttpParser {
     "set-cookie",
     "cookie",
     "authorization"
-  ).map(h => h.toLowerCase -> h.split("-").map(_.capitalize).mkString("-")).toMap
+  ).map(h =>
+    h.toLowerCase(java.util.Locale.ROOT) -> h
+      .split("-")
+      .map(part => part.head.toUpper.toString + part.tail)
+      .mkString("-")
+  ).toMap
 
   /** Parse an HTTP request from a socket channel.
     *
@@ -416,7 +421,7 @@ object HttpParser {
           )
         )
       } else {
-        val name = commonHeaderNames.getOrElse(rawName.toLowerCase, rawName)
+        val name = commonHeaderNames.getOrElse(rawName.toLowerCase(java.util.Locale.ROOT), rawName)
         Eru.succeed((name, value))
       }
     }
@@ -445,7 +450,9 @@ object HttpParser {
         )
       )
     else if transferEncodings.nonEmpty then {
-      val codings = transferEncodings.flatMap(_.value.split(",").map(_.trim.toLowerCase).filter(_.nonEmpty))
+      val codings = transferEncodings.flatMap(
+        _.value.split(",").map(_.trim.toLowerCase(java.util.Locale.ROOT)).filter(_.nonEmpty)
+      )
 
       // RFC 9112 Section 6.1: Transfer-Encoding overrides Content-Length, and a message with both
       // is suspect. This client supports exactly one coding, chunked; anything else would leave the
@@ -673,7 +680,7 @@ object HttpParser {
       case idx if idx <= 0 =>
         fail(s"Malformed trailer line: $line", "RFC 9112 Section 7.1.2")
       case idx =>
-        val name = line.substring(0, idx).trim.toLowerCase
+        val name = line.substring(0, idx).trim.toLowerCase(java.util.Locale.ROOT)
         if ForbiddenTrailerFields.contains(name) then
           fail(s"Trailer field '$name' is forbidden in the trailer section", "RFC 9112 Section 7.1.3")
         else Eru.unit
