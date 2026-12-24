@@ -90,7 +90,7 @@ collect the stream with `toBytes` before compression or decompression; new strea
 
 | Type | Description |
 |------|-------------|
-| `ResponseReader` | Public bounded response reader over a `ReadableByteChannel`. `ResponseReader(channel, bufferSize, maxLineLength, seedBytes)`; `parseResponse(maxBodySize, requestMethod)`; `readTimeoutMillis` (per-read socket-level deadline in milliseconds, `0` disables it); `reset()`; `hasBufferedData`. Bounds the body in bytes (`Content-Length` rejected before reading, chunked cumulative cap enforced per pull), returns `Body.Stream` for chunked bodies, and maps timeout expiry to `HttpError.TimeoutError`. `HttpParser.parseResponse(SocketChannel)` and `parseResponseWithReader` remain available with unchanged defaults. |
+| `ResponseReader` | Public bounded response reader over a `ReadableByteChannel`. `ResponseReader(channel, bufferSize, maxLineLength, seedBytes)`; `parseResponse(maxBodySize, requestMethod)`; `readTimeoutMillis` (per-read socket-level deadline in milliseconds, `0` disables it); `reset()`; `hasBufferedData`. Bounds the body in bytes (`Content-Length` rejected before reading, chunked cumulative cap enforced per pull), returns `Body.Stream` for chunked bodies, and maps timeout expiry to `HttpError.TimeoutError`. Parsing is raw: `Response.validate` is not called by `ResponseReader` or `HttpParser`; client-side validation runs at the `NativeHttpClient` boundary. `HttpParser.parseResponse(SocketChannel)` and `parseResponseWithReader` remain available with unchanged defaults. |
 
 ```scala mdoc:silent
 import java.nio.channels.SocketChannel
