@@ -33,7 +33,41 @@ The public surface of @VERSION@. Types marked opaque have validating constructor
 | `ChunkStream` | Lazy chunk stream with backpressure. `fromString`, `fromBytes`, `fromChunks`, `fromIterator`, `eval`, `single`, `++`, `map`, `filter`, `take`, `drop`, `fold`, `toBytes`. |
 | `BodyEncoder[A]` / `BodyDecoder[A]` | Typeclasses with givens for `String`, `Bytes`, `Unit`, `Body`. |
 | `Charset` / `Bytes` | Opaque charset and immutable byte arrays. |
-| `ContentEncoding` | `Gzip`, `Deflate`, `Brotli`. |
+| `ContentEncoding` | `Gzip`, `Deflate`, `Brotli`, `Identity`, `Compress`, `Custom`. |
+
+### Compression
+
+`Compression` provides whole-buffer `compress`/`decompress`, whole-stream compatibility methods
+`compressStream`/`decompressStream`, and incremental pull-driven `compressChunks`/`decompressChunks`.
+
+| Type / method | Description |
+|------|-------------|
+| `ChunkDecompressor` / `ChunkCompressor` | Pull-driven codecs over a `ChunkStream` returned by `decompressChunks` / `compressChunks`. `pull` returns `Eru[CompressionError, Option[Chunk]]` and `close()` releases codec resources. Each instance is not thread-safe: callers serialize pulls, and no background threads are used. |
+| `Compression.decompressChunks(stream, encoding)` / `decompressChunks(stream, encoding, maxBytes)` | Opens an incremental decompressor; the two-argument overload uses `DefaultMaxBytes` (64 MiB). For gzip, deflate, and brotli, each `pull` returns a non-empty chunk of at most 8192 bytes or `None` once at clean completion; later pulls return `None`. Total delivered bytes never exceed `maxBytes`, and a pull that would cross the cap fails with the existing `"<encoding> output exceeds the <limit>-byte limit"` error and hint. Output of exactly `maxBytes` is delivered in full followed by `None`. Negative `maxBytes` fails in the constructor before any source pull; `0` accepts zero-byte output. |
+| `Compression.compressChunks(stream, encoding)` | Opens an incremental compressor. Each `pull` returns one non-empty compressed chunk of at most 8192 bytes; gzip, deflate, and brotli flush incrementally so output is available before the source ends, then finish the stream at source end and return `None` on the following pull. A large source chunk is consumed in bounded slices across pulls. Compression has no output cap. |
+
+Both chunk APIs support `Gzip`, `Deflate`, `Brotli`, and `Identity`. `Compress` and custom encodings fail
+in the constructor effect with `Unsupported compression/decompression encoding: <value>` before any
+source pull. Brotli when unavailable fails in the constructor effect with the existing "not available
+on this platform" message and `"Native library failed to load"` hint before any source pull.
+
+For gzip, deflate, and brotli, `decompressChunks` verifies gzip RFC 1952 CRC32 and ISIZE, decodes
+concatenated gzip members in order, and rejects trailing bytes after the final valid stream with a
+`CompressionError` naming the encoding. Truncated or corrupt input fails naming the encoding, and empty
+compressed input fails. This trailing-byte policy is stricter than the whole-body `decompress` helpers,
+which keep their current behavior. `ChunkStream.pull` failures map to a `CompressionError` containing
+the encoding and source error message. After a codec or source failure, later pulls fail with the same
+error without pulling the source; `pull` after `close()` fails without pulling the source. Resources
+are released on clean completion, on failure, and by idempotent `close()`.
+
+`Identity` is a pass-through for both chunk APIs: chunks are returned unchanged, including empty source
+chunks, and a non-negative `maxBytes` is ignored for decompression, matching
+`decompress(bytes, Identity, maxBytes)`. This is the exception to the non-empty and output-bound rules
+for the non-identity codecs.
+
+`compressStream` and `decompressStream` remain available as materializing compatibility APIs that
+collect the stream with `toBytes` before compression or decompression; new streaming callers use
+`compressChunks`/`decompressChunks`.
 
 ### Response parsing
 
