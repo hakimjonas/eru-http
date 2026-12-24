@@ -1,6 +1,6 @@
 package net.ghoula.eru.http
 
-import java.nio.channels.SocketChannel
+import java.nio.channels.{ReadableByteChannel, SocketChannel}
 
 import net.ghoula.eru.*
 
@@ -167,6 +167,11 @@ object HttpParser {
 
   /** Parse an HTTP response from a socket channel.
     *
+    * This creates a fresh reader with no body cap and no read timeout (`maxBodySize =
+    * Int.MaxValue`, `requestMethod = None`, `readTimeoutMillis = 0`). For a public handle with an
+    * explicit body cap, optional request method, per-read timeout, and reader reuse across
+    * responses, use `ResponseReader`.
+    *
     * @param socket
     *   The socket channel to read from (must be in blocking mode)
     * @return
@@ -179,11 +184,33 @@ object HttpParser {
 
   /** Parse an HTTP response using an existing reader (for connection pooling).
     *
-    * This allows reusing BufferedSocketReader across requests to avoid allocation overhead. The
-    * caller should reset() the reader before calling this method.
+    * `BufferedSocketReader` is package-internal; public callers use `ResponseReader`, which wraps
+    * this method, exposes the body cap and optional request method, and forwards the per-read
+    * timeout to the reader. This allows reusing the reader across responses to avoid allocation
+    * overhead.
+    *
+    * `maxBodySize` bounds the response body in bytes: a `Content-Length` over the cap fails with
+    * `HttpError.PayloadTooLarge` before reading or allocating the body, and a chunked response
+    * returns `Body.Stream` whose pulls enforce the cumulative cap through `ChunkStream.Fail`. The
+    * reader's `readTimeoutMillis` is a per-read socket-level deadline in milliseconds (0 disables
+    * it) for the status line, headers, fixed body, and later stream pulls; expiry surfaces as
+    * `HttpError.TimeoutError`. The timeout leaves the channel open, but a timed-out response is not
+    * at a message boundary, so callers must close or discard the connection and must not reset or
+    * reuse the reader.
+    *
+    * Reset the reader between complete responses only, after a fixed body is fully read or a
+    * `Body.Stream` has been fully consumed through its terminating chunk and trailers. `reset()`
+    * preserves unread buffered bytes for the next response and does not change the timeout. The
+    * caller owns the reader and channel.
     *
     * @param reader
     *   The buffered socket reader to use
+    * @param maxBodySize
+    *   Maximum allowed body size in bytes; exactly `maxBodySize` is accepted and `maxBodySize + 1`
+    *   fails with `HttpError.PayloadTooLarge`. Defaults to `Int.MaxValue`.
+    * @param requestMethod
+    *   Request method, used to treat HEAD responses as bodyless; 204 and 304 are always bodyless.
+    *   Defaults to `None`.
     * @return
     *   An Eru effect containing the parsed response
     */
@@ -573,8 +600,13 @@ object HttpParser {
           Eru.fail(HttpError.PayloadTooLarge(bytesRead.get() + chunkSize.toLong, maxBodySize))
         else
           for {
-            bytes <- Eru.effect(reader.readBytes(chunkSize)).mapError { case e: Exception =>
-              HttpError.NetworkError(s"Error reading chunk: ${e.getMessage}", Some(e))
+            bytes <- Eru.effect(reader.readBytes(chunkSize)).mapError {
+              // The reader's socket-level deadline fired mid-chunk: typed so callers can
+              // distinguish a timeout from a network failure.
+              case e: java.net.SocketTimeoutException =>
+                HttpError.TimeoutError(s"Request body timeout: ${e.getMessage}")
+              case e: Exception =>
+                HttpError.NetworkError(s"Error reading chunk: ${e.getMessage}", Some(e))
             }
             _ <- readLineBuffered(reader)
             _ = bytesRead.addAndGet(chunkSize.toLong): Unit
@@ -693,4 +725,79 @@ object HttpParser {
       }
     }
   }
+}
+
+/** Public handle for parsing HTTP/1.1 responses from a `ReadableByteChannel` with an explicit body
+  * cap, an optional request method, and a per-read timeout.
+  *
+  * The handle wraps the same `BufferedSocketReader` and parser internals as
+  * `HttpParser.parseResponseWithReader`, so connection reuse keeps buffered bytes across responses.
+  * The caller owns the channel; `ResponseReader` never closes it.
+  *
+  * Body cap: `parseResponse(maxBodySize, ...)` bounds the response body in bytes. A
+  * `Content-Length` payload larger than `maxBodySize` fails with `HttpError.PayloadTooLarge` before
+  * any body bytes are read or allocated. A `Transfer-Encoding: chunked` response is returned as
+  * `Body.Stream`; the cumulative cap is checked on each `ChunkStream.pull`, and a chunk that
+  * crosses it fails the pull with `HttpError.PayloadTooLarge`. The stream is not buffered.
+  *
+  * Timeout: `readTimeoutMillis` is a per-read socket-level deadline in milliseconds; `0` disables
+  * it. It applies to the status line, headers, a fixed `Content-Length` body, and every later
+  * `Body.Stream.pull` read (chunk-size line, chunk payload, trailers). It stays set on the reader
+  * after `parseResponse` returns, and changing it between pulls updates the live stream deadline.
+  * Expiry surfaces as `HttpError.TimeoutError`.
+  *
+  * Timeout enforcement is provided by `BufferedSocketReader` for `SocketChannel` and
+  * `SSLSocketChannel`. For an arbitrary `ReadableByteChannel`, the timeout cannot interrupt a
+  * blocking `read`.
+  *
+  * Connection state: the channel is not closed when a read times out, but a timed-out response has
+  * consumed a partial message and is not at a message boundary. After a timeout the caller must
+  * close or discard the connection and must not call `reset()` or reuse the reader. Call `reset()`
+  * only between complete responses, after a fixed body is fully read or a `Body.Stream` has been
+  * fully consumed through its terminating chunk and trailers. `reset()` preserves unread bytes of
+  * the next response, clears line state, and does not reset `readTimeoutMillis`. `hasBufferedData`
+  * exposes the reader's buffered state for callers that need to reject stray bytes. Do not call
+  * `reset()` after a timeout or an incomplete body.
+  */
+final class ResponseReader private[http] (private val reader: BufferedSocketReader) {
+
+  /** Parses the next HTTP/1.1 response from this handle.
+    *
+    * @param maxBodySize
+    *   maximum body size in bytes; exactly `maxBodySize` is accepted and `maxBodySize + 1` fails
+    *   with `HttpError.PayloadTooLarge`
+    * @param requestMethod
+    *   request method, used to treat HEAD responses as bodyless; 204 and 304 are always bodyless
+    * @return
+    *   an Eru effect containing the parsed response, or a typed `HttpError`
+    */
+  def parseResponse(
+    maxBodySize: Int = Int.MaxValue,
+    requestMethod: Option[Method] = None
+  ): Eru[HttpError, Response[Body]] =
+    HttpParser.parseResponseWithReader(reader, maxBodySize, requestMethod)
+
+  /** Per-read socket-level timeout in milliseconds; `0` disables it. */
+  def readTimeoutMillis: Int = reader.readTimeoutMillis
+
+  /** Sets the per-read timeout; applies to reads performed after this call. */
+  def readTimeoutMillis_=(millis: Int): Unit = reader.readTimeoutMillis = millis
+
+  /** Resets reader state for the next complete response, preserving unread buffered bytes. */
+  def reset(): Unit = reader.reset()
+
+  /** Returns whether the reader holds unread buffered bytes. */
+  def hasBufferedData: Boolean = reader.hasBufferedData
+}
+
+object ResponseReader {
+
+  /** Creates a handle over `channel` using the existing `BufferedSocketReader` defaults. */
+  def apply(
+    channel: ReadableByteChannel,
+    bufferSize: Int = 8192,
+    maxLineLength: Int = 8192,
+    seedBytes: Array[Byte] = Array.emptyByteArray
+  ): ResponseReader =
+    new ResponseReader(new BufferedSocketReader(channel, bufferSize, maxLineLength, seedBytes))
 }
