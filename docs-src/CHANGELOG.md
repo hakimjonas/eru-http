@@ -136,6 +136,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Scheme-qualified connection pool keys** — idle pooled connections are keyed by scheme, host, and port (`PoolKey`), so `http://host:port` and `https://host:port` do not share a pooled connection; per-host connection permits keep the host:port `HostKey` so `maxConnectionsPerHost` bounds both schemes together. The scheme folds with `Locale.ROOT`.
 - **Binary decompression Content-Length** — automatic decompression of binary responses now replaces `Content-Length` with the decompressed byte length instead of appending a second value, so the response carries one value that matches the body; the previous duplicate kept the compressed length as the first value.
 - **ACME store path mode** — `AcmeProvisioner` now creates and tightens `storePath` with the POSIX 0700 directory helper before writing the account and server keys; previously the first creation used the default umask and the 0700 mode applied only to the per-domain directory under `storePath`.
 - **Default User-Agent** — the default `HttpClientConfig.userAgent` is now `eru-http/1.0.0-alpha.9`, matching the current artifact version line (previously `eru-http/0.1.0`); the value is a constant and is updated with the release tag.
