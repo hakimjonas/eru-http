@@ -35,6 +35,62 @@ The public surface of 1.0.0-alpha.9. Types marked opaque have validating constru
 | `Charset` / `Bytes` | Opaque charset and immutable byte arrays. |
 | `ContentEncoding` | `Gzip`, `Deflate`, `Brotli`. |
 
+### Response parsing
+
+| Type | Description |
+|------|-------------|
+| `ResponseReader` | Public bounded response reader over a `ReadableByteChannel`. `ResponseReader(channel, bufferSize, maxLineLength, seedBytes)`; `parseResponse(maxBodySize, requestMethod)`; `readTimeoutMillis` (per-read socket-level deadline in milliseconds, `0` disables it); `reset()`; `hasBufferedData`. Bounds the body in bytes (`Content-Length` rejected before reading, chunked cumulative cap enforced per pull), returns `Body.Stream` for chunked bodies, and maps timeout expiry to `HttpError.TimeoutError`. `HttpParser.parseResponse(SocketChannel)` and `parseResponseWithReader` remain available with unchanged defaults. |
+
+```scala
+import java.nio.channels.SocketChannel
+import net.ghoula.eru._
+import net.ghoula.eru.http._
+
+def readTwoResponses(channel: SocketChannel): Eru[HttpError, (String, String)] = {
+  val reader = ResponseReader(channel)
+  reader.readTimeoutMillis = 5000 // per-read deadline in ms; 0 disables it
+
+  def nextText: Eru[HttpError, String] =
+    reader
+      .parseResponse(maxBodySize = 1024 * 1024, requestMethod = Some(Method.GET))
+      .flatMap { response =>
+        response.body match {
+          case Body.Stream(chunks, _, _) =>
+            chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+          case body: Body.Binary => Eru.succeed(body.asString(Charset.UTF8))
+          case Body.Text(value, _, _) => Eru.succeed(value)
+          case Body.Empty => Eru.succeed("")
+        }
+      }
+
+  for {
+    first <- nextText
+    _ = reader.reset() // preserves unread bytes of the next response
+    second <- nextText
+  } yield (first, second)
+}
+```
+
+`maxBodySize` bounds the body in bytes: a body of exactly `maxBodySize` is accepted and
+`maxBodySize + 1` fails with `HttpError.PayloadTooLarge`. A `Content-Length` over the cap fails
+before the body is read or allocated; a chunked body is returned as `Body.Stream` and its
+cumulative cap is checked on each `ChunkStream.pull`.
+
+`readTimeoutMillis` applies to every read through the handle: the status line, headers, a fixed
+body, and each later `Body.Stream.pull` read (chunk-size line, chunk payload, trailers). Expiry
+surfaces as `HttpError.TimeoutError`. The timeout stays set after `parseResponse` returns, and
+changing `readTimeoutMillis` between pulls updates the live stream deadline. Timeout enforcement
+uses socket-level timeouts for `SocketChannel` and `SSLSocketChannel`; an arbitrary blocking
+`ReadableByteChannel` read cannot be interrupted.
+
+`ResponseReader` does not close the channel. A timeout leaves the channel open, but the consumed
+partial message is not at a message boundary, so callers must close or discard the connection and
+must not call `reset()` or reuse the reader after a timeout. Call `reset()` only between complete
+responses, after a fixed body is fully read or a `Body.Stream` is fully consumed through its
+terminating chunk and trailers. `reset()` preserves unread bytes of the next response, clears line
+state, and leaves `readTimeoutMillis` unchanged; `hasBufferedData` reports whether unread bytes are
+buffered.
+
 ### Semantics (RFC 9110, 9111, 6265)
 
 | Type | Description |

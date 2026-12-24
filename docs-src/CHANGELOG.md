@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TlsCapabilities` — `hybridKeyExchange`, `runtimeVersion`, and the one-time warning text emitted
   by `SSLContextFactory` on runtimes without X25519MLKEM768.
 - `SECURITY.md` — assumption inventory and runtime patch policy.
+- `ResponseReader` — public bounded response reader over a `ReadableByteChannel` with an explicit
+  body cap, optional request method, per-read timeout, and connection reuse via
+  `reset()`/`hasBufferedData`. A `Content-Length` over the cap fails with `HttpError.PayloadTooLarge`
+  before the body is read, chunked bodies enforce the cumulative cap on each `ChunkStream.pull`,
+  and timeout expiry (including chunk payload reads) surfaces as `HttpError.TimeoutError`. Existing
+  `HttpParser.parseResponse(SocketChannel)` and `parseResponseWithReader` behavior is unchanged.
 
 ### Changed
 
