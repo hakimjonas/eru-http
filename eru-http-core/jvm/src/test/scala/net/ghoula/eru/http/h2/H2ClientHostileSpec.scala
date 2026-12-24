@@ -6,6 +6,7 @@ import java.time.Duration
 import net.ghoula.eru.*
 import net.ghoula.eru.http.TestHelpers.*
 import net.ghoula.eru.http.hostile.HostileTestBase
+import net.ghoula.eru.http.{Chunk, ChunkStream, HttpError}
 import net.ghoula.eru.prelude.*
 
 /** Adversarial server behaviour against the HTTP/2 client.
@@ -24,6 +25,7 @@ class H2ClientHostileSpec extends HostileTestBase {
   private object Outcome {
     final case class Ok[A](value: A) extends Outcome[A]
     final case class H2(error: H2Error) extends Outcome[Nothing]
+    final case class Http(error: HttpError) extends Outcome[Nothing]
     final case class Other(error: Throwable) extends Outcome[Nothing]
   }
 
@@ -37,6 +39,30 @@ class H2ClientHostileSpec extends HostileTestBase {
       case Result.Failure(error) =>
         error match {
           case h2: H2Error => Outcome.H2(h2)
+          case throwable: Throwable => Outcome.Other(throwable)
+        }
+    }
+
+  private def receiveStreaming(
+    conn: H2ClientConnection,
+    sid: Int,
+    limit: Long = 1024L
+  ): Outcome[(List[(String, String)], Option[ChunkStream])] =
+    conn.receiveResponseStreaming(sid, limit).timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(value) => Outcome.Ok(value)
+      case Result.Failure(error) =>
+        error match {
+          case h2: H2Error => Outcome.H2(h2)
+          case throwable: Throwable => Outcome.Other(throwable)
+        }
+    }
+
+  private def pull(stream: ChunkStream): Outcome[Option[(Chunk, ChunkStream)]] =
+    stream.pull.timeout(Duration.ofSeconds(2)).attempt.unsafeRunSync() match {
+      case Result.Success(value) => Outcome.Ok(value)
+      case Result.Failure(error) =>
+        error match {
+          case http: HttpError => Outcome.Http(http)
           case throwable: Throwable => Outcome.Other(throwable)
         }
     }
@@ -476,6 +502,114 @@ class H2ClientHostileSpec extends HostileTestBase {
           assert(message.contains("maxHeaderListSize"), message)
         case other => fail(s"expected ENHANCE_YOUR_CALM for an oversized trailer block, got $other")
       }
+    }
+  }
+
+  test("streaming pull fails with a connection flow-control violation before payload or credit") {
+    requireHostileMode()
+    val settings = H2Settings.create(initialWindowSize = 100).assertSuccess
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, new Array[Byte](200), endStream = false)
+    } { handle =>
+      val channel = RawH2Server.openClient(handle)
+      try {
+        val conn = H2ClientConnection.connect(channel, settings).assertSuccess
+        assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+        receiveStreaming(conn, 1) match {
+          case Outcome.Ok((_, Some(stream))) =>
+            pull(stream) match {
+              case Outcome.Http(HttpError.ProtocolError(message, _)) =>
+                assert(message.contains("flow control error"), message)
+                assert(message.contains("connection window"), message)
+              case other => fail(s"expected a mapped connection flow-control error, got $other")
+            }
+          case other => fail(s"expected response headers, got $other")
+        }
+        assertEquals(handle.observedFrames.collect { case update: WindowUpdateFrame => update }, Nil)
+      } finally channel.close()
+    }
+  }
+
+  test("streaming pull fails with a stream flow-control violation before payload or credit") {
+    requireHostileMode()
+    RawH2Server.withInteractiveServer(
+      initialServerSettings = List(SettingsEntry(H2Frame.SettingsParam.InitialWindowSize, 100))
+    ) { (wire, _) =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, new Array[Byte](200), endStream = false)
+    } { handle =>
+      val channel = RawH2Server.openClient(handle)
+      try {
+        val conn = H2ClientConnection.connect(channel).assertSuccess
+        assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+        receiveStreaming(conn, 1) match {
+          case Outcome.Ok((_, Some(stream))) =>
+            pull(stream) match {
+              case Outcome.Http(HttpError.ProtocolError(message, _)) =>
+                assert(message.contains("flow control error"), message)
+                assert(message.contains("window is 100"), message)
+              case other => fail(s"expected a mapped stream flow-control error, got $other")
+            }
+          case other => fail(s"expected response headers, got $other")
+        }
+        assertEquals(handle.observedFrames.collect { case update: WindowUpdateFrame => update }, Nil)
+      } finally channel.close()
+    }
+  }
+
+  test("streaming pull fails on RST_STREAM mid-body and caches the terminal failure") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "part".getBytes("UTF-8"), endStream = false)
+      wire.rst(1, H2ErrorCode.Cancel)
+    } { (conn, _) =>
+      val stream = receiveStreaming(conn, 1) match {
+        case Outcome.Ok((_, Some(value))) => value
+        case other => fail(s"expected a live stream, got $other")
+      }
+      val rest = pull(stream) match {
+        case Outcome.Ok(Some((chunk, continuation))) =>
+          assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "part")
+          continuation
+        case other => fail(s"expected the first chunk, got $other")
+      }
+      val firstFailure = pull(rest)
+      firstFailure match {
+        case Outcome.Http(HttpError.ProtocolError(message, _)) =>
+          assert(message.contains("stream 1 error"), message)
+          assert(message.contains("Cancel"), message)
+        case other => fail(s"expected a mapped stream error, got $other")
+      }
+      assertEquals(pull(rest), firstFailure)
+    }
+  }
+
+  test("streaming pull fails on GOAWAY mid-body and caches the terminal failure") {
+    requireHostileMode()
+    withConnection() { wire =>
+      wire.headers(1, status200, endStream = false)
+      wire.data(1, "part".getBytes("UTF-8"), endStream = false)
+      wire.goAway(1, H2ErrorCode.NoError)
+    } { (conn, _) =>
+      val stream = receiveStreaming(conn, 1) match {
+        case Outcome.Ok((_, Some(value))) => value
+        case other => fail(s"expected a live stream, got $other")
+      }
+      val rest = pull(stream) match {
+        case Outcome.Ok(Some((chunk, continuation))) =>
+          assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "part")
+          continuation
+        case other => fail(s"expected the first chunk, got $other")
+      }
+      val firstFailure = pull(rest)
+      firstFailure match {
+        case Outcome.Http(HttpError.ProtocolError(message, _)) =>
+          assert(message.contains("GOAWAY"), message)
+        case other => fail(s"expected a mapped GOAWAY failure, got $other")
+      }
+      assertEquals(pull(rest), firstFailure)
     }
   }
 }

@@ -4,16 +4,19 @@ import munit.FunSuite
 
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import net.ghoula.eru.http.TestHelpers.*
+import net.ghoula.eru.http.{Bytes, Chunk, ChunkStream, HttpError}
 import net.ghoula.eru.prelude.*
-import net.ghoula.eru.{EruRuntime, Result}
+import net.ghoula.eru.{EruRuntime, Exit, Result}
 
 /** Tests for HTTP/2 client connection. */
 class H2ClientConnectionSpec extends FunSuite {
 
   // Runtime needed for H2ClientConnection/H2Stream creation
-  given EruRuntime = EruRuntime.shared
+  given runtime: EruRuntime = EruRuntime.shared
 
   // ============================================================================
   // Mock Channel for Testing
@@ -25,6 +28,7 @@ class H2ClientConnectionSpec extends FunSuite {
     private var readData: Array[Byte] = Array.empty
     private var readOffset = 0
     private var _isOpen = true
+    var readCalls: Int = 0
 
     def setReadData(data: Array[Byte]): Unit = {
       readData = data
@@ -34,6 +38,7 @@ class H2ClientConnectionSpec extends FunSuite {
     def getWrittenData: Array[Byte] = writtenData.toArray
 
     override def read(dst: ByteBuffer): Int = {
+      readCalls += 1
       if readOffset >= readData.length then {
         -1 // EOF
       } else {
@@ -88,6 +93,53 @@ class H2ClientConnectionSpec extends FunSuite {
     val bytes = new Array[Byte](buffer.remaining)
     buffer.get(bytes)
     bytes
+  }
+
+  private def pullChunk(
+    stream: ChunkStream,
+    timeout: java.time.Duration = java.time.Duration.ofSeconds(5)
+  ): Option[(Chunk, ChunkStream)] =
+    stream.pull.timeout(timeout).assertSuccess
+
+  private def drainChunks(stream: ChunkStream): List[Array[Byte]] = {
+    val chunks = List.newBuilder[Array[Byte]]
+    var current = stream
+    var done = false
+    while !done do {
+      pullChunk(current) match {
+        case None => done = true
+        case Some((chunk, rest)) =>
+          chunks += chunk.bytes.toArray
+          current = rest
+      }
+    }
+    chunks.result()
+  }
+
+  private def pullFailure(stream: ChunkStream): HttpError =
+    stream.pull.timeout(java.time.Duration.ofSeconds(5)).attempt.unsafeRunSync() match {
+      case Result.Failure(error: HttpError) => error
+      case other => fail(s"expected an HttpError from pull, got: $other")
+    }
+
+  private def windowUpdateIncrements(frames: List[H2ParsedFrame], streamId: Int): List[Int] =
+    frames.collect {
+      case update: WindowUpdateFrame if update.streamId == streamId => update.windowSizeIncrement
+    }
+
+  private final class CountingChannel(
+    delegate: ReadableByteChannel & WritableByteChannel
+  ) extends WritableByteChannel
+      with ReadableByteChannel {
+    private val readCalls = new AtomicInteger(0)
+    def reads: Int = readCalls.get()
+    override def read(dst: ByteBuffer): Int = {
+      readCalls.incrementAndGet()
+      delegate.read(dst)
+    }
+    override def write(src: ByteBuffer): Int = delegate.write(src)
+    override def isOpen: Boolean = delegate.isOpen
+    override def close(): Unit = delegate.close()
   }
 
   // ============================================================================
@@ -669,6 +721,650 @@ class H2ClientConnectionSpec extends FunSuite {
       case Result.Failure(H2Error.ProtocolViolation(message, H2ErrorCode.EnhanceYourCalm)) =>
         assert(message.contains("maxHeaderListSize"), message)
       case other => fail(s"Expected ProtocolViolation(ENHANCE_YOUR_CALM), got $other")
+    }
+  }
+
+  // ============================================================================
+  // Target-stream response streaming
+  // ============================================================================
+
+  test("receiveResponseStreaming returns headers before DATA and delivers chunks as pulled") {
+    val headersReturned = new CountDownLatch(1)
+    val serverDone = new CountDownLatch(1)
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, status200Block, endStream = false)
+      headersReturned.await(5, TimeUnit.SECONDS): Unit
+      wire.data(1, "first".getBytes("UTF-8"), endStream = false)
+      handle.awaitObserved(3000) { frames =>
+        windowUpdateIncrements(frames, 0).sum >= 5 && windowUpdateIncrements(frames, 1).sum >= 5
+      }
+      wire.data(1, "second".getBytes("UTF-8"), endStream = true)
+      serverDone.countDown()
+    } { handle =>
+      val channel = RawH2Server.openClient(handle)
+      try {
+        val conn = H2ClientConnection.connect(channel).assertSuccess
+        assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+        val (headers, maybeStream) =
+          conn.receiveResponseStreaming(1, 1024L).timeout(java.time.Duration.ofSeconds(2)).assertSuccess
+        assertEquals(headers.find(_._1 == ":status").map(_._2), Some("200"))
+        val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+        headersReturned.countDown()
+        val (chunk1, rest1) = pullChunk(stream).getOrElse(fail("expected the first chunk"))
+        assertEquals(new String(chunk1.bytes.toArray, "UTF-8"), "first")
+        val (chunk2, rest2) = pullChunk(rest1).getOrElse(fail("expected the second chunk"))
+        assertEquals(new String(chunk2.bytes.toArray, "UTF-8"), "second")
+        assertEquals(pullChunk(rest2), None)
+        assert(serverDone.await(3, TimeUnit.SECONDS), "server did not finish scripting")
+        assertEquals(pullChunk(rest2), None)
+      } finally channel.close()
+    }
+  }
+
+  test("receiveResponseStreaming skips 1xx and assembles split final HEADERS") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val blocks = encodeHeaderChunks(
+      List(
+        List((":status", "100")),
+        List((":status", "200"), ("x-final", "value"))
+      )
+    )
+    val finalBlock = blocks(1)
+    val split = finalBlock.length / 2
+    val frames = List(
+      H2FrameCodec.headersFrame(1, blocks(0), endStream = false, endHeaders = true),
+      H2FrameCodec.headersFrame(1, finalBlock.take(split), endStream = false, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, finalBlock.drop(split), endHeaders = true),
+      H2FrameCodec.dataFrame(1, "ok".getBytes("UTF-8"), endStream = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (headers, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    assertEquals(headers.find(_._1 == ":status").map(_._2), Some("200"))
+    assertEquals(headers.find(_._1 == "x-final").map(_._2), Some("value"))
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    assertEquals(drainChunks(stream).map(bytes => new String(bytes, "UTF-8")), List("ok"))
+  }
+
+  test("receiveResponseStreaming defers credit for DATA read during the header phase until the first pull") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val blocks = encodeHeaderChunks(List(List((":status", "100")), List((":status", "200"))))
+    val frames = List(
+      H2FrameCodec.headersFrame(1, blocks(0), endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "early".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, blocks(1), endStream = false, endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (headers, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    assertEquals(headers.find(_._1 == ":status").map(_._2), Some("200"))
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val beforePull = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(beforePull, 0), Nil)
+    assertEquals(windowUpdateIncrements(beforePull, 1), Nil)
+
+    val (chunk, _) = pullChunk(stream).getOrElse(fail("expected the buffered early chunk"))
+    assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "early")
+    val afterPull = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(afterPull, 0), List(5))
+    assertEquals(windowUpdateIncrements(afterPull, 1), List(5))
+  }
+
+  test("receiveResponseStreaming returns None body for header-only END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    channel.setReadData(
+      encodeFrames(List(H2FrameCodec.headersFrame(1, status200Block, endStream = true, endHeaders = true)))
+    )
+
+    val (headers, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    assertEquals(headers.find(_._1 == ":status").map(_._2), Some("200"))
+    assertEquals(maybeStream, None)
+  }
+
+  test("receiveResponseStreaming delivers a single DATA END_STREAM chunk then clean end") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "abc".getBytes("UTF-8"), endStream = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (chunk, rest) = pullChunk(stream).getOrElse(fail("expected one chunk"))
+    assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "abc")
+    assertEquals(pullChunk(rest), None)
+    assertEquals(pullChunk(rest), None)
+
+    val written = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(written, 0), List(3))
+    assertEquals(windowUpdateIncrements(written, 1), Nil)
+    assertEquals(conn.connection.snapshot.assertSuccess.receiveWindow, H2Stream.DefaultInitialWindowSize)
+  }
+
+  test("receiveResponseStreaming completes cleanly on a single trailer HEADERS with END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "ab".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.dataFrame(1, "cd".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer, endStream = true, endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val chunks = drainChunks(stream).map(bytes => new String(bytes, "UTF-8"))
+    assertEquals(chunks, List("ab", "cd"))
+    val written = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(written, 0), List(2, 2))
+    assertEquals(windowUpdateIncrements(written, 1), List(2, 2))
+    assertEquals(conn.connection.snapshot.assertSuccess.receiveWindow, H2Stream.DefaultInitialWindowSize)
+  }
+
+  test("receiveResponseStreaming assembles a split trailer CONTINUATION and ends cleanly") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "x".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+      H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    assertEquals(drainChunks(stream).map(bytes => new String(bytes, "UTF-8")), List("x"))
+  }
+
+  test("receiveResponseStreaming skips zero-length DATA frames without zero WINDOW_UPDATE") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, Array.emptyByteArray, endStream = false),
+      H2FrameCodec.dataFrame(1, "ok".getBytes("UTF-8"), endStream = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    assertEquals(drainChunks(stream).map(bytes => new String(bytes, "UTF-8")), List("ok"))
+    val written = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(written, 0), List(2))
+    assertEquals(windowUpdateIncrements(written, 1), Nil)
+  }
+
+  test("streaming body larger than window completes with delivery-deferred credit and no final stream update") {
+    val window = 1024
+    val settings = H2Settings.create(initialWindowSize = window).assertSuccess
+    val headersReturned = new CountDownLatch(1)
+    val chunk1Sent = new CountDownLatch(1)
+    val serverDone = new CountDownLatch(1)
+    @volatile var firstSnapshot: List[H2ParsedFrame] = Nil
+    @volatile var finalSnapshot: List[H2ParsedFrame] = Nil
+    val chunks = List(
+      Array.fill[Byte](window)(0x61.toByte),
+      Array.fill[Byte](window)(0x62.toByte),
+      Array.fill[Byte](700)(0x63.toByte)
+    )
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, status200Block, endStream = false)
+      headersReturned.await(5, TimeUnit.SECONDS): Unit
+      wire.data(1, chunks(0), endStream = false)
+      chunk1Sent.countDown()
+      firstSnapshot = handle.awaitObserved(3000) { frames =>
+        windowUpdateIncrements(frames, 0).sum >= window && windowUpdateIncrements(frames, 1).sum >= window
+      }
+      wire.data(1, chunks(1), endStream = false)
+      handle.awaitObserved(3000) { frames =>
+        windowUpdateIncrements(frames, 0).sum >= 2 * window &&
+        windowUpdateIncrements(frames, 1).sum >= 2 * window
+      }
+      wire.data(1, chunks(2), endStream = true)
+      finalSnapshot = handle.awaitObserved(3000) { frames =>
+        windowUpdateIncrements(frames, 0).sum >= chunks.map(_.length).sum
+      }
+      serverDone.countDown()
+    } { handle =>
+      val channel = RawH2Server.openClient(handle)
+      try {
+        val conn = H2ClientConnection.connect(channel, settings).assertSuccess
+        assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+        val initialStreamWindow = conn.connection.getStream(1).assertSuccess.get.receiveWindow.assertSuccess
+        val (_, maybeStream) =
+          conn.receiveResponseStreaming(1, 10_000L).timeout(java.time.Duration.ofSeconds(2)).assertSuccess
+        val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+        headersReturned.countDown()
+        assert(chunk1Sent.await(3, TimeUnit.SECONDS), "server did not send the first chunk")
+        assertEquals(windowUpdateIncrements(handle.observedFrames, 0), Nil)
+        assertEquals(windowUpdateIncrements(handle.observedFrames, 1), Nil)
+
+        val delivered = scala.collection.mutable.ListBuffer.empty[Array[Byte]]
+        var current: ChunkStream = stream
+        var done = false
+        while !done do {
+          pullChunk(current) match {
+            case None => done = true
+            case Some((chunk, rest)) =>
+              delivered += chunk.bytes.toArray
+              current = rest
+          }
+        }
+        assertEquals(delivered.toList.map(_.length), chunks.map(_.length))
+        delivered.zip(chunks).foreach { case (actual, expected) => assert(actual.sameElements(expected)) }
+        assert(serverDone.await(5, TimeUnit.SECONDS), "server did not finish scripting")
+
+        assertEquals(windowUpdateIncrements(firstSnapshot, 0), List(window))
+        assertEquals(windowUpdateIncrements(firstSnapshot, 1), List(window))
+        assertEquals(windowUpdateIncrements(finalSnapshot, 0).sum, chunks.map(_.length).sum)
+        assertEquals(
+          windowUpdateIncrements(finalSnapshot, 1),
+          List(window, window),
+          "no stream WINDOW_UPDATE after END_STREAM"
+        )
+        assertEquals(conn.connection.snapshot.assertSuccess.receiveWindow, window)
+        val streamWindow = conn.connection.getStream(1).assertSuccess.get.receiveWindow.assertSuccess
+        assertEquals(streamWindow, initialStreamWindow - chunks.last.length)
+      } finally channel.close()
+    }
+  }
+
+  test("receiveResponseStreaming delivers cap-bounded chunks and caches the BodyTooLarge failure") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "1234".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.dataFrame(1, "5678".getBytes("UTF-8"), endStream = false),
+      H2FrameCodec.dataFrame(1, "9".getBytes("UTF-8"), endStream = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 5L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (first, rest) = pullChunk(stream).getOrElse(fail("expected the first chunk within the cap"))
+    assertEquals(new String(first.bytes.toArray, "UTF-8"), "1234")
+
+    val failure = pullFailure(rest) match {
+      case HttpError.NetworkError(message, _) => message
+      case other => fail(s"expected a mapped cap failure, got: $other")
+    }
+    assert(failure.contains("maxResponseBytes=5"), failure)
+    assert(failure.contains("received 8"), failure)
+    val readsAfterFailure = channel.readCalls
+    val repeated = pullFailure(rest) match {
+      case HttpError.NetworkError(message, _) => message
+      case other => fail(s"expected the cached cap failure, got: $other")
+    }
+    assertEquals(repeated, failure)
+    assertEquals(channel.readCalls, readsAfterFailure, "repeated pull must not read more frames")
+    val written = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(written, 0).sum, 4)
+    assertEquals(windowUpdateIncrements(written, 1).sum, 4)
+  }
+
+  test("receiveResponseStreaming rejects a single DATA frame larger than maxBodyBytes before returning bytes") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "1234".getBytes("UTF-8"), endStream = true)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 3L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val failure = pullFailure(stream) match {
+      case HttpError.NetworkError(message, _) => message
+      case other => fail(s"expected a mapped cap failure, got: $other")
+    }
+    assert(failure.contains("maxResponseBytes=3"), failure)
+    assert(failure.contains("received 4"), failure)
+    val written = parseFrames(channel.getWrittenData)
+    assertEquals(windowUpdateIncrements(written, 0), Nil)
+    assertEquals(windowUpdateIncrements(written, 1), Nil)
+  }
+
+  test("receiveResponseStreaming caches a truncated-stream network failure without further reads") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val frames = List(
+      H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+      H2FrameCodec.dataFrame(1, "part".getBytes("UTF-8"), endStream = false)
+    )
+    channel.setReadData(encodeFrames(frames))
+
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (chunk, rest) = pullChunk(stream).getOrElse(fail("expected the first chunk"))
+    assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "part")
+    val firstFailure = pullFailure(rest)
+    firstFailure match {
+      case HttpError.NetworkError(message, _) => assert(message.contains("HTTP/2 network error"), message)
+      case other => fail(s"expected a mapped network error, got: $other")
+    }
+    val readsAfterFailure = channel.readCalls
+    assertEquals(pullFailure(rest), firstFailure)
+    assertEquals(channel.readCalls, readsAfterFailure, "repeated pull must not read after truncation")
+  }
+
+  test("receiveResponse keeps whole-body shapes, trailer completion, and cap errors through the shared pipeline") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    channel.setReadData(
+      encodeFrames(List(H2FrameCodec.headersFrame(1, status200Block, endStream = true, endHeaders = true)))
+    )
+    val (headerOnly, noBody) = conn.receiveResponse(1, 1024L).assertSuccess
+    assertEquals(headerOnly.find(_._1 == ":status").map(_._2), Some("200"))
+    assertEquals(noBody, None)
+
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 3)
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(3, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(3, "body".getBytes("UTF-8"), endStream = true)
+        )
+      )
+    )
+    val (dataHeaders, dataBody) = conn.receiveResponse(3, 1024L).assertSuccess
+    assertEquals(dataHeaders.find(_._1 == ":status").map(_._2), Some("200"))
+    assertEquals(dataBody.map(bytes => new String(bytes, "UTF-8")), Some("body"))
+
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 5)
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(5, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(5, "cd".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(5, trailer, endStream = true, endHeaders = true)
+        )
+      )
+    )
+    val (trailerHeaders, trailerBody) = conn.receiveResponse(5, 1024L).assertSuccess
+    assertEquals(trailerHeaders.find(_._1 == ":status").map(_._2), Some("200"))
+    assertEquals(trailerBody.map(bytes => new String(bytes, "UTF-8")), Some("cd"))
+
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 7)
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(7, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(7, "1234".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.dataFrame(7, "5678".getBytes("UTF-8"), endStream = true)
+        )
+      )
+    )
+    conn.receiveResponse(7, 5L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.BodyTooLarge(7, 8L, 5L)) => ()
+      case other => fail(s"expected H2Error.BodyTooLarge(7, 8, 5), got: $other")
+    }
+  }
+
+  test("request upload larger than the peer window runs concurrently with streaming response pulls") {
+    val payload = Array.fill[Byte](100000)(0x7a.toByte)
+    val uploadComplete = new java.util.concurrent.atomic.AtomicBoolean(false)
+    RawH2Server.withInteractiveServer(autoReplenishRequestData = true) { (wire, handle) =>
+      wire.headers(1, status200Block, endStream = false)
+      val observed = handle.awaitObserved(8000) { frames =>
+        frames.collect { case d: DataFrame if d.streamId == 1 => d.data.length }.sum >= payload.length
+      }
+      val requestFrames = observed.collect { case d: DataFrame if d.streamId == 1 => d }
+      uploadComplete.set(
+        requestFrames.map(_.data.length).sum == payload.length && requestFrames.exists(_.isEndStream)
+      )
+      wire.data(1, "response-".getBytes("UTF-8"), endStream = false)
+      wire.data(1, "ok".getBytes("UTF-8"), endStream = true)
+    } { handle =>
+      val channel = RawH2Server.openClient(handle)
+      try {
+        val conn = H2ClientConnection.connect(channel).assertSuccess
+        assertEquals(conn.connection.nextStreamId.assertSuccess, 1)
+        val sendFiber = runtime.fork(conn.sendRequest("POST", "/", "localhost", body = Some(payload))).assertSuccess
+        val (headers, maybeStream) =
+          conn.receiveResponseStreaming(1, 1_000_000L).timeout(java.time.Duration.ofSeconds(8)).assertSuccess
+        assertEquals(headers.find(_._1 == ":status").map(_._2), Some("200"))
+        val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+        val body = drainChunks(stream).map(bytes => new String(bytes, "UTF-8")).mkString
+        assertEquals(body, "response-ok")
+        val sendExit = sendFiber.await.timeout(java.time.Duration.ofSeconds(8)).assertSuccess
+        sendExit match {
+          case Exit.Success(streamId) => assertEquals(streamId, 1)
+          case other => fail(s"expected the request upload to succeed, got: $other")
+        }
+        assert(uploadComplete.get(), "server did not observe the complete request body")
+      } finally channel.close()
+    }
+  }
+
+  test("early abandonment of a stream stops reads and sends no credit for the unconsumed suffix") {
+    val headersReturned = new CountDownLatch(1)
+    val chunksSent = new CountDownLatch(1)
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, status200Block, endStream = false)
+      headersReturned.await(5, TimeUnit.SECONDS): Unit
+      wire.data(1, "part".getBytes("UTF-8"), endStream = false)
+      wire.data(1, "suffix".getBytes("UTF-8"), endStream = false)
+      chunksSent.countDown()
+    } { handle =>
+      val inner = RawH2Server.openClient(handle)
+      val channel = new CountingChannel(inner)
+      try {
+        val conn = H2ClientConnection.connect(channel).assertSuccess
+        assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+        val (_, maybeStream) =
+          conn.receiveResponseStreaming(1, 1024L).timeout(java.time.Duration.ofSeconds(2)).assertSuccess
+        val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+        headersReturned.countDown()
+        assert(chunksSent.await(3, TimeUnit.SECONDS), "server did not send both chunks")
+        val (chunk, _) = pullChunk(stream).getOrElse(fail("expected the first chunk"))
+        assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "part")
+        val observed = handle.awaitObserved(3000) { frames =>
+          windowUpdateIncrements(frames, 0).sum >= 4 && windowUpdateIncrements(frames, 1).sum >= 4
+        }
+        val readsAfterFirstPull = channel.reads
+        assertEquals(windowUpdateIncrements(observed, 0).sum, 4)
+        assertEquals(windowUpdateIncrements(observed, 1).sum, 4)
+        assertEquals(conn.connection.streamCount.assertSuccess, 1)
+        assertEquals(channel.reads, readsAfterFirstPull, "no frame read without another pull")
+        assertEquals(windowUpdateIncrements(handle.observedFrames, 0).sum, 4)
+        assertEquals(windowUpdateIncrements(handle.observedFrames, 1).sum, 4)
+      } finally channel.close()
+    }
+  }
+
+  test("receiveResponseStreaming rejects a trailer HEADERS without END_STREAM") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(1, trailer, endStream = false, endHeaders = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (chunk, rest) = pullChunk(stream).getOrElse(fail("expected the body chunk"))
+    assertEquals(new String(chunk.bytes.toArray, "UTF-8"), "body")
+    pullFailure(rest) match {
+      case HttpError.ProtocolError(message, _) => assert(message.contains("without END_STREAM"), message)
+      case other => fail(s"expected ProtocolError(without END_STREAM), got: $other")
+    }
+  }
+
+  test("receiveResponseStreaming rejects a pseudo-header in a split trailer CONTINUATION") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val fragments = encodeHeaderChunks(List(List(("x-trailer", "value")), List((":path", "/evil"))))
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(1, fragments.head, endStream = true, endHeaders = false),
+          H2FrameCodec.continuationFrame(1, fragments(1), endHeaders = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (_, rest) = pullChunk(stream).getOrElse(fail("expected the body chunk"))
+    pullFailure(rest) match {
+      case HttpError.ProtocolError(message, _) => assert(message.contains("Pseudo-header"), message)
+      case other => fail(s"expected ProtocolError(Pseudo-header), got: $other")
+    }
+  }
+
+  test("receiveResponseStreaming rejects a frame interleaved in a split trailer block") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+          H2FrameCodec.pingFrame(Array.fill[Byte](8)(0), ack = false),
+          H2FrameCodec.continuationFrame(1, trailer.drop(split), endHeaders = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (_, rest) = pullChunk(stream).getOrElse(fail("expected the body chunk"))
+    pullFailure(rest) match {
+      case HttpError.ProtocolError(message, _) =>
+        assert(message.toLowerCase(java.util.Locale.ROOT).contains("interleaved"), message)
+      case other => fail(s"expected ProtocolError(interleaved), got: $other")
+    }
+  }
+
+  test("receiveResponseStreaming rejects a wrong-stream CONTINUATION during a split trailer block") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    val trailer = encodeHeaderBlock(List(("x-trailer", "value")))
+    val split = trailer.length / 2
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(1, trailer.take(split), endStream = true, endHeaders = false),
+          H2FrameCodec.continuationFrame(3, trailer.drop(split), endHeaders = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (_, rest) = pullChunk(stream).getOrElse(fail("expected the body chunk"))
+    pullFailure(rest) match {
+      case HttpError.ProtocolError(message, _) => assert(message.contains("CONTINUATION"), message)
+      case other => fail(s"expected ProtocolError(CONTINUATION), got: $other")
+    }
+  }
+
+  test("receiveResponseStreaming rejects a split trailer block exceeding maxHeaderListSize") {
+    val channel = new MockChannel()
+    val settings = H2Settings.create(maxHeaderListSize = 100).assertSuccess
+    val conn = H2ClientConnection(channel, settings).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(1, new Array[Byte](60), endStream = true, endHeaders = false),
+          H2FrameCodec.continuationFrame(1, new Array[Byte](60), endHeaders = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (_, rest) = pullChunk(stream).getOrElse(fail("expected the body chunk"))
+    pullFailure(rest) match {
+      case HttpError.ProtocolError(message, _) => assert(message.contains("maxHeaderListSize"), message)
+      case other => fail(s"expected ProtocolError(maxHeaderListSize), got: $other")
+    }
+  }
+
+  test("receiveResponseStreaming rejects a second final header block") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "body".getBytes("UTF-8"), endStream = false),
+          H2FrameCodec.headersFrame(1, status200Block, endStream = true, endHeaders = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    val (_, rest) = pullChunk(stream).getOrElse(fail("expected the body chunk"))
+    pullFailure(rest) match {
+      case HttpError.ProtocolError(message, _) => assert(message.contains("Second final header block"), message)
+      case other => fail(s"expected ProtocolError(Second final header block), got: $other")
+    }
+  }
+
+  test("receiveResponseStreaming rejects DATA after END_STREAM on a later receive") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 1)
+    channel.setReadData(
+      encodeFrames(
+        List(
+          H2FrameCodec.headersFrame(1, status200Block, endStream = false, endHeaders = true),
+          H2FrameCodec.dataFrame(1, "ok".getBytes("UTF-8"), endStream = true)
+        )
+      )
+    )
+    val (_, maybeStream) = conn.receiveResponseStreaming(1, 1024L).assertSuccess
+    val stream = maybeStream.getOrElse(fail("expected a live body stream"))
+    assertEquals(drainChunks(stream).map(bytes => new String(bytes, "UTF-8")), List("ok"))
+
+    assertEquals(conn.sendRequest("GET", "/", "localhost").assertSuccess, 3)
+    channel.setReadData(
+      encodeFrames(List(H2FrameCodec.dataFrame(1, "late".getBytes("UTF-8"), endStream = true)))
+    )
+    conn.receiveResponseStreaming(3, 1024L).attempt.unsafeRunSync() match {
+      case Result.Failure(H2Error.StreamStateViolation(1, _)) => ()
+      case other => fail(s"expected StreamStateViolation(1), got: $other")
     }
   }
 }
