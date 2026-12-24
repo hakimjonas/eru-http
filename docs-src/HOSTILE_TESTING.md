@@ -199,7 +199,7 @@ also appear in the hostile coverage tables above.
 | WebSocketFrameParserSpec | core `websocket` | Always-run | Mask, RSV, opcode, control-frame, payload-size, UTF-8, fragmentation and large-message parsing rules. |
 | CompressionSpec | core `net.ghoula.eru.http` | Always-run | Whole-buffer and materializing stream compression/decompression, decompression bomb limits, limit boundaries. |
 | ResponseSizeLimitSpec | client `client` | Always-run | `maxResponseBytes` and `maxDecompressedBytes` for raw, decompressed, streamed, and interceptor bodies (interceptor case uses `Body.Text`; stream case is deferred to C-12). |
-| ConnectionPoolSpec | client `client` | Always-run | Pool keying, release/reuse, removal closes connection, per-connection buffer and reader reuse, shutdown behavior. |
+| ConnectionPoolSpec | client `client` | Always-run | Scheme-separated pool keying, release/reuse, removal closes connection, per-connection buffer and reader reuse, per-host accounting across schemes, shutdown behavior. |
 | HttpClientPoolingSpec | client `client` | Always-run | Connection reuse, per-host and global connection limits, concurrent and mixed-host load, shutdown cleanup. |
 | RefContentionStressSpec | client `client` | Always-run | Ref acquire/release contention stress under concurrent load. |
 

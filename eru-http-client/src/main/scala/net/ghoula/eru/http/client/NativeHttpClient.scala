@@ -231,7 +231,7 @@ private[client] final class NativeHttpClient(
     request: Request[Body]
   ): Eru[HttpError, Response[Bytes]] = {
     for {
-      conn <- pool.acquire(host, port)
+      conn <- pool.acquire(host, port, poolScheme(request))
       result <- useConnection(conn, request).attempt
       _ <- handleConnectionResult(conn, result)
       response <- fromResult(result)
@@ -266,7 +266,8 @@ private[client] final class NativeHttpClient(
     *
     * Routes to HTTP/2 or HTTP/1.1 based on ALPN negotiation result. The TLS channel and its ALPN
     * result are cached per connection: the first HTTPS request creates and stores the
-    * `SSLSocketChannel`, later requests reuse it. Plain HTTP is always HTTP/1.1.
+    * `SSLSocketChannel`, later requests reuse it. Plain HTTP is always HTTP/1.1. Plain HTTP and
+    * HTTPS never share a pool key on the same host:port.
     */
   private def useConnection(
     conn: PooledConnection,
@@ -283,6 +284,11 @@ private[client] final class NativeHttpClient(
       }
     } yield response
   }
+
+  /** Pool key scheme for a request; matches the TLS decision in `acquireChannel`.
+    */
+  private def poolScheme(request: Request[Body]): String =
+    if request.uri.scheme.contains("https") then "https" else "http"
 
   /** Negotiate the channel and protocol for a pooled connection. Plain HTTP is always HTTP/1.1;
     * HTTPS reuses the cached SSL channel or performs the TLS handshake with the configured ALPN
@@ -635,7 +641,7 @@ private[client] final class NativeHttpClient(
     state: ScopedState,
     use: Response[Body] => Eru[HttpError, B]
   ): Eru[HttpError, B] =
-    pool.acquire(host, port).flatMap { conn =>
+    pool.acquire(host, port, poolScheme(requestWithDefaults)).flatMap { conn =>
       state.beginHop(conn)
       val hopWork: Eru[HttpError, B] =
         for {

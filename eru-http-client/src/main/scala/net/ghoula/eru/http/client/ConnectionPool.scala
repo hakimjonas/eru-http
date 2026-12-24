@@ -14,9 +14,10 @@ import net.ghoula.eru.http.SSLSocketChannel
 import net.ghoula.eru.http.h2.H2ClientConnection
 import net.ghoula.eru.prelude.*
 
-/** Opaque type for host:port connection keys.
+/** Opaque type for host:port permit keys.
   *
-  * Ensures type safety and consistent key formatting throughout the pool.
+  * Per-host semaphores stay keyed by host:port so `maxConnectionsPerHost` bounds both schemes on
+  * one host:port together. Idle connections use [[PoolKey]] instead.
   */
 private[client] opaque type HostKey = String
 
@@ -24,18 +25,34 @@ private[client] object HostKey {
   def apply(host: String, port: Int): HostKey = s"$host:$port"
 }
 
+/** Opaque type for scheme-qualified connection keys.
+  *
+  * Idle pooled connections are keyed by scheme, host, and port so plain HTTP and HTTPS never share
+  * a connection on the same host:port. The scheme is lowercased with `Locale.ROOT` so the key does
+  * not depend on the default locale.
+  */
+private[client] opaque type PoolKey = String
+
+private[client] object PoolKey {
+  def apply(scheme: String, host: String, port: Int): PoolKey =
+    s"${scheme.toLowerCase(java.util.Locale.ROOT)}://$host:$port"
+}
+
 /** Connection wrapper with metadata for pool management.
   *
-  * Pure immutable data; write buffers and readers are managed separately by the pool.
+  * Pure immutable data; write buffers and readers are managed separately by the pool. `key` is the
+  * scheme-qualified idle-pool key; `hostKey` is the host:port permit key shared across schemes.
   */
 private[client] final case class PooledConnection(
   socket: SocketChannel,
+  scheme: String,
   host: String,
   port: Int,
   createdAt: Instant,
   lastUsedAt: Instant
 ) {
-  def key: HostKey = HostKey(host, port)
+  def key: PoolKey = PoolKey(scheme, host, port)
+  def hostKey: HostKey = HostKey(host, port)
   def withLastUsed(time: Instant): PooledConnection =
     copy(lastUsedAt = time)
 }
@@ -43,10 +60,11 @@ private[client] final case class PooledConnection(
 /** Immutable pool state managed by Ref[PoolState].
   *
   * This structure is designed for atomic updates via Eru's Ref primitive. `available` holds the
-  * idle connections per host (FIFO), `inUse` the connections currently checked out.
+  * idle connections per scheme-qualified key (FIFO), `inUse` the connections currently checked out.
+  * Per-host accounting counts both schemes on one host:port.
   */
 private[client] final case class PoolState(
-  available: Map[HostKey, Queue[PooledConnection]],
+  available: Map[PoolKey, Queue[PooledConnection]],
   inUse: Set[PooledConnection]
 ) {
   def totalConnections: Int = {
@@ -56,9 +74,8 @@ private[client] final case class PoolState(
   }
 
   def hostConnections(host: String, port: Int): Int = {
-    val key = HostKey(host, port)
-    val availableCount = available.get(key).map(_.size).getOrElse(0)
-    val inUseCount = inUse.count(_.key == key)
+    val availableCount = available.values.flatten.count(c => c.host == host && c.port == port)
+    val inUseCount = inUse.count(c => c.host == host && c.port == port)
     availableCount + inUseCount
   }
 }
@@ -73,10 +90,14 @@ private[client] object PoolState {
   */
 private[client] trait ConnectionPool {
 
-  /** Acquire a connection to the specified host:port.
+  /** Acquire a connection to the specified scheme, host, and port.
+    *
+    * Idle connections are matched by scheme as well as host:port, so plain HTTP and HTTPS never
+    * share a connection. Per-host permits remain keyed by host:port and bound both schemes
+    * together.
     *
     * This may:
-    *   - Return an existing connection from the pool
+    *   - Return an existing connection from the pool for the same scheme, host, and port
     *   - Create a new connection if under limits
     *   - Block until a permit is available when at limits (fair FIFO via the semaphores)
     *
@@ -84,10 +105,12 @@ private[client] trait ConnectionPool {
     *   the target host
     * @param port
     *   the target port
+    * @param scheme
+    *   the URI scheme ("http" or "https"), lowercased when used in the pool key
     * @return
     *   an effect that yields a pooled connection or fails with HttpError
     */
-  def acquire(host: String, port: Int): Eru[HttpError, PooledConnection]
+  def acquire(host: String, port: Int, scheme: String): Eru[HttpError, PooledConnection]
 
   /** Release a connection back to the pool for reuse.
     *
@@ -310,7 +333,7 @@ private[client] final class NativeConnectionPool(
     */
   private val h2Connections = new java.util.concurrent.ConcurrentHashMap[SocketChannel, H2ClientConnection]()
 
-  def acquire(host: String, port: Int): Eru[HttpError, PooledConnection] = {
+  def acquire(host: String, port: Int, scheme: String): Eru[HttpError, PooledConnection] = {
     if closed.get() then {
       Eru.fail(HttpError.NetworkError("Connection pool is shut down", None))
     } else {
@@ -322,7 +345,7 @@ private[client] final class NativeConnectionPool(
           for {
             hostSem <- getOrCreateHostSemaphore(host, port)
             _ <- hostSem.acquire.eru.mapError(e => HttpError.NetworkError(s"Failed to acquire host permit: $e", None))
-            conn <- getOrCreateConnection(host, port).tapError { _ =>
+            conn <- getOrCreateConnection(host, port, scheme).tapError { _ =>
               hostSem.release.eru.orElse(Eru.unit)
             }
           } yield conn
@@ -355,12 +378,12 @@ private[client] final class NativeConnectionPool(
     }
   }
 
-  /** Pops an idle connection for the host from the pool, or creates a new one when the queue is
-    * empty.
+  /** Pops an idle connection for the scheme-qualified host from the pool, or creates a new one when
+    * the queue for that scheme is empty.
     */
-  private def getOrCreateConnection(host: String, port: Int): Eru[HttpError, PooledConnection] = {
+  private def getOrCreateConnection(host: String, port: Int, scheme: String): Eru[HttpError, PooledConnection] = {
     stateRef.modify { state =>
-      val key = HostKey(host, port)
+      val key = PoolKey(scheme, host, port)
       state.available.get(key).flatMap(_.headOption) match {
         case Some(conn) =>
           val newQueue = state.available(key).tail
@@ -374,14 +397,14 @@ private[client] final class NativeConnectionPool(
           (newState, Right(conn))
 
         case None =>
-          (state, Left((host, port)))
+          (state, Left((host, port, scheme)))
       }
     }.flatMap {
       case Right(conn) => Eru.succeed(conn)
-      case Left((h, p)) =>
+      case Left((h, p, schemeName)) =>
         for {
-          newConn <- createConnection(h, p)
-          _ <- stateRef.update(s => s.copy(inUse = s.inUse + newConn))
+          newConn <- createConnection(h, p, schemeName)
+          _ <- stateRef.update(st => st.copy(inUse = st.inUse + newConn))
         } yield newConn
     }
   }
@@ -401,7 +424,7 @@ private[client] final class NativeConnectionPool(
       _ <- stateRef.update { state =>
         releaseConnection(state, conn, now)
       }
-      hostSem <- getHostSemaphore(conn.key)
+      hostSem <- getHostSemaphore(conn.hostKey)
       _ <- hostSem.release.eru.mapError(e => HttpError.NetworkError(s"Failed to release host permit: $e", None))
       _ <- globalSem.release.eru.mapError(e => HttpError.NetworkError(s"Failed to release global permit: $e", None))
     } yield ()
@@ -537,7 +560,7 @@ private[client] final class NativeConnectionPool(
       _ <- Eru.effect(readers.remove(conn.socket)).attempt.map(_ => ())
       _ <- Eru.effect(sslReaders.remove(conn.socket)).attempt.map(_ => ())
       _ <- stateRef.update(state => removeConnection(state, conn))
-      hostSemResult <- getHostSemaphore(conn.key).attempt
+      hostSemResult <- getHostSemaphore(conn.hostKey).attempt
       _ <- hostSemResult match {
         case Result.Success(sem) => sem.release.eru
         case Result.Failure(_) => Eru.unit
@@ -611,11 +634,11 @@ private[client] final class NativeConnectionPool(
       .map(_ => ())
   }
 
-  private def createConnection(host: String, port: Int): Eru[HttpError, PooledConnection] = {
+  private def createConnection(host: String, port: Int, scheme: String): Eru[HttpError, PooledConnection] = {
     for {
       socket <- connectSocket(host, port)
       now <- currentTime
-    } yield PooledConnection(socket, host, port, now, now)
+    } yield PooledConnection(socket, scheme, host, port, now, now)
   }
 
   /** Opens a blocking socket to `host:port`, disabling Nagle's algorithm (low-latency
