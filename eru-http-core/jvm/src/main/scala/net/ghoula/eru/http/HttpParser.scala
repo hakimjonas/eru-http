@@ -100,26 +100,12 @@ object HttpParser {
 
   /** Replace the Host header with the request-target's authority (RFC 9112 Section 3.2.2).
     *
-    * Host = uri-host [ ":" port ], with default ports omitted. The presence requirement (and the
-    * duplicate-Host rejection) is enforced earlier by `validateRequestFramingHeaders`; this only
-    * overrides the value.
+    * Host = uri-host [ ":" port ], with the scheme default port omitted. The presence requirement
+    * (and the duplicate-Host rejection) is enforced earlier by `validateRequestFramingHeaders`;
+    * this only overrides the value.
     */
   private def overrideHostFromTarget(headers: Headers, uri: Uri): Eru[HttpError, Headers] = {
-    val authority = uri.authority match {
-      case Some(a) =>
-        val hostValue = a.port match {
-          case Some(p) =>
-            val defaultPort = uri.scheme match {
-              case Some("https") => 443
-              case Some("http") => 80
-              case _ => -1
-            }
-            if p.value == defaultPort then a.host else s"${a.host}:${p.value}"
-          case None => a.host
-        }
-        Some(hostValue)
-      case None => None
-    }
+    val authority = uri.authority.map(a => Uri.hostHeader(uri.scheme, a.host, a.port.map(_.value)))
 
     authority match {
       case Some(hostValue) =>

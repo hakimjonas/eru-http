@@ -162,6 +162,31 @@ object Uri {
     */
   def parse(uri: String): Eru[InvalidUri, Uri] = Eru.fromEither(parseEither(uri))
 
+  /** Default port for a URI scheme, case-insensitive.
+    *
+    * Returns 80 for `http`, 443 for `https`, and `None` for every other or absent scheme. An
+    * unknown scheme has no default port.
+    */
+  private[http] def defaultPort(scheme: Option[String]): Option[Int] =
+    scheme.map(_.toLowerCase(java.util.Locale.ROOT)) match {
+      case Some("http") => Some(80)
+      case Some("https") => Some(443)
+      case _ => None
+    }
+
+  /** Build an HTTP `Host` header or HTTP/2 `:authority` value from a scheme, host, and optional
+    * port.
+    *
+    * The port is omitted when it is absent or equals [[defaultPort]] for the scheme (`http` 80,
+    * `https` 443). Any other port is kept, including for an unknown or absent scheme. The host is
+    * returned unchanged, so a bracketed IPv6 literal keeps its brackets.
+    */
+  private[http] def hostHeader(scheme: Option[String], host: String, port: Option[Int]): String =
+    port match {
+      case Some(p) if !defaultPort(scheme).contains(p) => s"$host:$p"
+      case _ => host
+    }
+
   /** Validates a scheme per RFC 3986. scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
     */
   private def isValidScheme(s: String): Boolean = {

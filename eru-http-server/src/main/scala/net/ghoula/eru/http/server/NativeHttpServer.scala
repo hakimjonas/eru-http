@@ -681,7 +681,23 @@ private[server] final class NativeHttpServer(
       uri <- Uri.parse(uriStr).mapError(e => HttpError.InvalidUri(e))
 
       regularHeaders = h2Headers.filter { case (name, _) => !name.startsWith(":") }
-      headers <- regularHeaders.foldLeft(Eru.succeed(Headers.empty): Eru[HttpError, Headers]) {
+      hostValues = regularHeaders.collect { case (name, value) if name.equalsIgnoreCase("host") => value }
+      _ <-
+        if hostValues.size > 1 then
+          // RFC 9110 Section 7.2: a request with multiple Host fields is invalid.
+          Eru.fail(HttpError.ProtocolError("Duplicate Host header", "RFC 9110 Section 7.2"))
+        else Eru.unit
+      _ <- authority match {
+        // RFC 9113 Section 8.3.1: when both :authority and Host are present, they must agree.
+        case Some(a) if hostValues.size == 1 && hostValues.head != a =>
+          Eru.fail(HttpError.ProtocolError("Host header does not match :authority", "RFC 9113 Section 8.3.1"))
+        case _ => Eru.unit
+      }
+      headersToBuild = authority match {
+        case Some(a) if hostValues.isEmpty => regularHeaders :+ ("Host", a)
+        case _ => regularHeaders
+      }
+      headers <- headersToBuild.foldLeft(Eru.succeed(Headers.empty): Eru[HttpError, Headers]) {
         case (acc, (name, value)) =>
           acc.flatMap(_.add(name, value).mapError(e => HttpError.ProtocolError(s"Invalid header: $e", "RFC 9113")))
       }

@@ -197,6 +197,66 @@ class H2ValidationSpec extends FunSuite {
     }
   }
 
+  test("HTTP/2 - Host is synthesized from :authority and validated") {
+    val testPort = 18775
+    val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
+
+    val handler: RequestHandler = req =>
+      Eru.succeed(
+        Response(
+          status = StatusCode.Ok,
+          headers = Headers.empty,
+          body = Body.text(req.headers.getFirst("Host").map(_.value).getOrElse("missing"))
+        )
+      )
+
+    val serverTls = TlsConfig.default
+      .copy(keyStorePath = Some(keystorePath.toString), keyStorePassword = Some(password))
+    val serverConfig = HttpServerConfig.default.copy(port = testPort).withTls(serverTls)
+
+    def exchange(headers: List[(String, String)]): (Int, String) = {
+      val (status, _, body) = sendRawH2(testPort) { conn =>
+        conn
+          .sendRequest("GET", "/host", "example.com:8443", headers = headers)
+          .flatMap(id => conn.receiveResponse(id, 8L * 1024 * 1024).map((id, _)))
+      }
+      val text = body.map(bytes => new String(bytes, java.nio.charset.StandardCharsets.UTF_8)).getOrElse("")
+      (status, text)
+    }
+
+    try {
+      val outcomes = HttpServer
+        .scoped(serverConfig)(handler) { server =>
+          server.start.map { _ =>
+            val parity = exchange(Nil)
+            val matching = exchange(List(("host", "example.com:8443")))
+            val mismatch = exchange(List(("host", "attacker.example")))
+            val duplicate = exchange(List(("host", "example.com:8443"), ("host", "example.com:8443")))
+            List(
+              ("missing Host parity", parity._1, parity._2),
+              ("matching explicit Host", matching._1, matching._2),
+              ("conflicting Host", mismatch._1, ""),
+              ("duplicate Host", duplicate._1, "")
+            )
+          }
+        }
+        .assertSuccess
+
+      assertEquals(
+        outcomes,
+        List(
+          ("missing Host parity", 200, "example.com:8443"),
+          ("matching explicit Host", 200, "example.com:8443"),
+          ("conflicting Host", 400, ""),
+          ("duplicate Host", 400, "")
+        )
+      )
+    } finally {
+      Files.deleteIfExists(keystorePath): Unit
+      Files.deleteIfExists(keystorePath.getParent): Unit
+    }
+  }
+
   test("HTTP/2 - invalid :scheme is rejected with 400") {
     val testPort = 18774
     val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()

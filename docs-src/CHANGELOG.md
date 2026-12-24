@@ -233,6 +233,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the ambiguous framing (RFC 9112 Section 6.1).
 - **Cookie jar** — common two-level public suffixes such as `co.uk` and `com.au` are rejected; the
   full Public Suffix List is not bundled and the residual is recorded in `SECURITY.md`.
+- **HTTP/2 Host parity and scheme-aware default ports** — HTTP/2 request conversion synthesizes
+  `Host` from `:authority` when no regular `Host` field is present, rejects duplicate `Host` fields
+  and a `Host` that conflicts with `:authority`, and validates the synthesized field through the
+  same `Headers.add` path as other fields. Client `Host` generation, HTTP/2 `:authority`, and
+  HTTP/1.1 absolute-form `Host` replacement share one scheme-aware default-port rule (`http` 80,
+  `https` 443), so `http://host:443` and `https://host:80` retain their explicit ports while true
+  scheme defaults are omitted.
 
 ### Build
 

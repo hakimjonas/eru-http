@@ -720,6 +720,67 @@ class HttpClientSpec extends FunSuite {
     }
   }
 
+  test("HttpClient - Host header omits only the scheme default port") {
+    val cases = List(
+      ("http://example.com:443/path", "example.com:443"),
+      ("https://example.com:80/path", "example.com:80"),
+      ("http://example.com:80/path", "example.com"),
+      ("https://example.com:443/path", "example.com"),
+      ("https://example.com:8443/path", "example.com:8443"),
+      ("http://example.com/path", "example.com"),
+      ("http://[::1]:443/path", "[::1]:443"),
+      ("https://[::1]/path", "[::1]")
+    )
+
+    val observed = HttpClient
+      .scoped(HttpClientConfig.default) { rawClient =>
+        val captured = scala.collection.mutable.ListBuffer.empty[String]
+        val captureHost: RequestInterceptor = req => {
+          captured += req.headers.getFirst(HeaderNames.Host).map(_.value).getOrElse("missing")
+          Eru.fail(HttpError.InvalidRequest(InvalidRequest("captured", "test")))
+        }
+        val client = rawClient.withRequestInterceptor(captureHost)
+        cases
+          .foldLeft(Eru.succeed(()): Eru[HttpError, Unit]) { case (acc, (url, _)) =>
+            acc.flatMap { _ =>
+              for {
+                uri <- parseUri(url)
+                result <- client.send(Request.get(uri)).attempt
+                _ <- result match {
+                  case Result.Failure(HttpError.InvalidRequest(e)) if e.reason == "captured" => Eru.unit
+                  case Result.Failure(other) =>
+                    Eru.fail(
+                      HttpError.InvalidRequest(InvalidRequest(s"interceptor not reached for $url: $other", "test"))
+                    )
+                  case Result.Success(_) =>
+                    Eru.fail(HttpError.InvalidRequest(InvalidRequest(s"request not intercepted for $url", "test")))
+                }
+              } yield ()
+            }
+          }
+          .map(_ => captured.toList)
+      }
+      .assertSuccess
+
+    assertEquals(observed, cases.map(_._2))
+  }
+
+  test("NativeHttpClient.h2Authority uses the scheme default port") {
+    val cases = List(
+      ("http://host:443", "host:443"),
+      ("https://host:80", "host:80"),
+      ("http://host:80", "host"),
+      ("https://host:443", "host"),
+      ("https://host:8443", "host:8443"),
+      ("https://host", "host")
+    )
+
+    val observed = cases.map { case (uri, _) =>
+      NativeHttpClient.h2Authority(Uri.parse(uri).assertSuccess)
+    }
+    assertEquals(observed, cases.map(_._2))
+  }
+
   test("HttpClient - sends no User-Agent when the config disables it") {
     val server = TestHttpServer.echoWithHeaders()
 
