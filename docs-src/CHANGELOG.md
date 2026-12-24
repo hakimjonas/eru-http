@@ -21,6 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the body is read, chunked bodies enforce the cumulative cap on each `ChunkStream.pull`,
   and timeout expiry (including chunk payload reads) surfaces as `HttpError.TimeoutError`. Existing
   `HttpParser.parseResponse(SocketChannel)` and `parseResponseWithReader` behavior is unchanged.
+- `Compression.decompressChunks` / `Compression.compressChunks` with `Compression.ChunkDecompressor`
+  and `Compression.ChunkCompressor` — incremental pull-driven gzip, deflate, brotli, and identity
+  codecs over `ChunkStream`. Each non-identity pull emits one non-empty chunk of at most 8192 bytes;
+  gzip, deflate, and brotli stream incrementally with per-pull flush semantics and release resources
+  on completion, failure, or idempotent `close()`. `decompressChunks` enforces a cumulative
+  `maxBytes` cap while decoding (exact-cap bodies succeed, over-cap pulls fail with the existing
+  limit error), verifies gzip CRC32/ISIZE, decodes concatenated gzip members in order, and rejects
+  trailing bytes after the final stream for gzip, deflate, and brotli; the whole-body helpers keep
+  their existing trailing-byte behavior. Truncated, corrupt, or empty compressed input fails naming
+  the encoding; source failures map to `CompressionError`. `Identity` passes chunks through
+  unchanged, including empty chunks, and ignores a non-negative `maxBytes` cap (negative values fail
+  in the constructor). Unsupported codecs and unavailable brotli fail in the constructor before any
+  source pull. `compressStream` and `decompressStream` remain materializing compatibility APIs that
+  point new callers to the chunk methods.
 - `ServerSentEvent.parseChunks(stream, onEvent, charset)` — incremental SSE parsing over
   `ChunkStream`. Pulls one chunk at a time, decodes UTF-8/`charset` across chunk boundaries, emits
   each event when its terminating blank line arrives, supports CRLF/LF/CR endings including split
