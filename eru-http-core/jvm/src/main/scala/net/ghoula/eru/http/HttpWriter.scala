@@ -213,9 +213,10 @@ object HttpWriter {
 
   /** Build request target from URI
     *
-    * RFC 9112 Section 3.2:
-    *   - origin-form: absolute-path [ "?" query ]
-    *   - absolute-form: absolute-URI (for proxy requests)
+    * Emits origin-form only: `absolute-path [ "?" query ]` per RFC 9112 Section 3.2.1. An empty
+    * path is written as `/`; the query is written as stored. Absolute-form (RFC 9112 Section 3.2.2)
+    * is not emitted because the client uses a direct connection with a separate `Host` header and
+    * has no forward-proxy mode.
     */
   private def buildRequestTarget(uri: Uri): String = {
     val path = if uri.path.isEmpty then "/" else uri.path

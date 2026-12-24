@@ -374,14 +374,14 @@ private[client] final class NativeHttpClient(
       }
 
       headers = requestWithType.headers.toList.filter { case (name, _) =>
-        val nameLower = name.toLowerCase
+        val nameLower = name.toLowerCase(java.util.Locale.ROOT)
         nameLower != "host" &&
         nameLower != "connection" &&
         nameLower != "keep-alive" &&
         nameLower != "proxy-connection" &&
         nameLower != "transfer-encoding" &&
         nameLower != "upgrade"
-      }.map { case (name, value) => (name.toLowerCase, value) }
+      }.map { case (name, value) => (name.toLowerCase(java.util.Locale.ROOT), value) }
 
       bodyBytes <- requestWithType.body match {
         case Body.Empty => Eru.succeed(Option.empty[Array[Byte]])
@@ -1121,7 +1121,7 @@ private[client] final class NativeHttpClient(
   }
 
   private def parseContentEncoding(value: String): Option[ContentEncoding] =
-    value.toLowerCase.trim match {
+    value.toLowerCase(java.util.Locale.ROOT).trim match {
       case "gzip" => Some(ContentEncoding.Gzip)
       case "deflate" => Some(ContentEncoding.Deflate)
       case "br" => Some(ContentEncoding.Brotli)
@@ -1138,7 +1138,7 @@ private[client] final class NativeHttpClient(
   private def shouldReuseConnection(response: Response[?]): Boolean = {
     val connHeader = response.headers
       .getFirst(HeaderNames.Connection)
-      .map(_.value.toLowerCase)
+      .map(_.value.toLowerCase(java.util.Locale.ROOT))
 
     val hasClose = connHeader.contains("close")
     val isHttp11 = response.version == HttpVersion.HTTP_1_1
@@ -1178,7 +1178,7 @@ private[client] final class NativeHttpClient(
 
   private def hadSupportedEncoding(response: Response[Body]): Boolean =
     response.headers.getFirst(HeaderNames.ContentEncoding).exists { header =>
-      header.value.toLowerCase.trim match {
+      header.value.toLowerCase(java.util.Locale.ROOT).trim match {
         case "gzip" | "deflate" | "br" => true
         case _ => false
       }
@@ -1358,8 +1358,8 @@ private[client] final class NativeHttpClient(
       newUri <- originalRequest.uri.resolve(locationHeader).mapError(HttpError.InvalidUri.apply)
 
       _ <- {
-        val scheme = newUri.scheme.map(_.toLowerCase)
-        val originalScheme = originalRequest.uri.scheme.map(_.toLowerCase)
+        val scheme = newUri.scheme.map(_.toLowerCase(java.util.Locale.ROOT))
+        val originalScheme = originalRequest.uri.scheme.map(_.toLowerCase(java.util.Locale.ROOT))
         if !scheme.exists(s => s == "http" || s == "https") then
           Eru.fail(
             HttpError.ProtocolError(

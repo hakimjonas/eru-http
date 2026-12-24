@@ -40,16 +40,6 @@ final class H2ServerConnection private (
   /** Read buffer for incoming frames (large enough for max frame + header). */
   private val readBuffer = ByteBuffer.allocate(H2Frame.DefaultMaxFrameSize + H2Frame.HeaderSize)
 
-  /** Underlying socket for timeout control, when available. Reserved for future use when
-    * implementing read timeouts.
-    */
-  @scala.annotation.unused
-  private val underlyingSocket: Option[java.net.Socket] = channel match {
-    case ssl: SSLSocketChannel => Some(ssl.underlyingSocket)
-    case sc: java.nio.channels.SocketChannel => Some(sc.socket())
-    case _ => None
-  }
-
   private val resetBudget = new RingBudget(H2ServerConnection.ResetBudget, H2ServerConnection.ResetWindowNanos)
   private val settingsBudget = new RingBudget(H2ServerConnection.SettingsBudget, H2ServerConnection.SettingsWindowNanos)
   private val pingBudget = new RingBudget(H2ServerConnection.PingBudget, H2ServerConnection.PingWindowNanos)
@@ -609,13 +599,13 @@ final class H2ServerConnection private (
               }
             }
           } else {
-            val nameLower = name.toLowerCase
+            val nameLower = name.toLowerCase(java.util.Locale.ROOT)
             if nameLower == "connection" || nameLower == "proxy-connection" ||
               nameLower == "keep-alive" || nameLower == "transfer-encoding" ||
               nameLower == "upgrade"
             then {
               Left(s"Connection-specific header in HTTP/2: $name")
-            } else if nameLower == "te" && value.toLowerCase != "trailers" then {
+            } else if nameLower == "te" && value.toLowerCase(java.util.Locale.ROOT) != "trailers" then {
               Left(s"TE header must be 'trailers', got: $value")
             } else {
               validate(rest, state.copy(seenRegular = true))

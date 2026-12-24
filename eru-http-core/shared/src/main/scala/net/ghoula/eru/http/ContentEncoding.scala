@@ -47,7 +47,7 @@ object ContentEncoding {
     *   the parsed ContentEncoding or an error
     */
   def parse(value: String): Eru[ParseError, ContentEncoding] = {
-    val trimmed = value.trim.toLowerCase
+    val trimmed = value.trim.toLowerCase(java.util.Locale.ROOT)
     if trimmed.isEmpty then {
       Eru.fail(ParseError(value, "Empty encoding name"))
     } else {

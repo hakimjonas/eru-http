@@ -47,7 +47,8 @@ final case class HttpClientConfig(
   followRedirects: Boolean = true,
   maxRedirects: Int = 5,
   enableHttp2: Boolean = true,
-  userAgent: Option[String] = Some("eru-http/0.1.0"),
+  // Updated with the release tag; HttpClientConfigSpec pins the value and CONTRIBUTING.md records the step.
+  userAgent: Option[String] = Some("eru-http/1.0.0-alpha.9"),
   cookieJar: Option[CookieJar] = None,
   acceptEncoding: List[ContentEncoding] = List(ContentEncoding.Gzip, ContentEncoding.Deflate),
   automaticDecompression: Boolean = true,

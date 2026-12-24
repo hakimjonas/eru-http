@@ -92,8 +92,8 @@ object WebSocketHandshake {
     request.version != HttpVersion.HTTP_1_0 && {
       val headers = request.headers
       val host = headers.getFirst(HeaderNames.Host)
-      val upgrade = headers.getFirst(HeaderNames.Upgrade).map(_.value.toLowerCase)
-      val connection = headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase)
+      val upgrade = headers.getFirst(HeaderNames.Upgrade).map(_.value.toLowerCase(java.util.Locale.ROOT))
+      val connection = headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase(java.util.Locale.ROOT))
       val key = headers.getFirst(HeaderNames.SecWebSocketKey).map(_.value)
       val version = headers.getFirst(HeaderNames.SecWebSocketVersion).map(_.value)
 
@@ -261,8 +261,10 @@ object WebSocketHandshake {
     response: Response[?],
     expectedKey: String
   ): Eru[WebSocketError, Unit] = {
-    val upgrade = response.headers.getFirst(HeaderNames.Upgrade).map(_.value.toLowerCase)
-    val connection = response.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase)
+    val upgrade =
+      response.headers.getFirst(HeaderNames.Upgrade).map(_.value.toLowerCase(java.util.Locale.ROOT))
+    val connection =
+      response.headers.getFirst(HeaderNames.Connection).map(_.value.toLowerCase(java.util.Locale.ROOT))
     val accept = response.headers.getFirst(HeaderNames.SecWebSocketAccept).map(_.value)
 
     if response.status != StatusCode.SwitchingProtocols then

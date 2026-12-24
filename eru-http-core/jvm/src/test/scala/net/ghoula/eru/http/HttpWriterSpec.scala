@@ -17,6 +17,32 @@ class HttpWriterSpec extends FunSuite {
     * (writeRequestWithBuffer) is what production uses; the plain writer encodes via
     * getBytes(UTF-8). They must produce identical output for any request the model can represent.
     */
+  test("request target is origin-form for absolute URIs across both writers") {
+    val cases = List(
+      "http://example.com:8080/users?id=1" -> "GET /users?id=1 HTTP/1.1",
+      "http://example.com?q=1" -> "GET /?q=1 HTTP/1.1"
+    )
+    cases.foreach { case (target, expectedRequestLine) =>
+      val uri = Uri.parse(target).assertSuccess
+      val request = Request.get(uri)
+
+      val plain = new ByteArrayOutputStream()
+      HttpWriter.writeRequest(Channels.newChannel(plain), request).assertSuccess
+
+      val buffered = new ByteArrayOutputStream()
+      HttpWriter.writeRequestWithBuffer(Channels.newChannel(buffered), request, ByteBuffer.allocate(8192)).assertSuccess
+
+      val plainRequestLine = new String(plain.toByteArray, StandardCharsets.ISO_8859_1).split("\r\n", 2).head
+      val bufferedRequestLine = new String(buffered.toByteArray, StandardCharsets.ISO_8859_1).split("\r\n", 2).head
+
+      assertEquals(plainRequestLine, expectedRequestLine, s"writeRequest request line for $target")
+      assertEquals(bufferedRequestLine, expectedRequestLine, s"writeRequestWithBuffer request line for $target")
+      assertEquals(plainRequestLine, bufferedRequestLine)
+      assert(!plainRequestLine.contains("://"), s"request line carries scheme: $plainRequestLine")
+      assert(!plainRequestLine.contains("example.com"), s"request line carries authority: $plainRequestLine")
+    }
+  }
+
   test("buffered and unbuffered request writers produce identical bytes for non-ASCII targets") {
     val uri = Uri.parse("http://example.com/").assertSuccess
     val request = Request.get(uri.withQuery("q=中文"))

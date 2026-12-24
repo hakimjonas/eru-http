@@ -126,10 +126,10 @@ private[client] final class InMemoryCookieJar(
 
           val host = uri.host.getOrElse("")
           val domainAllowed = cookie.domain.forall { domain =>
-            val bare = domain.stripPrefix(".").toLowerCase
+            val bare = domain.stripPrefix(".").toLowerCase(java.util.Locale.ROOT)
             bare.contains(".") &&
             !InMemoryCookieJar.PublicSuffixes.contains(bare) &&
-            (host.equalsIgnoreCase(bare) || host.toLowerCase.endsWith("." + bare))
+            (host.equalsIgnoreCase(bare) || host.toLowerCase(java.util.Locale.ROOT).endsWith("." + bare))
           }
 
           val bytes = normalizedCookie.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length +

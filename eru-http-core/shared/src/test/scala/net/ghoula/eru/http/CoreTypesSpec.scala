@@ -566,4 +566,34 @@ class CoreTypesSpec extends FunSuite {
     val headers = Headers.empty.add("X-Obs", "café").assertSuccess
     assertEquals(headers.getFirst("X-Obs").map(_.value), Some("café"))
   }
+
+  private def withTurkishLocale[A](body: => A): A = {
+    val previous = java.util.Locale.getDefault
+    java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+    try body
+    finally java.util.Locale.setDefault(previous)
+  }
+
+  test("wire-facing case folds are locale-independent under Turkish default locale") {
+    withTurkishLocale {
+      assertEquals(CIString("If-None-Match").lowercased, "if-none-match")
+
+      val headers = Headers.empty.add("If-None-Match", "\"v1\"").assertSuccess
+      assert(headers.getFirst("if-none-match").isDefined)
+      assert(headers.toList.contains(("If-None-Match", "\"v1\"")), s"casing lost: ${headers.toList}")
+
+      val reverseHeaders = Headers.empty.add("if-none-match", "\"v1\"").assertSuccess
+      assert(reverseHeaders.getFirst("If-None-Match").isDefined)
+      assert(reverseHeaders.toList.contains(("if-none-match", "\"v1\"")), s"casing lost: ${reverseHeaders.toList}")
+
+      val upperMediaType = MediaType.parse("IMAGE/PNG").assertSuccess
+      val lowerMediaType = MediaType.parse("image/png").assertSuccess
+      assertEquals(upperMediaType, lowerMediaType)
+      assertEquals(upperMediaType.value, "image/png")
+
+      assertEquals(ContentEncoding.parse("IDENTITY").assertSuccess, ContentEncoding.Identity)
+      assertEquals(CacheControl.parse("PRIVATE").assertSuccess, CacheControl(List(CacheDirective.Private(None))))
+      assertEquals(Uri.parse("GIT+SSH://example.com/").assertSuccess.scheme, Some("git+ssh"))
+    }
+  }
 }

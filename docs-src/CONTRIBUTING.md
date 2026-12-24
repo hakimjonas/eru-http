@@ -71,4 +71,4 @@ Review out of cycle when:
 
 ## Releasing
 
-Releases are published from tags. Pushing a `v*` tag runs the release workflow: `sbt check`, the full test suite, and `publishSigned` + `sonaRelease` to Maven Central. Version numbers follow early-semver.
+Releases are published from tags. Pushing a `v*` tag runs the release workflow: `sbt check`, the full test suite, and `publishSigned` + `sonaRelease` to Maven Central. Version numbers follow early-semver. Before tagging a release, update the default `userAgent` in `eru-http-client/src/main/scala/net/ghoula/eru/http/client/HttpClientConfig.scala` and the assertion in `HttpClientConfigSpec` to `eru-http/<version>` so the default header matches the released artifact; the build does not generate a runtime version constant.

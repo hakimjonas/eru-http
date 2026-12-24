@@ -124,7 +124,7 @@ object CacheDirective {
   def parse(s: String): Eru[ParseError, CacheDirective] = {
     val trimmed = s.trim
     val parts = trimmed.split("=", 2).map(_.trim)
-    val name = parts(0).toLowerCase
+    val name = parts(0).toLowerCase(java.util.Locale.ROOT)
 
     name match {
       case "no-cache" => Eru.succeed(CacheDirective.NoCache)

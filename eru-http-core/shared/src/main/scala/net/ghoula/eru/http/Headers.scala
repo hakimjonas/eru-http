@@ -246,7 +246,7 @@ object Headers {
 opaque type CIString = (String, String)
 
 object CIString {
-  def apply(s: String): CIString = (s, s.toLowerCase)
+  def apply(s: String): CIString = (s, s.toLowerCase(java.util.Locale.ROOT))
 
   extension (ci: CIString) {
     def original: String = ci._1

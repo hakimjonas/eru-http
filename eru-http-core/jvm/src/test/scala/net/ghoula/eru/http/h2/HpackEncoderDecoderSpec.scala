@@ -12,6 +12,28 @@ import net.ghoula.eru.http.TestHelpers.*
   */
 class HpackEncoderDecoderSpec extends FunSuite {
 
+  private def withTurkishLocale[A](body: => A): A = {
+    val previous = java.util.Locale.getDefault
+    java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+    try body
+    finally java.util.Locale.setDefault(previous)
+  }
+
+  test("HPACK encoder normalizes header names with Locale.ROOT under Turkish default locale") {
+    withTurkishLocale {
+      val encoder = HpackEncoder()
+      val decoder = HpackDecoder()
+      val buffer = ByteBuffer.allocate(1024)
+
+      encoder.encode(List(("If-None-Match", "\"v1\"")), buffer).assertSuccess
+
+      buffer.flip()
+      val decoded = decoder.decode(buffer).assertSuccess
+      assertEquals(decoded.map(h => (h._1, h._2)), List(("if-none-match", "\"v1\"")))
+      assert(decoded.head._1.forall(_ < 128), s"non-ASCII header name: ${decoded.head._1}")
+    }
+  }
+
   test("Round-trip encoding/decoding single header") {
     val encoder = HpackEncoder()
     val decoder = HpackDecoder()

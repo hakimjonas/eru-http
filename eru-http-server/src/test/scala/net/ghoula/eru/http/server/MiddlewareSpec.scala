@@ -26,6 +26,13 @@ class MiddlewareSpec extends FunSuite {
   private def uri(s: String): Uri =
     Uri.parse(s).assertSuccess
 
+  private def withTurkishLocale[A](body: => A): A = {
+    val previous = java.util.Locale.getDefault
+    java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+    try body
+    finally java.util.Locale.setDefault(previous)
+  }
+
   test("Middleware - identity middleware does nothing") {
     val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text("Hello")))
 
@@ -734,6 +741,28 @@ class MiddlewareSpec extends FunSuite {
     response.body match {
       case Body.Binary(bytes, _) => assert(bytes.length < 1000)
       case other => fail(s"Expected Body.Binary but got: $other")
+    }
+  }
+
+  test("Middleware - compression matches Accept-Encoding under Turkish locale") {
+    val largeText = "x" * 10240
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text(largeText)))
+    val app = Middleware.compression().apply(handler)
+    val request = Request
+      .get(uri("http://localhost/"))
+      .setHeader(HeaderNames.AcceptEncoding, "GZIP")
+      .assertSuccess
+
+    withTurkishLocale {
+      val response = app(request).assertSuccess
+      assertEquals(response.status, StatusCode.Ok)
+      assertEquals(response.headers.getFirst(HeaderNames.ContentEncoding).map(_.value), Some("gzip"))
+      response.body match {
+        case Body.Binary(bytes, _) =>
+          val decompressed = Compression.decompress(bytes, ContentEncoding.Gzip).assertSuccess
+          assertEquals(decompressed.asString(Charset.UTF8), largeText)
+        case other => fail(s"Expected Body.Binary but got: $other")
+      }
     }
   }
 

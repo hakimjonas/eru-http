@@ -163,8 +163,8 @@ object Cookie {
       domain match {
         case None => true
         case Some(cookieDomain) =>
-          val reqDomain = requestDomain.toLowerCase
-          val ckDomain = cookieDomain.toLowerCase.stripPrefix(".")
+          val reqDomain = requestDomain.toLowerCase(java.util.Locale.ROOT)
+          val ckDomain = cookieDomain.toLowerCase(java.util.Locale.ROOT).stripPrefix(".")
 
           reqDomain == ckDomain || reqDomain.endsWith(s".$ckDomain")
       }
@@ -292,8 +292,11 @@ object Cookie {
             val attrEqIdx = part.indexOf('=')
             val (attrName, attrValue) =
               if attrEqIdx >= 0 then
-                (part.substring(0, attrEqIdx).trim.toLowerCase, Some(part.substring(attrEqIdx + 1).trim))
-              else (part.trim.toLowerCase, None)
+                (
+                  part.substring(0, attrEqIdx).trim.toLowerCase(java.util.Locale.ROOT),
+                  Some(part.substring(attrEqIdx + 1).trim)
+                )
+              else (part.trim.toLowerCase(java.util.Locale.ROOT), None)
 
             attrName match {
               case "domain" | "path" | "expires" | "max-age" | "samesite" | "secure" | "httponly" =>
@@ -502,7 +505,7 @@ object SameSite {
     *   the parsed SameSite value or an InvalidCookie error
     */
   def parse(value: String): Eru[Cookie.InvalidCookie, SameSite] = {
-    value.toLowerCase match {
+    value.toLowerCase(java.util.Locale.ROOT) match {
       case "strict" => Eru.succeed(Strict)
       case "lax" => Eru.succeed(Lax)
       case "none" => Eru.succeed(None)
@@ -516,7 +519,7 @@ object SameSite {
     * 6265.
     */
   private[http] def parseOption(value: String): Option[SameSite] = {
-    value.toLowerCase match {
+    value.toLowerCase(java.util.Locale.ROOT) match {
       case "strict" => Some(Strict)
       case "lax" => Some(Lax)
       case "none" => Some(None)
