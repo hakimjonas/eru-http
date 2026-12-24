@@ -13,9 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Uri.parseEither(String): Either[Uri.InvalidUri, Uri]` — pure synchronous URI validation entry
   point. `Uri.parse(String)` delegates to it through `Eru.fromEither`, so both entry points share one
   parser and return the same `Uri` values, `Uri.InvalidUri` errors, messages, RFC tags, and
-  validation scope: scheme, authority, IPv6 literal brackets, port range, and path/query/fragment
-  extraction, with no character or percent-encoding checks. `parseEither` needs no `Eru` runtime or
-  effect execution and catches no defects.
+  validation scope: scheme, authority, IPv6 literal brackets, port range, and RFC 3986
+  path/query/fragment character and percent-encoding checks, with raw control characters accepted in
+  the path as the documented exception and rejected in the query and fragment. `parseEither` needs
+  no `Eru` runtime or effect execution and catches no defects.
 - `HttpClient.withStreamingResponse[A, B](Request[A])(Response[Body] => Eru[HttpError, B])` — scoped,
   headers-first streaming response API. The trait default delegates to `send` and materializes
   `Body.Binary` for source compatibility; `NativeHttpClient` overrides it for HTTP/1.1. Chunked
@@ -135,6 +136,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **URI validation and encoding** — `Uri.parse` and `Uri.parseEither` reject malformed
+  percent-encoding, raw spaces, raw non-ASCII characters, and printable characters outside the RFC
+  3986 path/query/fragment sets, and reject raw control characters in the query and fragment; raw
+  control characters remain accepted in the path as the documented exception so the server's
+  default `strictPathValidation` check and its explicit opt-out keep their behavior. `Uri.encode`
+  iterates Unicode code points, so a surrogate pair is percent-encoded as one UTF-8 sequence.
+  `withScheme`, `withHost`, `withPath`, and `/` use the shared parser validators and return
+  `Eru[InvalidUri, Uri]`; `withQuery`, `Uri.apply`, `Uri.http`, and `Uri.https` remain relaxed raw
+  constructors.
 - **Server response validation** — the HTTP/1.1 and HTTP/2 server write paths call
   `Response.validate` on every handler response before writing. A response body on 1xx, 204, 304,
   or 205, a missing required header such as `Location` on 201 or `Allow` on 405, and

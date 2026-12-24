@@ -8,6 +8,28 @@ import TestHelpers.*
 
 class UriParserSpec extends FunSuite {
 
+  private def assertParseRejected(input: String, expectedReason: String)(using loc: munit.Location): Unit = {
+    val result = Uri.parse(input)
+    assert(result.isFailure, s"expected parse failure for '$input'")
+    val error = result.assertFailure
+    assertEquals(error.reason, expectedReason)
+    assertEquals(error.value, input)
+    assertEquals(error.rfc, "RFC 3986")
+    Uri.parseEither(input) match {
+      case Left(e) => assertEquals(e, error)
+      case Right(uri) => fail(s"expected parseEither failure for '$input', got ${uri.value}")
+    }
+  }
+
+  private def assertParseAccepted(input: String)(using loc: munit.Location): Uri = {
+    val uri = Uri.parse(input).assertSuccess
+    Uri.parseEither(input) match {
+      case Right(e) => assertEquals(e, uri)
+      case Left(error) => fail(s"expected parseEither success for '$input', got ${error.message}")
+    }
+    uri
+  }
+
   test("Uri.parse - simple HTTP URI") {
     val uri = Uri.parse("http://example.com/path").assertSuccess
 
@@ -295,6 +317,12 @@ class UriParserSpec extends FunSuite {
     assertEquals(uri.query, Some("q=a%20b%26c"))
   }
 
+  test("withQueryParam percent-encodes non-BMP characters as one UTF-8 code point sequence") {
+    val base = Uri.http("example.com")
+    val uri = base.withQueryParam("emoji", "\ud83d\ude00").assertSuccess
+    assertEquals(uri.query, Some("emoji=%F0%9F%98%80"))
+  }
+
   test("Uri.parse - bracketed IPv6 literal round-trips") {
     val uri = Uri.parse("http://[::1]/").assertSuccess
 
@@ -349,6 +377,64 @@ class UriParserSpec extends FunSuite {
 
     val dns = Uri.parse("http://example.com/").assertSuccess
     assertEquals(dns.host, Some("example.com"))
+  }
+
+  test("Uri.parse - rejects malformed percent-encoding in path, query, and fragment") {
+    assertParseRejected("/bad%", "Invalid percent-encoding in path: %")
+    assertParseRejected("/bad%2", "Invalid percent-encoding in path: %2")
+    assertParseRejected("/bad%ZZ", "Invalid percent-encoding in path: %ZZ")
+    assertParseRejected("/?q=%G0", "Invalid percent-encoding in query: %G0")
+    assertParseRejected("/#%0", "Invalid percent-encoding in fragment: %0")
+  }
+
+  test("Uri.parse - rejects raw spaces in path, query, and fragment") {
+    assertParseRejected("/bad path", "Invalid character in path: U+0020")
+    assertParseRejected("/?q=a b", "Invalid character in query: U+0020")
+    assertParseRejected("/#a b", "Invalid character in fragment: U+0020")
+  }
+
+  test("Uri.parse - rejects raw non-ASCII characters in path, query, and fragment") {
+    assertParseRejected("/caf\u00e9", "Invalid character in path: U+00E9")
+    assertParseRejected("/?q=\u4e2d\u6587", "Invalid character in query: U+4E2D")
+    assertParseRejected("/#\u00e9", "Invalid character in fragment: U+00E9")
+  }
+
+  test("Uri.parse - rejects disallowed printable characters in path, query, and fragment") {
+    assertParseRejected("/a[b]", "Invalid character in path: U+005B")
+    assertParseRejected("/a\\b", "Invalid character in path: U+005C")
+    assertParseRejected("/?q=<x>", "Invalid character in query: U+003C")
+    assertParseRejected("/#f{", "Invalid character in fragment: U+007B")
+  }
+
+  test("Uri.parse - rejects control characters in query and fragment") {
+    assertParseRejected("/?q=a\u0000b", "Invalid character in query: U+0000")
+    assertParseRejected("/?q=a\rb", "Invalid character in query: U+000D")
+    assertParseRejected("/#a\u0000b", "Invalid character in fragment: U+0000")
+    assertParseRejected("/#a\u0007b", "Invalid character in fragment: U+0007")
+  }
+
+  test("Uri.parse - accepts RFC 3986 path, query, and fragment characters and percent-encoding") {
+    val inputs = List(
+      "/a-b._~!$&'()*+,;=:@/%20",
+      "/?q=a/b?c&x=1%2F",
+      "/#f/c?d%20",
+      "/foo%00bar",
+      "/%00%2f%FF",
+      "/?#"
+    )
+    inputs.foreach { input =>
+      assertParseAccepted(input)
+    }
+    val emptyQueryFragment = assertParseAccepted("/?#")
+    assertEquals(emptyQueryFragment.query, Some(""))
+    assertEquals(emptyQueryFragment.fragment, Some(""))
+  }
+
+  test("Uri.parse - accepts control characters in the path as the bounded exception") {
+    val nul = assertParseAccepted("/foo\u0000bar")
+    assertEquals(nul.path, "/foo\u0000bar")
+    val del = assertParseAccepted("/foo\u007fbar")
+    assertEquals(del.path, "/foo\u007fbar")
   }
 
   // Parity tests pin both entry points to the shared parser. If either path ignores the shared

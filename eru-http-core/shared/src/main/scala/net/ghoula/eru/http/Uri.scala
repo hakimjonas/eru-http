@@ -50,7 +50,10 @@ object Uri {
     }
   }
 
-  /** Creates a URI from components.
+  /** Creates a URI from components without running parser validation.
+    *
+    * This constructor is relaxed: components are stored as given and may not reparse through
+    * [[parse]]. Use [[parse]] or the validating builders when input validation is required.
     *
     * @param scheme
     *   optional URI scheme (e.g., "http", "https")
@@ -77,9 +80,11 @@ object Uri {
     *
     * This is the pure validation entry point for URI strings. It runs the same parser and
     * validation scope as [[parse]] and returns the same [[Uri]] values and [[InvalidUri]] errors,
-    * including the same messages and RFC tags. The validation scope matches [[parse]]: scheme,
-    * authority, IPv6 literal brackets, port range, and path/query/fragment extraction, with no
-    * additional character or percent-encoding checks.
+    * including the same messages and RFC tags. The validation scope covers the scheme, authority,
+    * IPv6 literal brackets, port range, and the RFC 3986 character and percent-encoding rules for
+    * the path, query, and fragment. Valid percent-escapes are accepted without decoding. Raw
+    * control characters (0x00-0x1F, 0x7F) are the documented exception: they are accepted in the
+    * path but rejected in the query and fragment.
     *
     * Parser validation failures become `Left`. Exceptions are not caught, so defects propagate.
     *
@@ -121,7 +126,7 @@ object Uri {
           Right((None, pos))
         }
 
-      authorityResult.map { case (authorityOpt, afterAuthority) =>
+      authorityResult.flatMap { case (authorityOpt, afterAuthority) =>
         var p = afterAuthority
 
         val pathStart = p
@@ -142,7 +147,20 @@ object Uri {
           fragmentOpt = Some(uri.substring(p))
         }
 
-        Components(schemeOpt, authorityOpt, path, queryOpt, fragmentOpt)
+        val validation: Either[InvalidUri, Unit] =
+          validateComponent("path", path, uri, isPathChar, allowControlChars = true)
+            .flatMap(_ =>
+              queryOpt.fold[Either[InvalidUri, Unit]](Right(())) { query =>
+                validateComponent("query", query, uri, isQueryOrFragmentChar, allowControlChars = false)
+              }
+            )
+            .flatMap(_ =>
+              fragmentOpt.fold[Either[InvalidUri, Unit]](Right(())) { fragment =>
+                validateComponent("fragment", fragment, uri, isQueryOrFragmentChar, allowControlChars = false)
+              }
+            )
+
+        validation.map(_ => Components(schemeOpt, authorityOpt, path, queryOpt, fragmentOpt))
       }
     }
   }
@@ -153,7 +171,9 @@ object Uri {
     * path-abempty / path-absolute / path-rootless / path-empty
     *
     * Delegates to [[parseEither]] through `Eru.fromEither`, so both entry points share one parser
-    * and the same validation scope, values, and errors.
+    * and the same validation scope, values, and errors: scheme, authority, IPv6 literal brackets,
+    * port range, and RFC 3986 character and percent-encoding validation for path, query, and
+    * fragment, with raw control characters accepted in the path as the documented exception.
     *
     * @param uri
     *   the URI string to parse
@@ -193,6 +213,35 @@ object Uri {
     s.nonEmpty && s.charAt(0).isLetter && s.forall(c => c.isLetterOrDigit || c == '+' || c == '-' || c == '.')
   }
 
+  /** Validates a bare host (no port and no userinfo) with the same rules as [[parseAuthority]]
+    * applies to the host portion, returning it unchanged with IPv6 brackets preserved.
+    *
+    * The only character-class rule is that a colon must be inside a bracketed IPv6 literal.
+    */
+  private def validateHost(host: String, errorValue: String): Either[InvalidUri, String] = {
+    if host.isEmpty then {
+      Left(InvalidUri(errorValue, "Host cannot be empty"))
+    } else if host.startsWith("[") then {
+      val closeIdx = host.indexOf(']')
+      if closeIdx < 0 then {
+        Left(InvalidUri(errorValue, "Unclosed IPv6 literal bracket"))
+      } else {
+        val literal = host.substring(0, closeIdx + 1)
+        if !IpLiteral.isBracketedIpv6(literal) then {
+          Left(InvalidUri(errorValue, s"Invalid IPv6 literal: $literal"))
+        } else {
+          val tail = host.substring(closeIdx + 1)
+          if tail.isEmpty then Right(literal)
+          else Left(InvalidUri(errorValue, s"Unexpected characters after IPv6 literal: $tail"))
+        }
+      }
+    } else if host.contains(':') then {
+      Left(InvalidUri(errorValue, "IPv6 literals must be bracketed"))
+    } else {
+      Right(host)
+    }
+  }
+
   /** Parses authority component. authority = [ userinfo "@" ] host [ ":" port ]
     *
     * Returns Either for pure error handling shared by the pure parser.
@@ -208,48 +257,95 @@ object Uri {
         (None, authority)
       }
 
-      if hostPortStr.startsWith("[") then {
+      val hostPortResult: Either[InvalidUri, (String, Option[Port])] = if hostPortStr.startsWith("[") then {
         val closeIdx = hostPortStr.indexOf(']')
         if closeIdx < 0 then {
           Left(InvalidUri(originalUri, "Unclosed IPv6 literal bracket"))
         } else {
           val host = hostPortStr.substring(0, closeIdx + 1)
-          if !IpLiteral.isBracketedIpv6(host) then {
-            Left(InvalidUri(originalUri, s"Invalid IPv6 literal: $host"))
-          } else {
-            val tail = hostPortStr.substring(closeIdx + 1)
-            val portResult: Either[InvalidUri, Option[Port]] =
-              if tail.isEmpty then Right(None)
-              else if tail.startsWith(":") then parsePort(tail.substring(1), originalUri).map(Some(_))
-              else Left(InvalidUri(originalUri, s"Unexpected characters after IPv6 literal: $tail"))
-
-            portResult.map(portOpt => Authority(userInfoOpt, host, portOpt))
+          val tail = hostPortStr.substring(closeIdx + 1)
+          validateHost(host, originalUri).flatMap { validHost =>
+            if tail.isEmpty then Right((validHost, None))
+            else if tail.startsWith(":") then {
+              parsePort(tail.substring(1), originalUri).map(port => (validHost, Some(port)))
+            } else {
+              Left(InvalidUri(originalUri, s"Unexpected characters after IPv6 literal: $tail"))
+            }
           }
         }
       } else {
         val colonIdx = hostPortStr.lastIndexOf(':')
-        val hostPortResult: Either[InvalidUri, (String, Option[Port])] = if colonIdx >= 0 then {
+        if colonIdx >= 0 then {
           val hostPart = hostPortStr.substring(0, colonIdx)
           val portStr = hostPortStr.substring(colonIdx + 1)
-
           if hostPart.contains(':') then {
             Left(InvalidUri(originalUri, "IPv6 literals must be bracketed"))
           } else {
-            parsePort(portStr, originalUri).map(port => (hostPart, Some(port)))
+            parsePort(portStr, originalUri).flatMap(port =>
+              validateHost(hostPart, originalUri).map(host => (host, Some(port)))
+            )
           }
         } else {
-          Right((hostPortStr, None))
+          validateHost(hostPortStr, originalUri).map(host => (host, None))
         }
+      }
 
-        hostPortResult.flatMap { case (host, portOpt) =>
-          if host.isEmpty then {
-            Left(InvalidUri(originalUri, "Host cannot be empty"))
-          } else {
-            Right(Authority(userInfoOpt, host, portOpt))
-          }
+      hostPortResult.map { case (host, portOpt) =>
+        Authority(userInfoOpt, host, portOpt)
+      }
+    }
+  }
+
+  private def isHexDigit(c: Char): Boolean =
+    (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')
+
+  private def isSubDelim(c: Char): Boolean = c match {
+    case '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' => true
+    case _ => false
+  }
+
+  private def isPchar(c: Char): Boolean = isUnreserved(c) || isSubDelim(c) || c == ':' || c == '@'
+
+  private def isPathChar(c: Char): Boolean = isPchar(c) || c == '/'
+
+  private def isQueryOrFragmentChar(c: Char): Boolean = isPchar(c) || c == '/' || c == '?'
+
+  private def isControlChar(c: Char): Boolean = c < 0x20 || c == 0x7f
+
+  /** Validates one URI component's characters and percent-encoding per RFC 3986.
+    *
+    * Every `%` must be followed by two ASCII hexadecimal digits; percent-escapes are accepted
+    * without decoding. Characters must satisfy `isAllowed`, except raw control characters when
+    * `allowControlChars` is set (the documented path exception).
+    */
+  private def validateComponent(
+    component: String,
+    value: String,
+    originalUri: String,
+    isAllowed: Char => Boolean,
+    allowControlChars: Boolean
+  ): Either[InvalidUri, Unit] = {
+    var i = 0
+    var error: Option[InvalidUri] = None
+    while i < value.length && error.isEmpty do {
+      val c = value.charAt(i)
+      if c == '%' then {
+        if i + 2 >= value.length || !isHexDigit(value.charAt(i + 1)) || !isHexDigit(value.charAt(i + 2)) then {
+          val escape = value.substring(i, math.min(i + 3, value.length))
+          error = Some(InvalidUri(originalUri, s"Invalid percent-encoding in $component: $escape"))
+        } else {
+          i += 3
+        }
+      } else {
+        val cp = value.codePointAt(i)
+        if cp < 0x80 && (isAllowed(cp.toChar) || (allowControlChars && isControlChar(cp.toChar))) then {
+          i += 1
+        } else {
+          error = Some(InvalidUri(originalUri, f"Invalid character in $component: U+$cp%04X"))
         }
       }
     }
+    error.toLeft(())
   }
 
   /** Parses a port number with the RFC 3986 1–65535 rule. */
@@ -264,7 +360,10 @@ object Uri {
     }
   }
 
-  /** Creates an HTTP URI.
+  /** Creates an HTTP URI without running parser validation.
+    *
+    * This constructor is relaxed: components are stored as given and may not reparse through
+    * [[parse]].
     *
     * @param host
     *   the hostname
@@ -284,7 +383,10 @@ object Uri {
       fragment = None
     )
 
-  /** Creates an HTTPS URI.
+  /** Creates an HTTPS URI without running parser validation.
+    *
+    * This constructor is relaxed: components are stored as given and may not reparse through
+    * [[parse]].
     *
     * @param host
     *   the hostname
@@ -375,18 +477,28 @@ object Uri {
       s"$schemePart$authorityPart$path$queryPart$fragmentPart"
     }
 
-    /** Adds or replaces the path with validation.
+    /** Adds or replaces the path with validation, normalizing a missing leading `/`.
+      *
+      * The normalized path is validated with the same RFC 3986 character and percent-encoding rules
+      * as [[Uri.parse]], including the path control-character exception.
       */
     def withPath(newPath: String): Eru[InvalidUri, Uri] = {
       if newPath.isEmpty then {
         Eru.fail(InvalidUri(newPath, "Path cannot be empty"))
       } else {
         val normalizedPath = if newPath.startsWith("/") then newPath else "/" + newPath
-        Eru.succeed(uri.copy(path = normalizedPath))
+        validateComponent("path", normalizedPath, newPath, isPathChar, allowControlChars = true) match {
+          case Left(error) => Eru.fail(error)
+          case Right(_) => Eru.succeed(uri.copy(path = normalizedPath))
+        }
       }
     }
 
-    /** Adds a path segment with validation. Segment should not contain '/' characters.
+    /** Adds a path segment with validation.
+      *
+      * The segment must be non-empty, must not contain `/`, and must satisfy the same RFC 3986 path
+      * character and percent-encoding rules as [[Uri.parse]], including the path control-character
+      * exception.
       */
     def /(segment: String): Eru[InvalidUri, Uri] = {
       if segment.isEmpty then {
@@ -394,12 +506,20 @@ object Uri {
       } else if segment.contains("/") then {
         Eru.fail(InvalidUri(segment, "Path segment cannot contain '/' - use withPath for full paths"))
       } else {
-        val newPath = if path.endsWith("/") then path + segment else path + "/" + segment
-        Eru.succeed(uri.copy(path = newPath))
+        validateComponent("path segment", segment, segment, isPathChar, allowControlChars = true) match {
+          case Left(error) => Eru.fail(error)
+          case Right(_) =>
+            val newPath = if path.endsWith("/") then path + segment else path + "/" + segment
+            Eru.succeed(uri.copy(path = newPath))
+        }
       }
     }
 
-    /** Sets the query string directly (use withQueryParam for validated parameters).
+    /** Sets the query string directly without validation.
+      *
+      * This is the relaxed raw escape hatch: it accepts any string, so raw spaces, non-ASCII
+      * characters, and malformed percent-encoding written here may not reparse through
+      * [[Uri.parse]]. Use [[withQueryParam]] to add percent-encoded parameters.
       */
     def withQuery(newQuery: String): Uri =
       uri.copy(query = Some(newQuery))
@@ -421,33 +541,36 @@ object Uri {
 
     /** Changes the scheme.
       *
-      * Validates that the scheme is non-empty and contains only scheme characters (letters, digits,
-      * '+', '-', '.'), then lowercases it. This is weaker than the RFC 3986 scheme grammar, which
-      * requires the first character to be a letter (Section 3.1).
+      * Validates the scheme with the same RFC 3986 grammar as [[Uri.parse]]:
+      * `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, then lowercases it.
       */
     def withScheme(newScheme: String): Eru[InvalidUri, Uri] = {
       if newScheme.isEmpty then {
         Eru.fail(InvalidUri(newScheme, "Scheme cannot be empty"))
       } else if !newScheme.forall(c => c.isLetterOrDigit || c == '+' || c == '-' || c == '.') then {
         Eru.fail(InvalidUri(newScheme, "Scheme contains invalid characters"))
+      } else if !isValidScheme(newScheme) then {
+        Eru.fail(InvalidUri(newScheme, "Scheme must start with a letter"))
       } else {
         Eru.succeed(uri.copy(scheme = Some(newScheme.toLowerCase)))
       }
     }
 
     /** Changes the host with validation.
+      *
+      * Uses the same host rules as [[Uri.parse]]: rejects empty hosts, unbracketed colons, invalid
+      * bracketed IPv6 literals, and trailing characters after an IPv6 literal bracket.
       */
-    def withHost(newHost: String): Eru[InvalidUri, Uri] = {
-      if newHost.isEmpty then {
-        Eru.fail(InvalidUri(newHost, "Host cannot be empty"))
-      } else {
-        val newAuthority = uri.authority match {
-          case Some(auth) => auth.copy(host = newHost)
-          case None => Authority(None, newHost, None)
-        }
-        Eru.succeed(uri.copy(authority = Some(newAuthority)))
+    def withHost(newHost: String): Eru[InvalidUri, Uri] =
+      validateHost(newHost, newHost) match {
+        case Left(error) => Eru.fail(error)
+        case Right(validHost) =>
+          val newAuthority = uri.authority match {
+            case Some(auth) => auth.copy(host = validHost)
+            case None => Authority(None, validHost, None)
+          }
+          Eru.succeed(uri.copy(authority = Some(newAuthority)))
       }
-    }
 
     /** Changes the port.
       */
@@ -471,35 +594,40 @@ object Uri {
 
   /** URL encodes a string per RFC 3986.
     *
-    * Unreserved characters (A-Z, a-z, 0-9, -, ., _, ~) are not encoded. All other characters are
-    * percent-encoded byte-by-byte from their UTF-8 encoding; the underlying byte array is read
-    * without copying (hoisted once rather than per nibble).
+    * Unreserved characters (A-Z, a-z, 0-9, -, ., _, ~) are not encoded. All other code points are
+    * percent-encoded byte-by-byte from their UTF-8 encoding; a surrogate pair is encoded as one
+    * UTF-8 sequence. The underlying byte array is read without copying (hoisted once rather than
+    * per nibble).
     */
   private def encode(s: String): String = {
     val result = new StringBuilder
-    s.foreach { c =>
-      if isUnreserved(c) then {
-        result.append(c)
+    var i = 0
+    while i < s.length do {
+      val cp = s.codePointAt(i)
+      if cp < 0x80 && isUnreserved(cp.toChar) then {
+        result.append(cp.toChar)
       } else {
-        val arr = Bytes.fromString(c.toString, Charset.UTF8).unsafeArray
-        var i = 0
-        while i < arr.length do {
+        val arr = Bytes.fromString(new String(Character.toChars(cp)), Charset.UTF8).unsafeArray
+        var j = 0
+        while j < arr.length do {
           result.append('%')
-          result.append(toHex((arr(i) >> 4) & 0x0f))
-          result.append(toHex(arr(i) & 0x0f))
-          i += 1
+          result.append(toHex((arr(j) >> 4) & 0x0f))
+          result.append(toHex(arr(j) & 0x0f))
+          j += 1
         }
       }
+      i += Character.charCount(cp)
     }
     result.toString
   }
 
   /** Checks if a character is unreserved per RFC 3986. unreserved = ALPHA / DIGIT / "-" / "." / "_"
-    * / "~" — ALPHA and DIGIT are ASCII-only, so non-ASCII letters and digits are percent-encoded
+    * / "~"; ALPHA and DIGIT are ASCII-only, so non-ASCII letters and digits are percent-encoded
     * from their UTF-8 encoding.
     */
   private def isUnreserved(c: Char): Boolean =
-    (c.isLetterOrDigit && c < 0x80) || c == '-' || c == '.' || c == '_' || c == '~'
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+      c == '-' || c == '.' || c == '_' || c == '~'
 
   /** Converts a nibble (0-15) to hex character.
     */
