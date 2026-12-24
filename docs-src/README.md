@@ -70,7 +70,7 @@ Streaming bodies are `ChunkStream` values with backpressure, shared by client an
 
 AI-assisted vulnerability discovery can shorten the time between a defect and its exploitation, and AI-assisted code generation can increase the volume of code that needs review. The release process assumes both. The project does not claim immunity; it aims to make failures bounded and detectable.
 
-- Runtime floor JDK 25.0.5.1, enforced by `ghoulaCheckVersions`; the `jdk-latest` canary runs weekly in the conformance workflow.
+- Build runtime gate JDK 25.0.5.1: `sbt check` and the release publish job run `ghoulaCheckVersions`, which rejects an older build JVM; the published artifact does not check the runtime version, and its `-release:25` bytecode loads on JDK 25.0.0+. The `jdk-latest` canary runs weekly in the conformance workflow.
 - Validated opaque types with no public unvalidated constructor; errors are typed through Eru.
 - The hostile suite runs in CI on every pull request and in the tag release test job; h2spec and Autobahn run in the conformance workflow.
 - Response and decompression sizes are bounded; TLS supports a named-group allowlist and enables hybrid X25519MLKEM768 on the supported runtime.

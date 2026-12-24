@@ -1,84 +1,215 @@
 # Hostile testing guide
 
-This repo includes an opt-in suite of **hostile tests** — adversarial workloads
-that subject the server/client to attack traffic (Slowloris, OOM floods, stream
-exhaustion, fast shutdown under load, etc.) and assert survival.
+This repo includes an opt-in suite of hostile tests: adversarial workloads that
+subject the server and client to attack traffic (Slowloris, OOM floods, stream
+exhaustion, malformed frames, fast shutdown under load, and related inputs) and
+assert survival.
 
-They are gated because they are expensive (thousands of concurrent sockets,
-sustained floods, resource snapshotting) and would slow the default dev loop.
+They are gated because they are expensive (many concurrent sockets, sustained
+floods, resource snapshotting) and would slow the default development loop.
 
 ## Running
 
 ```bash
-# All hostile tests, all modules (testAll forces the run; plain test skips
-# suites whose cached results are fresh)
+# All tests, all modules. The HOSTILE value is forwarded to the forked test JVM.
 HOSTILE=true sbt testAll
 
-# Just the HTTP/2 exhaustion specs
-HOSTILE=true sbt 'coreJVM/testOnly *hostile*'
+# Hostile suites in the core, client, and server modules (the CI command)
+HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull"
 
-# Just the server-level Slowloris + shutdown specs
-HOSTILE=true sbt 'server/testOnly *hostile*'
+# One spec by fully qualified class name
+HOSTILE=true sbt 'server/Test/testOnly net.ghoula.eru.http.server.hostile.SlowlorisAttackSpec'
 ```
 
-Without `HOSTILE=true`, every hostile test is **skipped** (MUnit reports
-"Skipped" — not "Passed"). This keeps the signal honest: a greenlight on
-`sbt test` does not imply hostile-suite coverage.
+Without `HOSTILE=true`, tests that call `requireHostileMode()` are skipped
+(MUnit reports "Skipped", not "Passed"). This keeps the signal honest: a green
+run of `sbt testAll` does not imply hostile-suite coverage.
 
-The flag travels through the environment because sbt 2 starts a background
-server on its first invocation and that server does not inherit the launching
-client's `-D` system properties. `HostileTestBase` reads `HOSTILE` from the
-forked test JVM's own environment (inherited from the sbt server) and falls
-back to the `-Dhostile` system property. If the sbt server was already running
-when `HOSTILE` was set, restart it (`sbt --client shutdown`) so the flag
-reaches the forked test JVM.
+One test is an exception to that rule: the `Eru.forever` mechanism test in
+`AcceptorResilienceSpec` has no `requireHostileMode()` call and runs in normal
+`testAll`; only the spec's vanish-burst test is gated. The mechanism test
+exercises `Eru.forever` with no hostile workload and passes normally. Gating that
+test is deferred as D-11 (owner: Maintainer; trigger: next hostile test-gating
+cleanup).
+
+`HOSTILE_TESTING` is read from the forked test JVM's environment by
+`HostileTestBase`; `build.sbt` forwards `HOSTILE` through `Test / envVars` and
+forwards `-Dhostile` through `Test / javaOptions`. `HostileTestBase` also accepts
+`-Dhostile=true`. If a long-running sbt server predates a change to the build's
+environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
+
+The test tree contains 43 hostile-gated specs (7 core, 31 server, 5 client);
+`HostileTestBase` and the client raw-server helpers are support files, not
+gated specs.
 
 ```
 eru-http-core/jvm/src/test/scala/net/ghoula/eru/http/hostile/
   HostileTestBase.scala              — FunSuite subclass with requireHostileMode() gate
   ResourceSnapshot.scala             — heap/FD/thread counts with GC hint before capture
-  H2StreamExhaustionSpec.scala       — HTTP/2 stream-count enforcement
   H2ContinuationFloodSpec.scala      — CVE-2024-27316 validation
+  H2PingFloodSpec.scala              — CVE-2019-9512 validation
   H2RapidResetSpec.scala             — CVE-2023-44487 validation
+  H2SettingsFloodSpec.scala          — CVE-2019-9515 validation
+  H2StreamExhaustionSpec.scala       — HTTP/2 stream-count and per-stream memory bounds
+
+eru-http-core/jvm/src/test/scala/net/ghoula/eru/http/h2/
+  H2ClientHostileSpec.scala          — hostile-gated; malformed server frames against the client
+  H2ParserHardeningSpec.scala        — hostile-gated; malformed HPACK and frame headers
+  RawH2Server.scala                  — raw TLS HTTP/2 server helper for the two specs above
 
 eru-http-server/src/test/scala/net/ghoula/eru/http/server/hostile/
-  SlowlorisAttackSpec.scala              — Slowloris stall + byte-drip attack
-  ConcurrentShutdownSpec.scala           — server shutdown resource cleanup
-  ContentLengthAttackSpec.scala          — concurrent Content-Length OOM
-  KeepAlivePipelineSpec.scala            — HTTP/1.1 pipelining via reset()
+  AcceptorResilienceSpec.scala           — acceptor survival (one mechanism test is ungated)
+  BodyReadTimeoutSpec.scala              — per-read body deadline
+  ChunkedTrailerSpec.scala               — chunked trailer section and pipeline alignment
+  ClientAddressSpec.scala                — resolved client address from peer, XFF, PROXY v2
+  ConcurrentShutdownSpec.scala           — shutdown resource cleanup
   ConnectionFloodSpec.scala              — maxConnections actual bound
-  IpConnectionLimitSpec.scala            — per-IP concurrent cap
-  RateLimitSpec.scala                    — per-IP request rate
+  ContentLengthAttackSpec.scala          — concurrent Content-Length OOM and chunked-over-limit
+  H2BodyCapSpec.scala                    — HTTP/2 maxRequestSize enforcement
+  H2ConcurrentStreamStressSpec.scala     — interleaved streams, flow control, GOAWAY
+  H2GoAwayCloseSpec.scala                — peer GOAWAY close path
+  H2RateLimitSpec.scala                  — HTTP/2 per-IP request-rate governance
+  H2StreamingResponseSpec.scala          — HTTP/2 Body.Stream fails closed
+  IpConnectionLimitSpec.scala            — per-IP concurrent connection cap
+  KeepAliveHeaderTimeoutSpec.scala       — keep-alive header deadline and 408
+  KeepAlivePipelineSpec.scala            — HTTP/1.1 pipelining via reset()
+  ParseErrorResponseSpec.scala           — parse errors answer 400/408 before close
+  PendingHandlerRegistrySpec.scala       — WebSocket pending-handler registry cleanup
+  ProxyOverTlsH2Spec.scala               — PROXY v2 over TLS with ALPN h2
+  ProxyOverTlsSpec.scala                 — PROXY v2 over TLS
   ProxyProtocolIntegrationSpec.scala     — PROXY v2 end-to-end
-  XForwardedForSpec.scala                — XFF + trusted proxies
+  ProxyProtocolStallSpec.scala           — stalled PROXY preamble does not park the acceptor
+  RateLimitSpec.scala                    — per-IP request rate
+  RequestSmugglingSpec.scala             — framing and smuggling rejections
+  RequestValidateSpec.scala              — wire Request.validate rules
+  SlowlorisAttackSpec.scala              — Slowloris stall and byte-drip attacks
+  StrictPathSpec.scala                   — strict path control-character validation
+  TlsHandshakeTimeoutSpec.scala          — TLS handshake deadline
+  WebSocketCloseTimeoutSpec.scala        — WebSocket closeTimeout enforcement
+  WebSocketOriginSpec.scala              — WebSocket Origin allowlist
+  WebSocketPongTimeoutSpec.scala         — ping/pong watchdog and write lock
+  XForwardedForSpec.scala                — XFF trusted-proxy resolution for rate limits
 
 eru-http-client/src/test/scala/net/ghoula/eru/http/client/hostile/
-  TlsProtocolDowngradeSpec.scala     — TLS protocol + cipher handshake rejection
+  RawHttp1Server.scala               — raw HTTP/1.1 server helper for client tests
+  RawWebSocketServer.scala           — raw WebSocket server helper for client tests
+  CookieJarHostileSpec.scala         — cookie storage bounds and domain/suffix rejection
+  H2ResponseValidationSpec.scala     — HTTP/2 response pseudo-header and header validation
+  Http1ClientHostileSpec.scala       — malformed HTTP/1.1 responses against the client parser
+  TlsProtocolDowngradeSpec.scala     — TLS protocol and cipher downgrade rejection
+  WebSocketClientHostileSpec.scala   — malformed WebSocket frames against the client
 ```
 
 Server-level specs import `HostileTestBase` and `ResourceSnapshot` from the
 core test tree. This is enabled by `dependsOn(coreJVM % "compile->compile;test->test")`
-in `build.sbt`.
+in `build.sbt`. The two core `h2` specs live outside the `hostile` package but
+extend `HostileTestBase` and call `requireHostileMode()` in every test.
 
-## Current coverage
+## Hostile coverage
 
-| Spec                      | Notes |
-|---------------------------|-------|
-| ContentLengthAttack       | Pins the `maxRequestSize` bound; chunked-over-limit bodies fail the body stream and answer 400 instead of silently truncating. |
-| SlowlorisAttack           | Both stalled and byte-drip variants covered. |
-| ConnectionFlood           | The `maxConnections` bound: handler-active count, recovery, FD bound under sustained load. |
-| H2ContinuationFlood       | CVE-2024-27316: flood bounded, GOAWAY sent, valid multi-CONTINUATION still works. |
-| H2StreamExhaustion        | HTTP/2 stream-count enforcement (two scenarios). |
-| TlsProtocolDowngrade      | Real TLS handshakes: TLS 1.3-only rejects 1.1/1.2 clients; weak CBC ciphers rejected by the allowlist. |
-| KeepAlivePipeline         | 10- and 100-request pipelines, plus the partial-request-survives-reset() edge case. |
-| ConcurrentShutdown        | Shutdown resource cleanup under load (three scenarios). |
-| IpConnectionLimit         | Per-IP concurrent cap: isolation across source IPs, decrement on release. |
-| RateLimit                 | Per-IP burst budget and 429 shape; keep-alive preserved across 429; slow drip succeeds. |
-| ProxyProtocolIntegration  | PROXY v2 Required/Optional/Off modes against a real server; preamble feeds per-IP governance. |
-| XForwardedFor             | Trusted isolation, untrusted ignored, malformed fallback, all-trusted fallback, mixed chains. |
-| H2RapidReset              | CVE-2023-44487: 100 resets/10s budget; reset streams removed from the connection map. |
+Every spec below is hostile-gated: its tests call `requireHostileMode()` and are
+skipped unless `HOSTILE=true` or `-Dhostile=true`. `AcceptorResilienceSpec` has
+one ungated mechanism test as noted under "Running".
+
+### Core hostile specs
+
+| Spec | Notes |
+|------|-------|
+| H2ContinuationFloodSpec | CONTINUATION flood capped at `maxHeaderListSize` with GOAWAY(COMPRESSION_ERROR); wrong-stream CONTINUATION rejected with ProtocolError; valid multi-CONTINUATION under the limit succeeds. |
+| H2PingFloodSpec | PING flood capped with GOAWAY(ENHANCE_YOUR_CALM); one legitimate keepalive PING is ACKed without GOAWAY. |
+| H2RapidResetSpec | Rapid-reset budget capped with GOAWAY(ENHANCE_YOUR_CALM); one legitimate reset is accepted without GOAWAY. |
+| H2SettingsFloodSpec | SETTINGS flood capped with GOAWAY(ENHANCE_YOUR_CALM); one legitimate SETTINGS update is accepted without GOAWAY. |
+| H2StreamExhaustionSpec | Streams beyond `maxConcurrentStreams` get RST_STREAM(REFUSED_STREAM); per-stream memory overhead is bounded under attack. |
+| H2ClientHostileSpec | Raw TLS servers drive malformed server behavior at the client: DATA after END_STREAM, HEADERS on a closed stream, RST_STREAM mid-body, split/interleaved CONTINUATION, SETTINGS and PING floods, frame and header-list limits, GOAWAY mid-body and new streams, response trailers, illegal server SETTINGS, WINDOW_UPDATE edges, DATA padding misuse, and unknown frame types. |
+| H2ParserHardeningSpec | Malformed HPACK (invalid Huffman padding, EOS symbol, table-size updates, index 0, overflowing prefix) and framing errors (stream 0 frames, reserved bit, unsolicited SETTINGS ACK, ACK storm bound). |
+
+### Server hostile specs
+
+| Spec | Notes |
+|------|-------|
+| AcceptorResilienceSpec | `Eru.forever` stops on iteration failure (ungated mechanism test); acceptor survives a burst of peers that vanish before socket setup (gated survival pin). |
+| BodyReadTimeoutSpec | Chunked body stalled mid-body is cut by `bodyReadTimeout`; a body trickling faster than the timeout is served normally. |
+| ChunkedTrailerSpec | Trailer field consumed with pipelined request aligned; multiple trailers; no trailers; forbidden trailer and malformed chunk size reach the client as 400. |
+| ClientAddressSpec | `Request.clientAddress` for direct peer, trusted XFF leftmost untrusted, all-trusted fallback, untrusted XFF ignored, and PROXY v2 preamble source. |
+| ConcurrentShutdownSpec | Shutdown after idle releases resources; shutdown closes idle keep-alive connections; repeated start/shutdown cycles do not leak. |
+| ConnectionFloodSpec | Excess connections blocked until slots free; recovery after flood releases; FD count bounded under sustained load. |
+| ContentLengthAttackSpec | 200 concurrent Content-Length attackers do not exhaust heap; connection closes after 413; chunked-over-limit answers 400 instead of silently truncating. |
+| H2BodyCapSpec | Body exactly at `maxRequestSize` reaches the handler with 200; DATA above the cap gets RST_STREAM(ENHANCE_YOUR_CALM); cross-frame accumulation crossing the cap is rejected without window credit; declared Content-Length above the cap is rejected before DATA buffering. |
+| H2ConcurrentStreamStressSpec | 16 interleaved peer streams keep state and flow control consistent; HEADERS with CONTINUATION completes while a reset stream stays Closed; WINDOW_UPDATE changes windows; connection window overflow sends GOAWAY(FLOW_CONTROL_ERROR); stream window overflow sends RST_STREAM(FLOW_CONTROL_ERROR) and keeps the connection. |
+| H2GoAwayCloseSpec | Unknown and known peer GOAWAY codes close cleanly and the server answers NoError; peer GOAWAY during the request body closes cleanly; SETTINGS initial-window overflow sends GOAWAY(FLOW_CONTROL_ERROR). |
+| H2RateLimitSpec | Within burst returns 200, over-burst returns 429 with headers and no handler call; trusted-proxy XFF subject isolation with connection reuse after 429; below-limit control returns 200 with the handler body. |
+| H2StreamingResponseSpec | `Response.sse` and direct `Body.Stream` over HTTP/2 fail closed with 500 and no stream DATA; fixed `Body.Text` and `Body.Binary` return 200 with their body. |
+| IpConnectionLimitSpec | Excess connections from one IP are dropped via TCP close; other IPs unaffected; releasing connections lets new ones through. |
+| KeepAliveHeaderTimeoutSpec | Keep-alive header drip beyond `readHeaderTimeout` is cut with 408; silent keep-alive connection is reaped by `idleTimeout`; header-phase stall answers 408 before close on plain and TLS connections. |
+| KeepAlivePipelineSpec | 10 pipelined requests and 100 requests in chunked writes with jitter all deliver in order; partial next-request bytes survive `reset()` and complete on the next read. |
+| ParseErrorResponseSpec | Invalid method, malformed request line, invalid URI, and invalid header name answer 400; header read timeout answers 408 then closes; a later connection still serves valid requests. |
+| PendingHandlerRegistrySpec | Completed WebSocket upgrade claims its entry; mid-handshake aborts do not strand entries; a discarded marked 101 is reclaimed. |
+| ProxyOverTlsH2Spec | Required mode PROXY preamble over TLS with ALPN h2 serves an HTTP/2 request; Optional mode plain TLS h2 without a preamble is served through seed replay. |
+| ProxyOverTlsSpec | Required mode PROXY preamble over TLS is accepted and served; plain TLS without preamble is rejected; Optional mode replays the peeked ClientHello bytes and serves the plain TLS client. |
+| ProxyProtocolIntegrationSpec | Valid preamble accepted and its client IP used for per-IP governance; missing preamble rejected; Optional fallback to TCP peer; Off mode treats preamble bytes as bad HTTP; payload over 1 KB and truncated payload rejected; TLV junk ignored. |
+| ProxyProtocolStallSpec | A peer stalling mid-preamble does not starve well-behaved clients. |
+| RateLimitSpec | First burst succeeds; excess returns 429 with Retry-After and X-RateLimit headers; 429 keeps the connection alive; a drip at half the sustained rate succeeds. |
+| RequestSmugglingSpec | Rejects CL+TE co-presence, duplicate and comma-joined Content-Length, duplicate Host and Transfer-Encoding, QUERY framing conflicts, CRs, bare-LF lines, signed or spaced Content-Length, non-hex chunk sizes, mixed-case duplicate TE, whitespace before colon, and folded Content-Length; accepts OWS-padded Content-Length and chunk extensions; keep-alive alignment rejects the CL+TE prefix without serving the smuggled GET. |
+| RequestValidateSpec | HTTP/1.1 without Host returns 400; GET and DELETE with a body return 400; valid GET and POST still work; QUERY without Content-Type returns 400 and valid QUERY works; absolute-form conflicting Host serves the target authority and absolute-form without Host returns 400. |
+| SlowlorisAttackSpec | 1000 stalled half-requests are closed within `readHeaderTimeout`; legitimate clients stay responsive; byte-drip with gaps beyond the timeout is killed; resources are released after the attack. |
+| StrictPathSpec | NUL and bare CR in path return 400; literal `..` and `%00` are accepted byte-faithfully; default config is strict; explicit opt-out accepts NUL; normal path returns 200 under strict mode. |
+| TlsHandshakeTimeoutSpec | Stalled partial ClientHello is disconnected within `tlsHandshakeTimeout`; a legitimate client succeeds while another stalls; post-handshake reads are not bound by the handshake timeout. |
+| WebSocketCloseTimeoutSpec | Client ignoring the server Close is force-closed within `closeTimeout`; client echoing Close closes cleanly without premature force-close. |
+| WebSocketOriginSpec | Allowlisted Origin gets 101; mismatched Origin gets 403; missing Origin gets 403 when an allowlist is configured; default `None` accepts any or missing Origin; multi-entry allowlist matches any entry. |
+| WebSocketPongTimeoutSpec | Silent client receives a server Ping within `pingInterval`; Pong reply keeps the connection open; missing Pong triggers Close and TCP close; `pingInterval=None` sends no frame; write lock serializes handler `sendText` with the watchdog Ping. |
+| XForwardedForSpec | Trusted TCP peer uses the leftmost untrusted XFF entry as rate-limit subject; untrusted peer ignores XFF; malformed XFF falls back to TCP peer; all-trusted chain falls back to TCP peer; mixed chain uses the leftmost untrusted IP. |
+
+### Client hostile specs
+
+| Spec | Notes |
+|------|-------|
+| CookieJarHostileSpec | Jar keeps at most 180 cookies per domain with oldest eviction; cookies for an unrelated domain, a public suffix, or a common two-level public suffix are not stored. |
+| H2ResponseValidationSpec | Rejects duplicate or missing `:status`, unknown pseudo-header, pseudo-header after a regular header, and uppercase header name. |
+| Http1ClientHostileSpec | Malformed HTTP/1.1 responses: absurd or missing chunked termination, oversized trailers, truncated Content-Length, bytes after body, 1xx skipping and flood bound, bodyless HEAD/204/304 reuse, duplicate Content-Length, obs-fold, invalid header names, status-line limits and numeric validation, chunk extensions, forbidden trailers, `Connection: close` with short body, redirect scheme/host and Location validation, CL+TE conflict, and non-chunked transfer coding. |
+| TlsProtocolDowngradeSpec | Real TLS handshakes: TLS 1.3-only server rejects TLS 1.1; weak CBC cipher rejected by the allowlist. |
+| WebSocketClientHostileSpec | Fragmented message over `maxMessageSize` fails before the fragment is read; second non-final data frame mid-fragmentation is a protocol error; inbound frame over `maxFrameSize` is bounded by `maxMessageSize`; interleaved control frame resumes assembly; invalid close code, non-UTF-8 close reason, and masked server frame are rejected. |
+
+## Related contract and security specs
+
+These specs exercise streaming, protocol, and security contracts related to the
+hostile work. The Gate column states whether normal `sbt testAll` runs them or
+whether they require `HOSTILE=true`. The three hostile-gated specs in this table
+also appear in the hostile coverage tables above.
+
+| Spec | Module / package | Gate | Notes |
+|------|------------------|------|-------|
+| H2BodyCapSpec | server `server.hostile` | Hostile-gated | HTTP/2 `maxRequestSize` cap, RST_STREAM, no window credit, declared Content-Length rejection, exact-cap acceptance. |
+| H2StreamingResponseSpec | server `server.hostile` | Hostile-gated | HTTP/2 `Response.sse` and direct `Body.Stream` fail closed with 500; fixed bodies return 200. |
+| H2RateLimitSpec | server `server.hostile` | Hostile-gated | HTTP/2 429 shape, XFF subject isolation, connection reuse after 429. |
+| H2ResponseHeadersSpec | server `server` | Always-run | Connection-specific HTTP/2 response fields filtered before HPACK; `te` rule; SSE fails closed with 500; HTTP/1.1 headers unchanged. |
+| BodyStreamContractSpec | server `server` | Always-run | Server chunked request body streams: clean consumption keeps keep-alive; untouched, partial, and failed streams force `Connection: close`; handler status and body preserved. |
+| ChunkStreamContractSpec | core `net.ghoula.eru.http` | Always-run | Typed `ChunkStream.pull` errors, sticky terminal failures, clean end, cumulative cap, framing failures, and `Body.Stream` propagation. |
+| ResponseReaderSpec | core `net.ghoula.eru.http` | Always-run | Public bounded response reader: seed bytes, bodyless HEAD/204/304, Content-Length and chunked caps, read timeouts, `reset()`. |
+| CompressionStreamSpec | core `net.ghoula.eru.http` | Always-run | Incremental `compressChunks`/`decompressChunks`: split input, incremental output, exact caps, bombs, concatenated gzip, trailing/corrupt/truncated input, identity, close semantics. |
+| ServerSentEventStreamSpec | core shared `net.ghoula.eru.http` | Always-run | Incremental `parseChunks`: split frames and UTF-8, charsets, line endings, failure mapping, early stop, agreement with `parse`/`parseStream`. |
+| HttpClientStreamingSpec | client `net.ghoula.eru.http.client` | Always-run | Scoped streaming responses: headers-first chunked delivery, redirects including 303 POST, interceptors, caps and decompression, timeouts, cleanup, HTTP/2 ALPN rejection. |
+| SSLSocketChannelReadSpec | core `net.ghoula.eru.http` | Always-run | Coalesced final data and close-notify, separated records, clean close-notify EOF, partial-record EOF. |
+| H2ServerConnectionSpec | core `h2` | Always-run | Preface, frame bounds, header-list cap, response header filtering, GOAWAY, SETTINGS overflow. |
+| H2IntegrationSpec | client `client` | Always-run | HTTP/2 GET/POST, empty bodies, multiple requests, compressed response, response cap. |
+| H2ValidationSpec | examples `net.ghoula.eru.http` | Always-run | HTTP/2 wire validation: QUERY Content-Type, GET body, `:path` control characters, `:scheme`. |
+| HttpClientRedirectSpec | client `client` | Always-run | 303 method becomes bodyless GET with content headers removed; GET/HEAD retention; cross-origin credentials and content headers; 307/308 replay. |
+| HttpClientSpec | client `client` | Always-run | QUERY redirects, credential stripping on cross-origin redirects, Host generation, cookie jar, decompression. |
+| TlsHardeningSpec | core `net.ghoula.eru.http` | Always-run | Protocol and cipher parameters, AEAD allowlist, DRBG SecureRandom, unknown cipher rejection. |
+| PostQuantumKeyExchangeSpec | core `net.ghoula.eru.http` | Always-run | X25519MLKEM768 default offer, pinned handshake, classical fallback, unknown named-group rejection. |
+| CoreTypesSpec | core shared `net.ghoula.eru.http` | Always-run | Method, status, header, URI, request/response validation, QUERY semantics. |
+| HttpParserSpec | core `net.ghoula.eru.http` | Always-run | Request/response framing, Content-Length bounds, absolute-form Host, header syntax rejections, chunk sizes. |
+| MiddlewareSpec | server `server` | Always-run | CORS CR/LF rejection, auth, error mapping, compression, body limits. |
+| PerIpGovernorSpec | server `server` | Always-run | Connection cap, accept-rate and request-rate buckets, fail-closed tracked-IP cap, concurrency. |
+| ProxyProtocolSpec | server `server` | Always-run | PROXY v2 frame parsing, invalid/oversize/truncated rejection, signature bytes, already-peeked bytes. |
+| WebSocketHandshakeSpec | core `websocket` | Always-run | Upgrade validation (Host, GET, version, key), accept computation, subprotocols. |
+| WebSocketFrameParserSpec | core `websocket` | Always-run | Mask, RSV, opcode, control-frame, payload-size, UTF-8, fragmentation and large-message parsing rules. |
+| CompressionSpec | core `net.ghoula.eru.http` | Always-run | Whole-buffer and materializing stream compression/decompression, decompression bomb limits, limit boundaries. |
+| ResponseSizeLimitSpec | client `client` | Always-run | `maxResponseBytes` and `maxDecompressedBytes` for raw, decompressed, streamed, and interceptor bodies (interceptor case uses `Body.Text`; stream case is deferred to C-12). |
+| ConnectionPoolSpec | client `client` | Always-run | Pool keying, release/reuse, removal closes connection, per-connection buffer and reader reuse, shutdown behavior. |
+| HttpClientPoolingSpec | client `client` | Always-run | Connection reuse, per-host and global connection limits, concurrent and mixed-host load, shutdown cleanup. |
+| RefContentionStressSpec | client `client` | Always-run | Ref acquire/release contention stress under concurrent load. |
 
 ## Writing new hostile tests
 
@@ -98,32 +229,38 @@ in `build.sbt`.
 2. Always call `requireHostileMode()` before any setup. Otherwise the test runs
    under default `sbt test` and slows the dev loop.
 
-3. Prefer **exact** assertions (specific stream IDs, specific byte counts) over
+3. Prefer exact assertions (specific stream IDs, specific byte counts) over
    "more than X%" thresholds. A hostile test that tolerates 10% attack success
    is not a hostile test.
 
 4. When measuring resources with `ResourceSnapshot`:
-   - Capture `baseline` after a warmup round so JIT / class-init noise is out.
-   - Sleep briefly after the attack completes so VTs unwind before the `after`
-     snapshot.
+   - Capture `baseline` after a warmup round so JIT and class-init noise is out.
+   - Sleep briefly after the attack completes so virtual threads unwind before
+     the `after` snapshot.
    - Bound heap assertions in MB, not bytes. Expected tolerance is `<50MB`
      over an attack, not `<1024`.
 
-5. Tests that want to observe network behavior at the byte level should build
-   raw `java.net.Socket` connections in dedicated threads (`new Thread(...)`).
-   Don't use `SimpleHttpClient` for attack traffic — it abstracts away the
-   misbehavior we want to simulate.
+5. Tests that observe network behavior at the byte level build raw
+   `java.net.Socket` connections in dedicated threads. Do not use
+   `SimpleHttpClient` for attack traffic; it abstracts away the misbehavior the
+   test exercises.
 
 ## CI integration
 
-The hostile suite runs in CI:
+The hostile suite runs in CI and in the release test job:
 
-- `.github/workflows/ci.yml` runs the `hostile` job on every pull request and
-  on `workflow_dispatch` (`HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull"`).
-- `.github/workflows/conformance.yml` runs it on the weekly schedule
-  (`HOSTILE=true sbt testAll`).
-- `.github/workflows/release.yml` runs it in the tag release test job.
+- `.github/workflows/ci.yml` `build` job runs on push to `main`, pull requests,
+  and `workflow_dispatch`: `sbt check`, `sbt testAll`, `sbt docs`, and the drift
+  check `git diff --exit-code -- SECURITY.md CHANGELOG.md MANIFESTO.md HOSTILE_TESTING.md`.
+- `.github/workflows/ci.yml` `hostile` job runs on pull requests and
+  `workflow_dispatch` (not on push to `main`):
+  `HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull;server/Test/testFull"`.
+- `.github/workflows/conformance.yml` `hostile` job runs on the weekly schedule
+  (Mondays 04:00 UTC) and `workflow_dispatch`: `HOSTILE=true sbt testAll`.
+- `.github/workflows/release.yml` `test` job runs on tag pushes and
+  `workflow_dispatch` in two commands:
+  `HOSTILE=true sbt "coreJVM/Test/testFull;client/Test/testFull"` and
+  `HOSTILE=true sbt "server/Test/testFull"`.
 
 Local runs use `HOSTILE=true sbt testAll`; without `HOSTILE=true` the gated
-tests are skipped.
-
+tests are skipped except the ungated `AcceptorResilienceSpec` mechanism test.

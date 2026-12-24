@@ -6,9 +6,12 @@ surface. Each defense is listed with:
 - **Status** — enforced by default, opt-in, or documented gap.
 - **Config knob** (if any) — the `HttpServerConfig` /
   `WebSocketServerConfig` / `TlsConfig` field that controls it.
-- **Defended by** — the hostile spec that exercises the mitigation
-  against unpatched-adjacent traffic. These live under `**/hostile/`
-  and only run with `HOSTILE=true sbt testAll`.
+- **Defended by** — the test or spec that exercises the mitigation,
+  whether always-run or hostile-gated. Hostile-gated specs use
+  `HostileTestBase` and require `HOSTILE=true`; most live under
+  `**/hostile/`, and two (`H2ClientHostileSpec`, `H2ParserHardeningSpec`)
+  live under `eru-http-core/.../h2/`. See `HOSTILE_TESTING.md` for the full
+  inventory and gate status.
 - **RFC / CVE** — the standards citation or CVE class the defense
   addresses.
 
@@ -20,7 +23,7 @@ surface. Each defense is listed with:
 |---|---|---|---|---|
 | TLS 1.2 + 1.3 only; TLS ≤ 1.1 rejected at the engine | Enforced | `TlsConfig.protocols` | `TlsProtocolDowngradeSpec`, `TlsHardeningSpec` | RFC 8446 |
 | AEAD-only cipher allowlist (no CBC / RC4 / 3DES / NULL / EXPORT) | Enforced | `TlsConfig.cipherSuites` | `TlsProtocolDowngradeSpec` | — |
-| Hostname verification on client | Enforced | `TlsConfig.verifyHostname` (default `true`) | Client TLS path | RFC 9110 §4.3.4 |
+| Hostname verification on client | Enforced | `TlsConfig.verifyHostname` (default `true`) | Client TLS path (`SSLSocketChannel.scala`); no hostname-mismatch test yet (deferred, D-15) | RFC 9110 §4.3.4 |
 | SNI + ALPN (`h2`, `http/1.1`) | Enforced | (automatic) | `H2IntegrationSpec` | RFC 7301, 6066 |
 | TLS handshake timeout | Enforced (default 10s) | `HttpServerConfig.tlsHandshakeTimeout` | `TlsHandshakeTimeoutSpec` | — (Slowloris-over-TLS) |
 | TLS 1.3 hybrid key exchange (X25519MLKEM768) | Enforced by runtime default (JDK 25.0.5+) | `TlsConfig.namedGroups`, honored by `HttpServerConfig`, `HttpClientConfig`, and `WebSocketClientConfig` (JVM property `jdk.tls.namedGroups` remains a fallback) | `PostQuantumKeyExchangeSpec` | JDK-8314323 / JEP 527 |
@@ -78,7 +81,7 @@ What the default does not cover:
 | Forbidden trailer headers (CL, TE, Host, etc.) → parser rejects | Enforced — the rejection surfaces as a 400 (body-stream failure semantics); pipeline stays aligned | (always) | `ChunkedTrailerSpec` | RFC 9112 §7.1.3 |
 | Unconsumed or failed chunked request body stream → response `Connection: close` | Enforced — untouched, partially consumed, or failed request streams close the connection and end keep-alive | (always) | `BodyStreamContractSpec` | RFC 9112 §7.1 |
 | Parse errors return `400` + `Connection: close` (not silent TCP close) | Enforced | (always) | `ParseErrorResponseSpec` | — |
-| Max header-block size 64 KiB; max line 8 KiB | Enforced | `HttpParser` constants | `HttpParserSpec` | — |
+| Max header-block size 64 KiB; max line 8 KiB | Enforced | `HttpParser.MAX_HEADERS_SIZE` (64 KiB); `BufferedSocketReader` `maxLineLength` default (8192 bytes) | `HttpParserSpec` covers parser behavior; neither cap has a dedicated boundary test (deferred, D-16) | — |
 | CRLF injection blocked on inbound header-value parse | Enforced | (always) | `CoreTypesSpec` | RFC 9110 §5.5 |
 | CRLF injection blocked on outbound via `Headers.add` / `.parse` | Enforced | (always) | `CoreTypesSpec` | RFC 9110 §5.5 |
 | `Headers.unsafeApply` / `unsafeAdd` inaccessible from user code | Enforced (`private[http]`) | — | Compile-time | — |
@@ -125,6 +128,8 @@ does not decode.
 | Server rejects client PUSH_PROMISE | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.4 |
 | Client advertises ENABLE_PUSH=0; PUSH_PROMISE and peer-initiated HEADERS are connection errors | Enforced | (automatic) | `H2PhantomDataSpec` | RFC 9113 §§6.6, 8.4 |
 | Content-Length vs DATA mismatch → RST_STREAM | Enforced | (automatic) | `H2ServerConnectionSpec` | RFC 9113 §8.1.1 |
+| Request body cap enforced on DATA accumulation and declared Content-Length | Enforced — declared Content-Length above cap rejected before DATA buffering; a DATA frame crossing the cap gets RST_STREAM(ENHANCE_YOUR_CALM) without replenishing the receive window | `HttpServerConfig.maxRequestSize` (default 10 MB) | `H2BodyCapSpec` | Memory-exhaustion class |
+| Per-IP request-rate bucket → 429 | Enforced when per-IP governance is enabled | `requestsPerSecondPerIp`, `burstSizePerIp` (default 10/20) | `H2RateLimitSpec` | — |
 
 ---
 
@@ -139,7 +144,7 @@ cannot know whether it sits directly on untrusted traffic; an edge-exposed deplo
 |---|---|---|---|
 | Per-IP concurrent connection cap | Enforced | `maxConnectionsPerIp` (default 10) | `IpConnectionLimitSpec` |
 | Per-IP accept-rate bucket | Enforced | `acceptRatePerIp`, `acceptBurstPerIp` (default 20/20) | `IpConnectionLimitSpec` |
-| Per-IP request-rate bucket → 429 | Enforced | `requestsPerSecondPerIp`, `burstSizePerIp` (default 10/20) | `RateLimitSpec` |
+| Per-IP request-rate bucket → 429 | Enforced on HTTP/1.1 and HTTP/2 | `requestsPerSecondPerIp`, `burstSizePerIp` (default 10/20) | `RateLimitSpec`, `H2RateLimitSpec` |
 | Tracking-map hard cap, fail-closed | Enforced | `trackedIpCap` (default 100,000) | `PerIpGovernorSpec` |
 | PROXY v2 preamble (Off / Optional / Required) | Configurable | `proxyProtocolMode` (default `Off`) | `ProxyProtocolSpec`, `ProxyProtocolIntegrationSpec` |
 | `X-Forwarded-For` with trusted-proxies allowlist | Configurable | `trustedProxies: List[Cidr]` (default empty) | `XForwardedForSpec` |
@@ -187,12 +192,12 @@ PROXY-protocol + XFF resolution rules:
 
 | Defense | Status | Config | Defended by |
 |---|---|---|---|
-| Bounded direct-buffer pool (cap: `maxConnections` × 4 KB) | Enforced | `HttpClientConfig.maxConnections` | `ConnectionPool` |
-| Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `RefContentionStressSpec` |
-| TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | `TlsProtocolDowngradeSpec` |
+| Bounded direct-buffer pool (cap: `maxConnections` × 4 KB) | Enforced | `HttpClientConfig.maxConnections` | `ConnectionPoolSpec` (buffer reuse); `ConnectionPool` sizes the pool from `maxConnections` |
+| Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `HttpClientPoolingSpec` (per-host and global limits), `RefContentionStressSpec` (contention stress) |
+| TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | Client TLS path (`SSLSocketChannel.scala`); no hostname-mismatch test yet (deferred, D-15) |
 | Bounded response bodies, raw and decompressed (64 MiB each by default) | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes` | `CompressionSpec`, `ResponseSizeLimitSpec` |
-| Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec` redirect tests |
-| Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec` redirect tests |
+| Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
+| Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 
 The redirect policy follows RFC 9110 Section 11.5: a protection space cannot
 extend outside the scope of its server, so credentials are dropped when a
@@ -216,11 +221,11 @@ memory-safe runtime with explicit bounds (no C-style buffers).
 | Advisory class | Verdict | Notes |
 |---|---|---|
 | CVE-2026-42055 — nginx upstream HTTP/2 proxying heap overflow | Mitigated | Heap overflow in nginx's upstream HTTP/2 proxying path (`proxy_http_version 2` with `proxy_set_body`). eru-http has no upstream proxy module; the PROXY v2 parser bounds the declared payload at 1 KB and reads exactly (`ProxyProtocolIntegrationSpec`). |
-| CVE-2026-42926 — HTTP/2 request injection | Mitigated | H2 header values go through `HeaderValue.parse` (CR/LF rejected); `:scheme` restricted to http/https; control characters in `:path`/`:authority` rejected by `Uri.parse` (RFC 3986 §2). Pinned by `H2ValidationSpec`. |
+| CVE-2026-42926 — HTTP/2 request injection | Mitigated | Regular H2 headers are added through `Headers.add`, which routes values through `HeaderValue.parse` (CR/LF rejected); `:scheme` is restricted to http/https; control characters in `:path`/`:authority` are rejected by the HTTP/2 conversion check before URI construction (`NativeHttpServer.convertH2RequestToRequest`, RFC 9113 §8.3.1). `:path` rejection is pinned by `H2ValidationSpec`. |
 | CVE-2026-28753 — auth header injection | Mitigated | All auth/CORS middleware writes headers through validated setters; CR/LF-bearing CORS origins fail response construction (`MiddlewareSpec`). |
 | CVE-2026-83376 — JSSE | Fixed by the runtime floor 25.0.5.1 | October 2026 Oracle CPU, CVSS 3.7. Every pinned job sets `java-version: '25.0.5'`; `setup-java` resolves the 25.0.5.1+2 build. |
 | CVE-2026-83374 — `java.security` | Fixed by the runtime floor 25.0.5.1 | October 2026 Oracle CPU, CVSS 5.9. Every pinned job sets `java-version: '25.0.5'`; `setup-java` resolves the 25.0.5.1+2 build. |
-| CVE-2026-114938 — Java4Shell | Fixed by the runtime floor 25.0.5.1 | Affects JDK 25 up to 25.0.5.0.3; fixed in 25.0.5.1. The consumer floor is 25.0.5.1 and `ghoulaCheckVersions` rejects an older runtime. |
+| CVE-2026-114938 — Java4Shell | Fixed by the runtime floor 25.0.5.1 | Affects JDK 25 up to 25.0.5.0.3; fixed in 25.0.5.1. The security floor is 25.0.5.1; `ghoulaCheckVersions` (run by `sbt check` and the release publish job, not by the published artifact) rejects an older build JVM. |
 | CVE-2025-23419 — TLS session reuse | Not applicable | One SSLContext per listener (single identity, no second vhost to confuse); the client keys pooled TLS sessions by host:port and JSSE only resumes sessions for the same peer. `verifyHostname=false` is opt-in, testing-only. |
 | CVE-2026-42530 / HTTP/3 CVEs | Not applicable | No HTTP/3 implementation as of 1.0.0; a QUIC transport is planned for after the first stable release (see MANIFESTO.md). |
 | CVE-2026-60005, CVE-2026-56434, CVE-2026-9256, CVE-2026-42945, mp4/charset/resolver classes | Not applicable | No such modules; JVM memory safety. |
@@ -235,9 +240,9 @@ memory-safe runtime with explicit bounds (no C-style buffers).
   streaming responses are unchanged.
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
-- A trusted response interceptor can install a `Body.Stream`; it is bounded by
-  `maxResponseBytes` when collected, but the decompression output cap is not re-applied to an
-  installed stream.
+- A trusted response interceptor can install a `Body.Stream`; `execute` does not apply
+  `maxResponseBytes` to a stream collected through the decoder (C-12), and the decompression output
+  cap is not re-applied to an installed stream.
 - The cookie jar rejects a `Domain` attribute that does not match the request host, single-label
   suffixes, and a short deny-list of common two-level suffixes. It does not bundle the full Public
   Suffix List, so an unlisted multi-label suffix can still be set.
@@ -275,12 +280,13 @@ The watch list, each entry naming the action it forces:
 
 Pinned jobs use an exact three-part version and advance only after the weekly `jdk-latest` canary
 is green on that version. Advisories naming SunJSSE or `java.security` skip the soak once the
-canary is green. The consumer runtime floor is 25.0.5.1 for CVE-2026-114938, and
-`ghoulaCheckVersions` rejects an older runtime. The CI, conformance, and release jobs pin
-`java-version: '25.0.5'`, and the `jdk-latest` canary sets `java-version: '25'`; `setup-java`
-resolves the 25.0.5.1+2 build from the pinned input. The `-release:25` bytecode target is
-separate from this floor: it fixes the class file version to Java 25 and does not set the minimum
-patch release.
+canary is green. The security floor is 25.0.5.1 for CVE-2026-114938. The build gate
+`ghoulaCheckVersions` (the `sbt-ghoula` plugin task with `ghoulaJdkFloor = 25.0.5.1`) runs in
+`sbt check` and the release publish job, and rejects an older build JVM; the published artifact has
+no runtime version check, and its `-release:25` bytecode target fixes the class file version to
+Java 25 (so it loads on JDK 25.0.0+) without setting the minimum patch release. The CI,
+conformance, and release jobs pin `java-version: '25.0.5'`, and the `jdk-latest` canary sets
+`java-version: '25'`; `setup-java` resolves the 25.0.5.1+2 build from the pinned input.
 
 ---
 
@@ -321,7 +327,7 @@ the remaining deliberate design decisions.
 HOSTILE=true sbt testAll
 ```
 
-Gated behind `HOSTILE=true` so it doesn't slow the default dev loop. `testAll` forces the run; a plain `test` skips suites whose cached results are fresh.
+Gated behind `HOSTILE=true` so it doesn't slow the default dev loop. `testAll` forces the run; a plain `test` skips suites whose cached results are fresh. One `AcceptorResilienceSpec` mechanism test is ungated and runs in normal `testAll` (D-11); see `HOSTILE_TESTING.md`.
 All scenarios are expected to pass on HEAD; any failure is either a
 regression or a tightened invariant that requires spec updates.
 
