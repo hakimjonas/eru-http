@@ -862,8 +862,15 @@ private[server] final class NativeHttpServer(
         rateCheck <- checkRequestRate(decorated, socket)
         result <- rateCheck match {
           case Some(retryAfter) =>
-            send429Response(channel, writeBuffer, retryAfter)
-              .map(_ => shouldKeepAlive(decorated, empty429Response))
+            // The rate-limit path never runs the handler, so a chunked request body stream is
+            // left untouched. Unread request body bytes would desync keep-alive parsing; close
+            // the connection for those requests without changing bodyless keep-alive behavior.
+            val hasRequestBodyStream = decorated.body match {
+              case _: Body.Stream => true
+              case _ => false
+            }
+            send429Response(channel, writeBuffer, retryAfter, forceClose = hasRequestBodyStream)
+              .map(_ => !hasRequestBodyStream && shouldKeepAlive(decorated, empty429Response))
           case None =>
             runHandlerAndWrite(decorated, channel, writeBuffer, reader)
         }
@@ -883,7 +890,8 @@ private[server] final class NativeHttpServer(
     * we've already written the real 429 to the wire. It carries no `Connection` header, so
     * `shouldKeepAlive` falls through to the request's connection preference — i.e. HTTP/1.1
     * keep-alive remains keep-alive, HTTP/1.0 or explicit `Connection: close` remains closing. Rate
-    * limiting does NOT force-close a client's connection.
+    * limiting does not force-close a client's connection for bodyless or in-memory requests; a
+    * chunked request body stream still open when the 429 is written forces `Connection: close`.
     */
   private val empty429Response: Response[Body] =
     Response(StatusCode.TooManyRequests, Headers.empty, Body.Empty)
@@ -928,11 +936,70 @@ private[server] final class NativeHttpServer(
         }
     }
 
+  /** Tracks consumption of one chunked request `Body.Stream` so the server can close the connection
+    * whenever the handler leaves body bytes unread or observes a stream failure.
+    */
+  private final class RequestBodyStreamTracker {
+    private val completed = new AtomicBoolean(false)
+    private val failed = new AtomicBoolean(false)
+
+    def wrap(stream: ChunkStream): ChunkStream =
+      ChunkStream.eval {
+        stream.pull.attempt.map {
+          case Result.Success(None) =>
+            completed.set(true)
+            ChunkStream.Empty
+          case Result.Success(Some((chunk, rest))) =>
+            ChunkStream.single(chunk) ++ wrap(rest)
+          case Result.Failure(error) =>
+            failed.set(true)
+            ChunkStream.fail(error)
+        }
+      }
+
+    def isCleanlyConsumed: Boolean = completed.get() && !failed.get()
+  }
+
+  /** Wrap a parsed request `Body.Stream` in a consumption tracker. In-memory bodies are returned
+    * unchanged. The handler still sees the same stream metadata and chunk bytes.
+    */
+  private def trackRequestBody(
+    request: Request[Body]
+  ): Eru[HttpError, (Request[Body], Option[RequestBodyStreamTracker])] =
+    request.body match {
+      case streamBody: Body.Stream =>
+        val tracker = new RequestBodyStreamTracker
+        streamBody.chunks.map { rawStream =>
+          val tracked = tracker.wrap(rawStream)
+          val trackedBody = Body.Stream(Eru.succeed(tracked), streamBody.contentLength, streamBody.mediaType)
+          (request.copy(body = trackedBody), Some(tracker))
+        }
+      case _ =>
+        Eru.succeed((request, None))
+    }
+
+  /** Replace any response `Connection` header with `Connection: close`. */
+  private def withForcedConnectionClose(response: Response[Body]): Eru[Nothing, Response[Body]] = {
+    val withoutConnection = response.headers.remove(HeaderNames.Connection)
+    withoutConnection
+      .add(HeaderNames.Connection, "close")
+      .attempt
+      .map {
+        case Result.Success(headers) => response.copy(headers = headers)
+        case Result.Failure(_) => response
+      }
+  }
+
   /** Run the user handler for `request`, convert its result to a response, handle WebSocket
     * upgrade, write the response to the wire, and decide whether to keep the connection alive.
     *
     * Extracted from the for-comprehension inside `runRequestLoop` so the rate-limit path can
     * short-circuit before ever reaching the handler.
+    *
+    * Request streaming bodies are tracked so that a response whose request stream was not consumed
+    * to clean `None` (untouched, partially consumed, or failed, including handler-mapped error
+    * responses) is written with `Connection: close` and the keep-alive loop ends. Response status,
+    * body, and other headers are unchanged.
     *
     * Pending-WebSocket registry discipline: if the handler answers a marked 101, its registry entry
     * is claimed (removed) here — immediately on handler return, before the write — so a failed or
@@ -947,28 +1014,37 @@ private[server] final class NativeHttpServer(
     reader: net.ghoula.eru.http.BufferedSocketReader
   ): Eru[HttpError, Boolean] =
     for {
-      handlerResult <- handler(request).attempt
+      tracked <- trackRequestBody(request)
+      (handlerRequest, bodyTracker) = tracked
+      handlerResult <- handler(handlerRequest).attempt
 
       claimed: Option[WebSocketServer.PendingWebSocket] <- handlerResult match {
         case Result.Success(resp) if WebSocketServer.isUpgradeResponse(resp) =>
           Eru.succeed(WebSocketServer.getHandlerId(resp).flatMap(WebSocketServer.retrieveHandler))
         case Result.Success(_) =>
-          Eru.succeed { WebSocketServer.dropPendingFor(request); None }
+          Eru.succeed { WebSocketServer.dropPendingFor(handlerRequest); None }
         case Result.Failure(_) =>
-          Eru.succeed { WebSocketServer.dropPendingFor(request); None }
+          Eru.succeed { WebSocketServer.dropPendingFor(handlerRequest); None }
       }
 
       response <- handlerResult match {
-        case Result.Success(resp) => addConnectionHeader(request, resp)
+        case Result.Success(resp) => addConnectionHeader(handlerRequest, resp)
         case Result.Failure(httpError: HttpError) =>
-          errorToResponse(httpError).flatMap(addConnectionHeader(request, _))
+          errorToResponse(httpError).flatMap(addConnectionHeader(handlerRequest, _))
       }
+
+      requestBodyUnconsumed = bodyTracker.exists(tracker => !tracker.isCleanlyConsumed)
+
+      responseWithConnection <-
+        if requestBodyUnconsumed then withForcedConnectionClose(response)
+        else Eru.succeed(response)
 
       isWebSocketUpgrade = claimed.isDefined
 
       responseToSend =
-        if isWebSocketUpgrade then response.copy(headers = response.headers.remove("X-WebSocket-Handler-Id"))
-        else response
+        if isWebSocketUpgrade then
+          responseWithConnection.copy(headers = responseWithConnection.headers.remove("X-WebSocket-Handler-Id"))
+        else responseWithConnection
 
       _ <- HttpWriter.writeResponseWithBuffer(channel, responseToSend, writeBuffer)
 
@@ -985,9 +1061,9 @@ private[server] final class NativeHttpServer(
               )
               pending.handler(wsConn).attempt.map(_ => false)
             case None =>
-              Eru.succeed(shouldKeepAlive(request, responseToSend))
+              Eru.succeed(!requestBodyUnconsumed && shouldKeepAlive(handlerRequest, responseToSend))
           }
-        } else Eru.succeed(shouldKeepAlive(request, responseToSend))
+        } else Eru.succeed(!requestBodyUnconsumed && shouldKeepAlive(handlerRequest, responseToSend))
     } yield keepAlive
 
   /** Check if connection should be kept alive based on request/response headers.
@@ -1145,17 +1221,24 @@ private[server] final class NativeHttpServer(
 
   /** Send a 429 Too Many Requests response with `Retry-After` + `X-RateLimit-*` headers.
     *
-    * Called when the per-IP request rate bucket is empty. Unlike 413, the connection stays open —
-    * we are rate-limiting THIS request, not terminating the client. Keep-alive continues to work;
-    * subsequent requests that pass the bucket succeed normally.
+    * Called when the per-IP request rate bucket is empty. Unlike 413, the connection stays open for
+    * bodyless or in-memory requests — we are rate-limiting THIS request, not terminating the
+    * client. Keep-alive continues to work; subsequent requests that pass the bucket succeed
+    * normally. When `forceClose` is set (the rejected request had an unconsumed chunked body
+    * stream), the response carries `Connection: close`.
     */
   private def send429Response(
     channel: ReadableByteChannel & WritableByteChannel,
     writeBuffer: java.nio.ByteBuffer,
-    retryAfterSeconds: Int
+    retryAfterSeconds: Int,
+    forceClose: Boolean
   ): Eru[HttpError, Unit] =
     tooManyRequestsResponse(retryAfterSeconds).flatMap { response =>
-      HttpWriter.writeResponseWithBuffer(channel, response, writeBuffer).attempt.map(_ => ())
+      val finalResponse =
+        if forceClose then withForcedConnectionClose(response) else Eru.succeed(response)
+      finalResponse.flatMap { r =>
+        HttpWriter.writeResponseWithBuffer(channel, r, writeBuffer).attempt.map(_ => ())
+      }
     }
 
   /** Build the canonical 429 Too Many Requests response shared by the HTTP/1.1 writer and the

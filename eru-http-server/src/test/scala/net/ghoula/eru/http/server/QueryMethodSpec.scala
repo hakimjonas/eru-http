@@ -16,12 +16,12 @@ import TestHelpers.*
 /** HTTP QUERY method (RFC 9110 Section 18.2) end-to-end: QUERY carries request content, is framed
   * like POST (Content-Length and chunked are both legal), and is not a state-changing method.
   *
-  * The chunked-over-limit case is a pinning test: `Body.Stream` cannot surface typed errors, so the
-  * handler sees a truncated body and the server answers 200, not 413. The server responds and
-  * closes (Connection: close) as soon as the cap trips, which can race the client's remaining
-  * writes — a RST may discard the response. The pin therefore accepts either the full
-  * 200-with-truncated-body response or a clean close; what MUST hold is that the server never
-  * hangs, never answers 413, and never buffers beyond the cap.
+  * The chunked-over-limit case pins the typed body-stream failure contract: the handler's body
+  * decode fails with `HttpError.PayloadTooLarge`, and this handler maps body-stream errors to
+  * `HttpError.InvalidRequest`, so the server answers 400 (or closes cleanly when the client's
+  * remaining writes race the close). The response carries `Connection: close` as soon as the cap
+  * trips; a RST may discard the 400 response. What holds is that the server never hangs, never
+  * answers 200 with a truncated body, and never buffers beyond the cap.
   */
 class QueryMethodSpec extends FunSuite {
 

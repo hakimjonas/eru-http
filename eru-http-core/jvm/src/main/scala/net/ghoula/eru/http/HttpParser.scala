@@ -549,29 +549,57 @@ object HttpParser {
     * This implements pull-based streaming - chunks are only read when pulled from the stream. This
     * avoids buffering the entire request body in memory.
     *
-    * On any chunk read error (including PayloadTooLarge) the stream terminates silently, because
-    * Body.Stream cannot surface typed errors; the caller closes the connection when it observes the
-    * truncation.
+    * Contract:
+    *   - `ChunkStream.pull` returns `Eru.succeed(Some((chunk, rest)))` for each next chunk,
+    *     `Eru.succeed(None)` at the clean end of the framed body (after the terminating 0-sized
+    *     chunk and its trailer section), and `Eru.fail(httpError)` on failure.
+    *     `Body.Stream.toBytes` and `asString` and `ChunkStream.fold` and `toBytes` propagate that
+    *     same typed failure unchanged.
+    *   - Malformed chunk framing (invalid chunk size, bare-LF line ending, malformed or forbidden
+    *     trailer, trailer flood) fails with `HttpError.InvalidRequest`; crossing the cumulative cap
+    *     fails with `HttpError.PayloadTooLarge(total, max)` on the pull that would cross it; read
+    *     timeouts fail with `HttpError.TimeoutError`; EOF while reading a chunk-size line, chunk
+    *     payload, or trailer and socket/IO errors fail with `HttpError.NetworkError`. Earlier
+    *     delivered chunks remain delivered.
+    *   - Errors are observed only when pulled. A consumer that stops early or ignores the stream
+    *     never sees a later framing, cap, or timeout failure and must discard the connection or
+    *     message boundary instead of reusing it. On the server, an unconsumed or failed request
+    *     body stream forces `Connection: close` and ends the keep-alive loop.
+    *   - A failed pull terminates the stream. The failure is cached per stream step, so pulling the
+    *     same stream value again returns the same `HttpError` without reading more bytes or
+    *     producing a different error. The linear continuation `rest` is the contract after a
+    *     successful pull; previously pulled chunk steps and repeated pulls after a successful chunk
+    *     are not cached.
     */
   private def createChunkStreamFromReader(
     reader: BufferedSocketReader,
     maxBodySize: Int,
     bytesRead: java.util.concurrent.atomic.AtomicLong
   ): ChunkStream = {
+    val terminalFailure = new java.util.concurrent.atomic.AtomicReference[Option[HttpError]](None)
     ChunkStream.eval {
-      readNextChunkFromReader(reader, maxBodySize, bytesRead).attempt.map {
-        case Result.Success(Some(chunk)) =>
-          ChunkStream.single(chunk) ++ createChunkStreamFromReader(reader, maxBodySize, bytesRead)
+      Eru.defer {
+        terminalFailure.get() match {
+          case Some(error) => Eru.succeed(ChunkStream.fail(error))
+          case None =>
+            readNextChunkFromReader(reader, maxBodySize, bytesRead).attempt.map {
+              case Result.Success(Some(chunk)) =>
+                ChunkStream.single(chunk) ++ createChunkStreamFromReader(reader, maxBodySize, bytesRead)
 
-        case Result.Success(None) =>
-          ChunkStream.Empty
+              case Result.Success(None) =>
+                ChunkStream.Empty
 
-        // Framing failures (malformed chunk size, forbidden trailer, cumulative-size cap) end the
-        // stream in ChunkStream.Fail so consumers observe them. A handler that never consumes the
-        // body never sees the failure; the next parse attempt rejects the unconsumed bytes, so the
-        // pipeline stays aligned either way.
-        case Result.Failure(e) =>
-          ChunkStream.fail(e)
+              // Framing failures (malformed chunk size, forbidden trailer, cumulative-size cap) end
+              // the stream in ChunkStream.Fail so consumers observe them. The failure is cached per
+              // stream step: pulling this same stream value again returns the same HttpError
+              // without touching the reader. A caller that never consumes the body never sees the
+              // failure and must not reuse the connection; the server closes responses for
+              // unconsumed request streams.
+              case Result.Failure(e) =>
+                terminalFailure.compareAndSet(None, Some(e)): Unit
+                ChunkStream.fail(terminalFailure.get().getOrElse(e))
+            }
+        }
       }
     }
   }
@@ -758,6 +786,15 @@ object HttpParser {
   * the next response, clears line state, and does not reset `readTimeoutMillis`. `hasBufferedData`
   * exposes the reader's buffered state for callers that need to reject stray bytes. Do not call
   * `reset()` after a timeout or an incomplete body.
+  *
+  * Chunked stream contract: a `Body.Stream` is consumed linearly through `ChunkStream.pull`, which
+  * returns `Some((chunk, rest))` per chunk, `None` at the clean end, and a typed `HttpError` on
+  * failure (`PayloadTooLarge`, `TimeoutError`, `InvalidRequest`, or `NetworkError`). A failed pull
+  * terminates the stream, and a parser-produced stream caches its terminal failure per stream step
+  * so pulling the same failed stream value again returns the same error without reading further
+  * bytes. Errors are observed only when pulled: a caller that stops early or ignores the stream
+  * never sees a later failure and must discard the connection instead of calling `reset()` or
+  * reusing the reader.
   */
 final class ResponseReader private[http] (private val reader: BufferedSocketReader) {
 

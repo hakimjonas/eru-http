@@ -1539,6 +1539,229 @@ class HttpClientStreamingSpec extends FunSuite {
     }
   }
 
+  test("HttpClient - server close mid-chunked body fails the next pull with NetworkError and removes the connection") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/truncated" then {
+        exchange.write(chunkedHeaders)
+        exchange.writeChunk("partial")
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          observed <- client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/truncated"))) {
+            response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, rest)) =>
+                        rest.pull.attempt.map(outcome => (chunk.asString(Charset.UTF8), outcome))
+                      case None =>
+                        Eru.fail(HttpError.ProtocolError("expected first chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+          }
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (observed, next)
+      }
+
+      val ((chunk, outcome), next) = awaitSuccess(result)
+      assertEquals(chunk, "partial")
+      outcome match {
+        case Result.Failure(_: HttpError.NetworkError) => ()
+        case other => fail(s"expected NetworkError on truncated chunked body, got $other")
+      }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2, "truncated body must remove the connection")
+    }
+  }
+
+  test("HttpClient - retrying the same failed scoped stream returns the same framing error without reading further") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/sticky-framing" then {
+        exchange.write(chunkedHeaders)
+        exchange.writeChunk("ok")
+        exchange.write("ZZZ\r\n5\r\nworld\r\n0\r\n\r\n")
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          attempts <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/sticky-framing"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, rest)) =>
+                        rest.pull.attempt.flatMap { firstAttempt =>
+                          rest.pull.attempt.map(secondAttempt =>
+                            (chunk.asString(Charset.UTF8), firstAttempt, secondAttempt)
+                          )
+                        }
+                      case None =>
+                        Eru.fail(HttpError.ProtocolError("expected first chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (attempts, next)
+      }
+
+      val ((chunk, firstAttempt, secondAttempt), next) = awaitSuccess(result)
+      assertEquals(chunk, "ok")
+      val firstError = expectFailure(firstAttempt)
+      val secondError = expectFailure(secondAttempt)
+      assert(isInvalidRequest(firstError), s"expected InvalidRequest, got $firstError")
+      assertEquals(secondError, firstError)
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - retrying the same failed scoped stream returns the same raw-cap error without reading further") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/sticky-cap" then {
+        exchange.write(chunkedHeaders)
+        exchange.writeChunk("12345")
+        exchange.write("6\r\nzzzzzz\r\n0\r\n\r\n")
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default
+        .withAutomaticDecompression(false)
+        .withMaxResponseBytes(10)
+        .withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          attempts <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/sticky-cap"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, rest)) =>
+                        rest.pull.attempt.flatMap { firstAttempt =>
+                          rest.pull.attempt.map(secondAttempt =>
+                            (chunk.asString(Charset.UTF8), firstAttempt, secondAttempt)
+                          )
+                        }
+                      case None =>
+                        Eru.fail(HttpError.ProtocolError("expected first chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (attempts, next)
+      }
+
+      val ((chunk, firstAttempt, secondAttempt), next) = awaitSuccess(result)
+      assertEquals(chunk, "12345")
+      val firstError = expectFailure(firstAttempt)
+      val secondError = expectFailure(secondAttempt)
+      firstError match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("maxResponseBytes=10"), message)
+        case other => fail(s"expected NetworkError maxResponseBytes, got $other")
+      }
+      assertEquals(secondError, firstError)
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test(
+    "HttpClient - abandoning a stream whose server later sends a malformed chunk removes the connection without leaking the error"
+  ) {
+    withRawServer { (request, exchange) =>
+      if request.path == "/abandon-malformed" then {
+        exchange.write(chunkedHeaders)
+        exchange.writeChunk("ok")
+        exchange.write("ZZZ\r\n")
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          stopped <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/abandon-malformed"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.map {
+                      case Some((chunk, _)) => chunk.asString(Charset.UTF8)
+                      case None => ""
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (stopped, next)
+      }
+
+      val (stopped, next) = awaitSuccess(result)
+      assertEquals(stopped, "ok")
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2, "abandoned response stream must remove its connection")
+    }
+  }
+
+  test("HttpClient - corrupt chunked gzip fails with a Decompression failed NetworkError and removes the connection") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/corrupt-gzip" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        exchange.writeChunk("not gzip bytes")
+        exchange.finishChunks()
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          outcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/corrupt-gzip"))) { response =>
+              streamText(response)
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (outcome, next)
+      }
+
+      val (outcome, next) = awaitSuccess(result)
+      val error = expectFailure(outcome)
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("Decompression failed"), message)
+          assert(message.contains("maxDecompressedBytes="), message)
+        case other => fail(s"expected Decompression failed NetworkError, got $other")
+      }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
+  }
+
   private def tlsServerConfig: HttpServerConfig =
     HttpServerConfig.localhost
       .withPort(0)
