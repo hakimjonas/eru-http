@@ -331,7 +331,8 @@ object HttpWriter {
         else {
           s.pull.flatMap {
             case Some((chunk, nextStream)) if chunk.nonEmpty =>
-              val toWrite = math.min(chunk.size, (length - bytesWritten).toInt)
+              val remaining = length - bytesWritten
+              val toWrite = math.min(chunk.size.toLong, remaining).toInt
               Eru.effect {
                 val data =
                   if toWrite == chunk.size then chunk.bytes.unsafeArray

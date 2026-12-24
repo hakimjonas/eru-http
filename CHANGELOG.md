@@ -127,6 +127,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Fixed-length stream writes** — `HttpWriter.writeStreamWithLength` computes the remaining
+  declared length in `Long` and clamps each chunk's write amount before converting to `Int`, so a
+  `Body.Stream` with a declared `contentLength` above `Int.MaxValue` writes the chunk bytes, stops
+  at the declared length, and reports exact positive byte counts on stream-end failure instead of
+  truncating the remaining length to a negative or zero write size.
 - **HTTP client 303 redirects** — a 303 See Other converts any method other than GET or HEAD to a
   bodyless GET, removes the request body and content headers (`Content-Length`, `Content-Type`,
   `Content-Encoding`, `Transfer-Encoding`, and content metadata fields), and preserves other
