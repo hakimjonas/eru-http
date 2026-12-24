@@ -36,6 +36,77 @@ trait HttpClient {
     */
   def send[A](request: Request[A])(using encoder: BodyEncoder[A]): Eru[HttpError, Response[Bytes]]
 
+  /** Executes an HTTP request and gives `use` access to the response headers and body while the
+    * connection is still owned by the scope.
+    *
+    * The default implementation is materializing: it delegates to [[send]] and invokes `use` with
+    * the already-received body wrapped in `Body.Binary`. [[NativeHttpClient]] overrides it with a
+    * live HTTP/1.1 path, so external implementations keep source compatibility.
+    *
+    * In the live HTTP/1.1 path:
+    *
+    *   - Request preparation matches [[send]]: standard headers, validation (`InvalidRequest`),
+    *     body encoding (`BodyEncodeError`), and request interceptors run once before redirect
+    *     following and before any connection is acquired or `use` is invoked. Request interceptors
+    *     run inside the scope while the connection is held.
+    *   - For a chunked response, `HttpParser.parseResponseWithReader` returns after the status line
+    *     and headers, and `use` receives `Response[Body]` whose body is a live `Body.Stream` before
+    *     body chunks are pulled. Pulling the stream decodes chunked frames incrementally. A fixed
+    *     `Content-Length` response is materialized by the parser before `use` runs, so `use`
+    *     receives `Body.Binary`; HEAD, 204, and 304 responses arrive as `Body.Empty`. Headers-first
+    *     live streams apply to chunked HTTP/1.1 responses only; fixed-length live streaming needs a
+    *     core parser change. `Response.version` is the final hop's HTTP/1.1 version.
+    *   - The existing redirect policy runs before `use`. Intermediate redirect responses are not
+    *     passed to `use`; each hop's connection is removed (closing any unread body), the cookie
+    *     jar is updated as in [[send]], and the next request uses the existing 303, credential, and
+    *     content-header rules. `use` runs exactly once, for the final response, which is also the
+    *     redirect response when `followRedirects` is false or `maxRedirects` is reached.
+    *   - Response interceptors run in FIFO order on the final `Response[Body]` after response
+    *     parsing and decompression setup and before `use`. A failing interceptor removes the
+    *     connection and `use` is not invoked.
+    *   - Automatic decompression of chunked responses wraps the live stream with
+    *     `Compression.decompressChunks` bounded by `maxDecompressedBytes`; `Content-Encoding` and
+    *     `Content-Length` are removed before `use`. Unsupported encodings and `identity` pass
+    *     through with headers preserved. Raw chunked reads remain bounded by `maxResponseBytes`.
+    *   - `requestTimeout` bounds each live stream read through the pooled reader's per-read
+    *     deadline and parsers map expiry to `HttpError.TimeoutError`, including during a stream
+    *     pull. The deadline is restored before a connection returns to the pool; a removed
+    *     connection is closed instead.
+    *   - The scope owns the pooled connection and any active decompressor until cleanup completes.
+    *     A connection returns to the pool only when `use` succeeds, the underlying parser stream
+    *     completed cleanly (or the parser already consumed a fixed or bodyless response), any
+    *     decompressor completed, the response is keep-alive eligible, and no unread bytes remain.
+    *     Every other exit, including callback failure, an early return without consuming the
+    *     stream, a stream pull failure, a redirect hop, or `Connection: close`, removes and closes
+    *     the connection. If a cleanly completed body leaves extra bytes in the reader, the scope
+    *     removes the connection and fails with `HttpError.ProtocolError`.
+    *   - This API is HTTP/1.1 only. Plain HTTP is always HTTP/1.1. For HTTPS whose ALPN negotiation
+    *     selects HTTP/2, or an existing pooled SSL channel that selected HTTP/2, no request is
+    *     written and `use` is not invoked; the scope releases the connection and fails with
+    *     `HttpError.InvalidRequest`. HTTPS HTTP/1.1 works when the server negotiates `http/1.1` or
+    *     `enableHttp2` is false.
+    *   - A connection permit is held for the whole callback duration, so long-lived streams occupy
+    *     global and per-host pool slots. Redirect hops briefly acquire their own connections, and
+    *     cleanup frees a permit on every exit path.
+    *
+    * @param request
+    *   The HTTP request to execute
+    * @param use
+    *   A function that observes the final response and returns the scoped result
+    * @tparam A
+    *   Request body type
+    * @tparam B
+    *   Scoped result type
+    * @return
+    *   An Eru effect containing the callback result or an HTTP error
+    */
+  def withStreamingResponse[A, B](request: Request[A])(
+    use: Response[Body] => Eru[HttpError, B]
+  )(using encoder: BodyEncoder[A]): Eru[HttpError, B] =
+    send(request).flatMap { response =>
+      use(response.copy(body = Body.Binary(response.body)))
+    }
+
   /** Discovers the query media types a resource accepts for QUERY requests (RFC 10008 Section 3) by
     * sending an OPTIONS request and reading the Accept-Query response field.
     *

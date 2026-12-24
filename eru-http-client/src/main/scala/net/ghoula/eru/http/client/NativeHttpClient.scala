@@ -3,6 +3,7 @@ package net.ghoula.eru.http.client
 import java.nio.channels.SocketChannel
 import java.util.concurrent.TimeoutException
 import javax.net.ssl.SSLContext
+import scala.util.control.NonFatal
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
@@ -30,25 +31,12 @@ private[client] final class NativeHttpClient(
     request: Request[A]
   )(using encoder: BodyEncoder[A], decoder: BodyDecoder[B]): Eru[HttpError, Response[B]] =
     for {
-      requestWithHeaders <- addStandardHeaders(request)
-
-      _ <- requestWithHeaders.validate.mapError(HttpError.InvalidRequest.apply)
-
-      encodedBody <- encoder.encode(requestWithHeaders.body).mapError(HttpError.BodyEncodeError.apply)
-      encodedRequest = requestWithHeaders.copy(body = encodedBody)
-
-      interceptedRequest <- requestInterceptors.foldLeft(Eru.succeed(encodedRequest)) { (req, interceptor) =>
-        req.flatMap(interceptor)
-      }
+      interceptedRequest <- prepareRequest(request)
 
       response <- sendInternal(interceptedRequest, redirectCount = 0)
 
       responseAsBody: Response[Body] = response.copy(body = Body.Binary(response.body))
-      interceptedResponse <- responseInterceptors.foldLeft(
-        Eru.succeed(responseAsBody): Eru[HttpError, Response[Body]]
-      ) { (resp, interceptor) =>
-        resp.flatMap(interceptor)
-      }
+      interceptedResponse <- interceptResponse(responseAsBody)
 
       _ <- interceptedResponse.body match {
         case t: Body.Text if t.bytes.length > config.maxResponseBytes =>
@@ -79,24 +67,12 @@ private[client] final class NativeHttpClient(
 
   override def send[A](request: Request[A])(using encoder: BodyEncoder[A]): Eru[HttpError, Response[Bytes]] =
     for {
-      requestWithHeaders <- addStandardHeaders(request)
-
-      _ <- requestWithHeaders.validate.mapError(HttpError.InvalidRequest.apply)
-      encodedBody <- encoder.encode(requestWithHeaders.body).mapError(HttpError.BodyEncodeError.apply)
-      encodedRequest = requestWithHeaders.copy(body = encodedBody)
-
-      interceptedRequest <- requestInterceptors.foldLeft(Eru.succeed(encodedRequest)) { (req, interceptor) =>
-        req.flatMap(interceptor)
-      }
+      interceptedRequest <- prepareRequest(request)
 
       response <- sendInternal(interceptedRequest, redirectCount = 0)
 
       responseAsBody: Response[Body] = response.copy(body = Body.Binary(response.body))
-      interceptedResponse <- responseInterceptors.foldLeft(
-        Eru.succeed(responseAsBody): Eru[HttpError, Response[Body]]
-      ) { (resp, interceptor) =>
-        resp.flatMap(interceptor)
-      }
+      interceptedResponse <- interceptResponse(responseAsBody)
 
       responseBytes <- convertBodyToBytes(
         interceptedResponse,
@@ -104,6 +80,75 @@ private[client] final class NativeHttpClient(
         "maxResponseBytes"
       )
     } yield responseBytes
+
+  override def withStreamingResponse[A, B](request: Request[A])(
+    use: Response[Body] => Eru[HttpError, B]
+  )(using encoder: BodyEncoder[A]): Eru[HttpError, B] = {
+    val state = new ScopedState
+    val program =
+      for {
+        interceptedRequest <- prepareRequest(request)
+        result <- sendStreamingInternal(interceptedRequest, redirectCount = 0, state, use)
+      } yield result
+    program.ensure(cleanupScopedState(state))
+  }
+
+  /** Prepare a request for sending: standard headers, validation, body encoding, and request
+    * interceptors, in the order `send` and `execute` apply them.
+    */
+  private def prepareRequest[A](request: Request[A])(using
+    encoder: BodyEncoder[A]
+  ): Eru[HttpError, Request[Body]] =
+    for {
+      requestWithHeaders <- addStandardHeaders(request)
+
+      _ <- requestWithHeaders.validate.mapError(HttpError.InvalidRequest.apply)
+
+      encodedBody <- encoder.encode(requestWithHeaders.body).mapError(HttpError.BodyEncodeError.apply)
+      encodedRequest = requestWithHeaders.copy(body = encodedBody)
+
+      interceptedRequest <- requestInterceptors.foldLeft(
+        Eru.succeed(encodedRequest): Eru[HttpError, Request[Body]]
+      ) { (req, interceptor) =>
+        req.flatMap(interceptor)
+      }
+    } yield interceptedRequest
+
+  /** Apply response interceptors in FIFO order. */
+  private def interceptResponse(response: Response[Body]): Eru[HttpError, Response[Body]] =
+    responseInterceptors.foldLeft(Eru.succeed(response): Eru[HttpError, Response[Body]]) { (resp, interceptor) =>
+      resp.flatMap(interceptor)
+    }
+
+  /** Add the configured default User-Agent when the request does not set one. */
+  private def applyDefaultUserAgent(request: Request[Body]): Eru[HttpError, Request[Body]] =
+    config.userAgent match {
+      case Some(agent) if !request.headers.contains(HeaderNames.UserAgent) =>
+        request.addHeader(HeaderNames.UserAgent, agent).mapError {
+          case e: HeaderName.InvalidHeaderName =>
+            HttpError.InvalidRequest(InvalidRequest(s"Invalid header name: ${e.message}", "RFC 9110"))
+          case e: HeaderValue.InvalidHeaderValue =>
+            HttpError.InvalidRequest(InvalidRequest(s"Invalid header value: ${e.message}", "RFC 9110"))
+        }
+      case _ => Eru.succeed(request)
+    }
+
+  /** Store any Set-Cookie response headers in the configured cookie jar. */
+  private def updateCookieJar(uri: Uri, headers: Headers): Eru[HttpError, Unit] =
+    config.cookieJar match {
+      case Some(jar) =>
+        val setCookieHeaders = headers.get(HeaderNames.SetCookie).getOrElse(List.empty)
+        Eru
+          .foreach(setCookieHeaders) { headerValue =>
+            Cookie
+              .parseSetCookie(headerValue.value)
+              .mapError(HttpError.InvalidCookie.apply)
+              .flatMap(cookie => jar.add(uri, cookie))
+          }
+          .map(_ => ())
+      case None =>
+        Eru.succeed(())
+    }
 
   /** Internal request execution with redirect handling. */
   private def sendInternal(request: Request[Body], redirectCount: Int): Eru[HttpError, Response[Bytes]] =
@@ -114,34 +159,11 @@ private[client] final class NativeHttpClient(
       )
       port <- getPort(request.uri)
 
-      requestWithDefaults <-
-        config.userAgent match {
-          case Some(agent) if !request.headers.contains(HeaderNames.UserAgent) =>
-            request.addHeader(HeaderNames.UserAgent, agent).mapError {
-              case e: HeaderName.InvalidHeaderName =>
-                HttpError.InvalidRequest(InvalidRequest(s"Invalid header name: ${e.message}", "RFC 9110"))
-              case e: HeaderValue.InvalidHeaderValue =>
-                HttpError.InvalidRequest(InvalidRequest(s"Invalid header value: ${e.message}", "RFC 9110"))
-            }
-          case _ => Eru.succeed(request)
-        }
+      requestWithDefaults <- applyDefaultUserAgent(request)
 
       response <- executeRequest(host, port, requestWithDefaults)
 
-      _ <- config.cookieJar match {
-        case Some(jar) =>
-          val setCookieHeaders = response.headers.get(HeaderNames.SetCookie).getOrElse(List.empty)
-          Eru
-            .foreach(setCookieHeaders) { headerValue =>
-              Cookie
-                .parseSetCookie(headerValue.value)
-                .mapError(HttpError.InvalidCookie.apply)
-                .flatMap(cookie => jar.add(request.uri, cookie))
-            }
-            .map(_ => ())
-        case None =>
-          Eru.succeed(())
-      }
+      _ <- updateCookieJar(request.uri, response.headers)
 
       result <-
         if config.followRedirects && isRedirect(response.status) && redirectCount < config.maxRedirects then {
@@ -251,26 +273,8 @@ private[client] final class NativeHttpClient(
     request: Request[Body]
   ): Eru[HttpError, Response[Bytes]] = {
     for {
-      channelAndProtocol <-
-        if request.uri.scheme.contains("https") then {
-          sslContext match {
-            case Some(ctx) =>
-              pool.getSSLChannel(conn).flatMap {
-                case Some(existingChannel) =>
-                  Eru.succeed((existingChannel: RWChannel, existingChannel.isHttp2))
-                case None =>
-                  wrapWithTLS(conn.socket, request.uri.host.getOrElse(""), conn.port, ctx).flatMap { newChannel =>
-                    pool.setSSLChannel(conn, newChannel).map(_ => (newChannel: RWChannel, newChannel.isHttp2))
-                  }
-              }
-            case None => Eru.fail(HttpError.NetworkError("HTTPS requested but no SSL context configured", None))
-          }
-        } else {
-          Eru.succeed((conn.socket: RWChannel, false))
-        }
-
+      channelAndProtocol <- acquireChannel(conn, request)
       (channel, isHttp2) = channelAndProtocol
-
       response <- channel match {
         case ssl: SSLSocketChannel if isHttp2 =>
           useH2Connection(conn, request, ssl)
@@ -279,6 +283,31 @@ private[client] final class NativeHttpClient(
       }
     } yield response
   }
+
+  /** Negotiate the channel and protocol for a pooled connection. Plain HTTP is always HTTP/1.1;
+    * HTTPS reuses the cached SSL channel or performs the TLS handshake with the configured ALPN
+    * protocols.
+    */
+  private def acquireChannel(
+    conn: PooledConnection,
+    request: Request[Body]
+  ): Eru[HttpError, (RWChannel, Boolean)] =
+    if request.uri.scheme.contains("https") then {
+      sslContext match {
+        case Some(ctx) =>
+          pool.getSSLChannel(conn).flatMap {
+            case Some(existingChannel) =>
+              Eru.succeed((existingChannel: RWChannel, existingChannel.isHttp2))
+            case None =>
+              wrapWithTLS(conn.socket, request.uri.host.getOrElse(""), conn.port, ctx).flatMap { newChannel =>
+                pool.setSSLChannel(conn, newChannel).map(_ => (newChannel: RWChannel, newChannel.isHttp2))
+              }
+          }
+        case None => Eru.fail(HttpError.NetworkError("HTTPS requested but no SSL context configured", None))
+      }
+    } else {
+      Eru.succeed((conn.socket: RWChannel, false))
+    }
 
   /** Use HTTP/2 for the request/response cycle.
     *
@@ -452,6 +481,369 @@ private[client] final class NativeHttpClient(
     channel: RWChannel
   ): Eru[HttpError, Response[Bytes]] = {
     for {
+      requestWithFraming <- prepareHttp1Request(request)
+
+      isHttps = request.uri.scheme.contains("https")
+
+      buffer <- pool.getBuffer(conn)
+
+      _ <- writeHttp1Request(channel, requestWithFraming, buffer)
+
+      reader <- getHttp1Reader(conn, channel, isHttps)
+
+      response <- parseHttp1Response(reader, request.method)
+
+      encoded = hadSupportedEncoding(response)
+
+      decompressedResponse <-
+        if config.automaticDecompression then decompressResponse(response)
+        else Eru.succeed(response)
+
+      responseBytes <- convertBodyToBytes(
+        decompressedResponse,
+        if config.automaticDecompression && encoded then config.maxDecompressedBytes else config.maxResponseBytes,
+        if config.automaticDecompression && encoded then "maxDecompressedBytes" else "maxResponseBytes"
+      )
+
+      // A response ends at its declared body. Bytes left in the reader belong to no message;
+      // reusing this connection would feed them to the next response parse (RFC 9112 Section 6).
+      _ <-
+        if reader.hasBufferedData then
+          Eru.fail(
+            HttpError.ProtocolError(
+              "Unexpected bytes after the response body; the connection cannot be reused",
+              "RFC 9112 Section 6"
+            )
+          )
+        else Eru.unit
+
+    } yield responseBytes
+  }
+
+  /** Per-connection streaming state for one `withStreamingResponse` scope. */
+  private final class ScopedState {
+    private var activeConn: Option[PooledConnection] = None
+    private var activeDecompressor: Option[Compression.ChunkDecompressor] = None
+    private var underlyingCompleted: Boolean = false
+    private var underlyingError: Option[HttpError] = None
+    private var decompressorCreated: Boolean = false
+    private var decompressorCompleted: Boolean = false
+
+    def beginHop(conn: PooledConnection): Unit = synchronized {
+      activeConn = Some(conn)
+      activeDecompressor = None
+      underlyingCompleted = false
+      underlyingError = None
+      decompressorCreated = false
+      decompressorCompleted = false
+    }
+
+    def claimConnection(): Option[PooledConnection] = synchronized {
+      val conn = activeConn
+      activeConn = None
+      conn
+    }
+
+    def registerDecompressor(decompressor: Compression.ChunkDecompressor): Unit = synchronized {
+      activeDecompressor = Some(decompressor)
+      decompressorCreated = true
+      decompressorCompleted = false
+    }
+
+    def closeDecompressor(): Unit = {
+      val decompressor = synchronized {
+        val current = activeDecompressor
+        activeDecompressor = None
+        current
+      }
+      decompressor.foreach { codec =>
+        try codec.close()
+        catch { case NonFatal(_) => () }
+      }
+    }
+
+    def markUnderlyingCompleted(): Unit = synchronized {
+      underlyingCompleted = true
+    }
+
+    def markUnderlyingFailure(error: HttpError): Unit = synchronized {
+      underlyingError = Some(error)
+      underlyingCompleted = false
+    }
+
+    def underlyingFailure: Option[HttpError] = synchronized(underlyingError)
+
+    def markDecompressorCompleted(): Unit = synchronized {
+      decompressorCompleted = true
+    }
+
+    def isUnderlyingClean: Boolean = synchronized {
+      underlyingCompleted && underlyingError.isEmpty && (!decompressorCreated || decompressorCompleted)
+    }
+  }
+
+  private def perReadTimeoutMillis: Int = {
+    val millis = config.requestTimeout.toMillis
+    if millis <= 0 then 0 else math.min(millis, Int.MaxValue.toLong).toInt
+  }
+
+  private def cleanupScopedState(state: ScopedState): Eru[Nothing, Unit] =
+    Eru.defer {
+      state.closeDecompressor()
+      state.claimConnection() match {
+        case None => Eru.unit
+        case Some(conn) => pool.remove(conn).attempt.map(_ => ())
+      }
+    }
+
+  private def cleanupHopAfterFailure(state: ScopedState): Eru[HttpError, Unit] = {
+    state.closeDecompressor()
+    state.claimConnection() match {
+      case None => Eru.unit
+      case Some(conn) => pool.remove(conn).attempt.map(_ => ())
+    }
+  }
+
+  private def releaseConnectionInline(state: ScopedState): Eru[HttpError, Unit] =
+    state.claimConnection() match {
+      case None => Eru.unit
+      case Some(conn) => pool.release(conn).attempt.map(_ => ())
+    }
+
+  private def sendStreamingInternal[B](
+    request: Request[Body],
+    redirectCount: Int,
+    state: ScopedState,
+    use: Response[Body] => Eru[HttpError, B]
+  ): Eru[HttpError, B] =
+    for {
+      host <- Eru.fromOption(
+        request.uri.host,
+        HttpError.InvalidRequest(InvalidRequest("Missing host in URI", "RFC 9110"))
+      )
+      port <- getPort(request.uri)
+      requestWithDefaults <- applyDefaultUserAgent(request)
+      result <- executeStreamingRequest(host, port, request, requestWithDefaults, redirectCount, state, use)
+    } yield result
+
+  private def executeStreamingRequest[B](
+    host: String,
+    port: Int,
+    originalRequest: Request[Body],
+    requestWithDefaults: Request[Body],
+    redirectCount: Int,
+    state: ScopedState,
+    use: Response[Body] => Eru[HttpError, B]
+  ): Eru[HttpError, B] =
+    pool.acquire(host, port).flatMap { conn =>
+      state.beginHop(conn)
+      val hopWork: Eru[HttpError, B] =
+        for {
+          channelAndProtocol <- acquireChannel(conn, requestWithDefaults)
+          (channel, isHttp2) = channelAndProtocol
+          result <-
+            if isHttp2 then
+              releaseConnectionInline(state).flatMap { _ =>
+                Eru.fail(
+                  HttpError.InvalidRequest(
+                    InvalidRequest(
+                      "Scoped streaming responses are not supported over HTTP/2; use HTTP/1.1",
+                      "RFC 9113"
+                    )
+                  )
+                )
+              }
+            else
+              runHttp1StreamingHop(
+                conn,
+                channel,
+                originalRequest,
+                requestWithDefaults,
+                redirectCount,
+                state,
+                use
+              )
+        } yield result
+      hopWork.attempt
+        .flatMap(outcome => cleanupHopAfterFailure(state).flatMap(_ => fromResult(outcome)))
+    }
+
+  private def runHttp1StreamingHop[B](
+    conn: PooledConnection,
+    channel: RWChannel,
+    originalRequest: Request[Body],
+    requestWithDefaults: Request[Body],
+    redirectCount: Int,
+    state: ScopedState,
+    use: Response[Body] => Eru[HttpError, B]
+  ): Eru[HttpError, B] =
+    for {
+      requestWithFraming <- prepareHttp1Request(requestWithDefaults)
+      isHttps = requestWithDefaults.uri.scheme.contains("https")
+      buffer <- pool.getBuffer(conn)
+      _ <- writeHttp1Request(channel, requestWithFraming, buffer)
+      reader <- getHttp1Reader(conn, channel, isHttps)
+      _ <- Eru.effect { reader.readTimeoutMillis = perReadTimeoutMillis }
+        .mapError(e => HttpError.NetworkError(s"Failed to set read timeout: ${e.getMessage}", Some(e)))
+      parsed <- parseHttp1Response(reader, requestWithDefaults.method)
+      _ <- updateCookieJar(requestWithDefaults.uri, parsed.headers)
+      result <-
+        if config.followRedirects && isRedirect(parsed.status) && redirectCount < config.maxRedirects then {
+          buildRedirectRequest(originalRequest, parsed.status, parsed.headers).flatMap { nextRequest =>
+            cleanupHopAfterFailure(state).flatMap { _ =>
+              sendStreamingInternal(nextRequest, redirectCount + 1, state, use)
+            }
+          }
+        } else {
+          handleStreamingFinalResponse(reader, parsed, state, use)
+        }
+    } yield result
+
+  private def handleStreamingFinalResponse[B](
+    reader: BufferedSocketReader,
+    parsed: Response[Body],
+    state: ScopedState,
+    use: Response[Body] => Eru[HttpError, B]
+  ): Eru[HttpError, B] =
+    for {
+      decodedResponse <- prepareStreamingBody(parsed, state)
+      interceptedResponse <- interceptResponse(decodedResponse)
+      useOutcome <- use(interceptedResponse).attempt
+      result <- finalizeFinalResponse(reader, decodedResponse, state, useOutcome)
+    } yield result
+
+  private def prepareStreamingBody(
+    response: Response[Body],
+    state: ScopedState
+  ): Eru[HttpError, Response[Body]] =
+    response.body match {
+      case streamBody: Body.Stream =>
+        for {
+          rawStream <- streamBody.chunks
+          tracked = trackRawChunkStream(rawStream, state)
+          result <-
+            streamingContentEncoding(response.headers) match {
+              case Some(encoding) if config.automaticDecompression && Compression.isSupported(encoding) =>
+                Compression
+                  .decompressChunks(tracked, encoding, config.maxDecompressedBytes)
+                  .mapError(decompressionFailure)
+                  .map { decompressor =>
+                    state.registerDecompressor(decompressor)
+                    val adapted = decompressorChunkStream(decompressor, state)
+                    val headersWithoutEncoding = response.headers.remove(HeaderNames.ContentEncoding)
+                    val updatedHeaders = headersWithoutEncoding.remove(HeaderNames.ContentLength)
+                    response.copy(
+                      headers = updatedHeaders,
+                      body = Body.Stream(Eru.succeed(adapted), streamBody.contentLength, streamBody.mediaType)
+                    )
+                  }
+              case _ =>
+                Eru.succeed(
+                  response.copy(
+                    body = Body.Stream(Eru.succeed(tracked), streamBody.contentLength, streamBody.mediaType)
+                  )
+                )
+            }
+        } yield result
+
+      case _ =>
+        state.markUnderlyingCompleted()
+        if config.automaticDecompression then decompressResponse(response) else Eru.succeed(response)
+    }
+
+  private def streamingContentEncoding(headers: Headers): Option[ContentEncoding] =
+    headers.getFirst(HeaderNames.ContentEncoding).flatMap(header => parseContentEncoding(header.value))
+
+  private def trackRawChunkStream(raw: ChunkStream, state: ScopedState): ChunkStream =
+    ChunkStream.eval {
+      raw.pull.attempt.map {
+        case Result.Success(None) =>
+          state.markUnderlyingCompleted()
+          ChunkStream.Empty
+        case Result.Success(Some((chunk, rest))) =>
+          ChunkStream.single(chunk) ++ trackRawChunkStream(rest, state)
+        case Result.Failure(error) =>
+          state.markUnderlyingFailure(error)
+          ChunkStream.fail(mapRawStreamError(error))
+      }
+    }
+
+  private def mapRawStreamError(error: HttpError): HttpError = error match {
+    case _: HttpError.PayloadTooLarge => bodyTooLarge("maxResponseBytes", config.maxResponseBytes)
+    case other => other
+  }
+
+  private def decompressorChunkStream(
+    decompressor: Compression.ChunkDecompressor,
+    state: ScopedState
+  ): ChunkStream =
+    ChunkStream.eval {
+      decompressor.pull.attempt.map {
+        case Result.Success(None) =>
+          state.markDecompressorCompleted()
+          closeDecompressorQuietly(decompressor)
+          ChunkStream.Empty
+        case Result.Success(Some(chunk)) =>
+          ChunkStream.single(chunk) ++ decompressorChunkStream(decompressor, state)
+        case Result.Failure(error) =>
+          closeDecompressorQuietly(decompressor)
+          ChunkStream.fail(mapCompressionError(error, state))
+      }
+    }
+
+  private def closeDecompressorQuietly(decompressor: Compression.ChunkDecompressor): Unit =
+    try decompressor.close()
+    catch { case NonFatal(_) => () }
+
+  private def mapCompressionError(error: Compression.CompressionError, state: ScopedState): HttpError =
+    state.underlyingFailure match {
+      case Some(_: HttpError.PayloadTooLarge) => bodyTooLarge("maxResponseBytes", config.maxResponseBytes)
+      case Some(failure) => failure
+      case None => decompressionFailure(error)
+    }
+
+  private def finalizeFinalResponse[B](
+    reader: BufferedSocketReader,
+    responseForReuse: Response[Body],
+    state: ScopedState,
+    useOutcome: Result[HttpError, B]
+  ): Eru[HttpError, B] = {
+    val completedClean = state.isUnderlyingClean
+    val hasExtraBytes = completedClean && reader.hasBufferedData
+    val callbackSucceeded = useOutcome match {
+      case Result.Success(_) => true
+      case Result.Failure(_) => false
+    }
+    val reusable =
+      callbackSucceeded && completedClean && !hasExtraBytes && shouldReuseConnection(responseForReuse)
+    state.closeDecompressor()
+    val cleanup: Eru[HttpError, Unit] =
+      state.claimConnection() match {
+        case None => Eru.unit
+        case Some(claimedConn) =>
+          if reusable then {
+            Eru.effect { reader.readTimeoutMillis = 0 }.attempt.flatMap { _ =>
+              pool.release(claimedConn).attempt.map(_ => ())
+            }
+          } else {
+            pool.remove(claimedConn).attempt.map(_ => ())
+          }
+      }
+    cleanup.flatMap { _ =>
+      if hasExtraBytes then
+        Eru.fail(
+          HttpError.ProtocolError(
+            "Unexpected bytes after the response body; the connection cannot be reused",
+            "RFC 9112 Section 6"
+          )
+        )
+      else fromResult(useOutcome)
+    }
+  }
+
+  /** Apply cookies, Content-Type, Content-Length, and chunked framing to an HTTP/1.1 request. */
+  private def prepareHttp1Request(request: Request[Body]): Eru[HttpError, Request[Body]] =
+    for {
       requestWithCookies <- addCookiesIfNeeded(request)
 
       requestWithType <- addContentTypeIfNeeded(requestWithCookies)
@@ -494,70 +886,53 @@ private[client] final class NativeHttpClient(
               .map(newHeaders => requestWithContentLength.copy(headers = newHeaders))
           case _ => Eru.succeed(requestWithContentLength)
         }
+    } yield requestWithFraming
 
-      isHttps = request.uri.scheme.contains("https")
+  private def writeHttp1Request(
+    channel: RWChannel,
+    request: Request[Body],
+    buffer: java.nio.ByteBuffer
+  ): Eru[HttpError, Unit] =
+    HttpWriter
+      .writeRequestWithBuffer(channel, request, buffer)
+      .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
+      .mapError {
+        case _: TimeoutException => HttpError.TimeoutError(s"Write timeout after ${config.requestTimeout}")
+        case e: HttpError => e
+        case e: Throwable => HttpError.NetworkError(s"Write error: ${e.getMessage}", Some(e))
+      }
 
-      buffer <- pool.getBuffer(conn)
+  private def getHttp1Reader(
+    conn: PooledConnection,
+    channel: RWChannel,
+    isHttps: Boolean
+  ): Eru[HttpError, BufferedSocketReader] =
+    if isHttps then {
+      pool.getSSLReader(conn).flatMap {
+        case Some(existingReader) =>
+          Eru.succeed(existingReader)
+        case None =>
+          val newReader = new BufferedSocketReader(channel)
+          pool.setSSLReader(conn, newReader).map(_ => newReader)
+      }
+    } else {
+      pool.getReader(conn)
+    }
 
-      _ <- HttpWriter
-        .writeRequestWithBuffer(channel, requestWithFraming, buffer)
-        .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
-        .mapError {
-          case _: TimeoutException => HttpError.TimeoutError(s"Write timeout after ${config.requestTimeout}")
-          case e: HttpError => e
-          case e: Throwable => HttpError.NetworkError(s"Write error: ${e.getMessage}", Some(e))
-        }
-
-      reader <-
-        if isHttps then {
-          pool.getSSLReader(conn).flatMap {
-            case Some(existingReader) =>
-              Eru.succeed(existingReader)
-            case None =>
-              val newReader = new BufferedSocketReader(channel)
-              pool.setSSLReader(conn, newReader).map(_ => newReader)
-          }
-        } else {
-          pool.getReader(conn)
-        }
-
-      response <- HttpParser
-        .parseResponseWithReader(reader, maxBodySize = parserBodyLimit, requestMethod = Some(request.method))
-        .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
-        .mapError {
-          case _: TimeoutException => HttpError.TimeoutError(s"Read timeout after ${config.requestTimeout}")
-          case _: HttpError.PayloadTooLarge =>
-            bodyTooLarge("maxResponseBytes", config.maxResponseBytes)
-          case e: HttpError => e
-          case e: Throwable => HttpError.NetworkError(s"Read error: ${e.getMessage}", Some(e))
-        }
-
-      encoded = hadSupportedEncoding(response)
-
-      decompressedResponse <-
-        if config.automaticDecompression then decompressResponse(response)
-        else Eru.succeed(response)
-
-      responseBytes <- convertBodyToBytes(
-        decompressedResponse,
-        if config.automaticDecompression && encoded then config.maxDecompressedBytes else config.maxResponseBytes,
-        if config.automaticDecompression && encoded then "maxDecompressedBytes" else "maxResponseBytes"
-      )
-
-      // A response ends at its declared body. Bytes left in the reader belong to no message;
-      // reusing this connection would feed them to the next response parse (RFC 9112 Section 6).
-      _ <-
-        if reader.hasBufferedData then
-          Eru.fail(
-            HttpError.ProtocolError(
-              "Unexpected bytes after the response body; the connection cannot be reused",
-              "RFC 9112 Section 6"
-            )
-          )
-        else Eru.unit
-
-    } yield responseBytes
-  }
+  private def parseHttp1Response(
+    reader: BufferedSocketReader,
+    method: Method
+  ): Eru[HttpError, Response[Body]] =
+    HttpParser
+      .parseResponseWithReader(reader, maxBodySize = parserBodyLimit, requestMethod = Some(method))
+      .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
+      .mapError {
+        case _: TimeoutException => HttpError.TimeoutError(s"Read timeout after ${config.requestTimeout}")
+        case _: HttpError.PayloadTooLarge =>
+          bodyTooLarge("maxResponseBytes", config.maxResponseBytes)
+        case e: HttpError => e
+        case e: Throwable => HttpError.NetworkError(s"Read error: ${e.getMessage}", Some(e))
+      }
 
   /** Add Content-Type from the body's declared media type if the header is not already set.
     *
@@ -650,16 +1025,7 @@ private[client] final class NativeHttpClient(
         Eru.succeed(response)
 
       case Some(encodingHeader) =>
-        val encodingStr = encodingHeader.value.toLowerCase.trim
-        val encoding = encodingStr match {
-          case "gzip" => Some(ContentEncoding.Gzip)
-          case "deflate" => Some(ContentEncoding.Deflate)
-          case "br" => Some(ContentEncoding.Brotli)
-          case "identity" => None
-          case _ => None
-        }
-
-        encoding match {
+        parseContentEncoding(encodingHeader.value) match {
           case Some(enc) =>
             response.body match {
               case Body.Empty => Eru.succeed(response)
@@ -729,13 +1095,22 @@ private[client] final class NativeHttpClient(
     }
   }
 
+  private def parseContentEncoding(value: String): Option[ContentEncoding] =
+    value.toLowerCase.trim match {
+      case "gzip" => Some(ContentEncoding.Gzip)
+      case "deflate" => Some(ContentEncoding.Deflate)
+      case "br" => Some(ContentEncoding.Brotli)
+      case "identity" => None
+      case _ => None
+    }
+
   /** Determine if a connection should be reused based on HTTP/1.1 keep-alive semantics.
     *
     * Connection is reused if:
     *   - Response doesn't have Connection: close
     *   - HTTP/1.1 (keep-alive is default) OR has Connection: keep-alive
     */
-  private def shouldReuseConnection(response: Response[Bytes]): Boolean = {
+  private def shouldReuseConnection(response: Response[?]): Boolean = {
     val connHeader = response.headers
       .getFirst(HeaderNames.Connection)
       .map(_.value.toLowerCase)
@@ -945,8 +1320,19 @@ private[client] final class NativeHttpClient(
     redirectCount: Int
   ): Eru[HttpError, Response[Bytes]] =
     for {
+      requestWithHeaders <- buildRedirectRequest(originalRequest, response.status, response.headers)
+      result <- sendInternal(requestWithHeaders, redirectCount + 1)
+    } yield result
+
+  /** Build the next-hop request from a redirect response using the shared redirect policy. */
+  private def buildRedirectRequest(
+    originalRequest: Request[Body],
+    status: StatusCode,
+    headers: Headers
+  ): Eru[HttpError, Request[Body]] =
+    for {
       locationHeader <- Eru.fromOption(
-        response.headers.getFirst(HeaderNames.Location).map(_.value),
+        headers.getFirst(HeaderNames.Location).map(_.value),
         HttpError.ProtocolError("Redirect response missing Location header", "RFC 9110 Section 15.4")
       )
       newUri <- originalRequest.uri.resolve(locationHeader).mapError(HttpError.InvalidUri.apply)
@@ -972,7 +1358,7 @@ private[client] final class NativeHttpClient(
       }
 
       newRequest =
-        if response.status == StatusCode.SeeOther then {
+        if status == StatusCode.SeeOther then {
           val redirectMethod =
             if originalRequest.method == Method.GET || originalRequest.method == Method.HEAD then originalRequest.method
             else Method.GET
@@ -1011,9 +1397,7 @@ private[client] final class NativeHttpClient(
       stripped = requestWithoutCredentials.copy(headers = requestWithoutCredentials.headers.remove(HeaderNames.Host))
       requestWithHeaders <- addStandardHeaders(stripped)
       _ <- requestWithHeaders.validate.mapError(HttpError.InvalidRequest.apply)
-
-      result <- sendInternal(requestWithHeaders, redirectCount + 1)
-    } yield result
+    } yield requestWithHeaders
 
   /** RFC 6454 origin comparison: scheme, host, and port, with default ports normalized to the
     * scheme defaults.
