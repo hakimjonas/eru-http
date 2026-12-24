@@ -67,6 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 request rate** — HTTP/2 requests pass through the same per-IP request-rate check as
+  HTTP/1.1 before the handler runs. Over-budget streams return 429 with `Retry-After`,
+  `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and the same body as HTTP/1.1,
+  without closing the connection.
 - **HTTP/2 streaming responses** — a handler response with `Body.Stream` (including `Response.sse`
   and `Response.withSSE`) fails closed with `500 Internal Server Error`,
   `Content-Type: text/plain; charset=utf-8`, a matching `Content-Length`, and body

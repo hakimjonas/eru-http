@@ -579,7 +579,11 @@ private[server] final class NativeHttpServer(
           decorated.validate.mapError(HttpError.InvalidRequest.apply).flatMap { validRequest =>
             checkStrictPath(validRequest) match {
               case Some(err) => errorToResponse(err)
-              case None => handler(validRequest)
+              case None =>
+                checkRequestRate(validRequest, rawSocket).flatMap {
+                  case Some(retryAfterSeconds) => tooManyRequestsResponse(retryAfterSeconds)
+                  case None => handler(validRequest)
+                }
             }
           }
         }
@@ -1149,7 +1153,16 @@ private[server] final class NativeHttpServer(
     channel: ReadableByteChannel & WritableByteChannel,
     writeBuffer: java.nio.ByteBuffer,
     retryAfterSeconds: Int
-  ): Eru[HttpError, Unit] = {
+  ): Eru[HttpError, Unit] =
+    tooManyRequestsResponse(retryAfterSeconds).flatMap { response =>
+      HttpWriter.writeResponseWithBuffer(channel, response, writeBuffer).attempt.map(_ => ())
+    }
+
+  /** Build the canonical 429 Too Many Requests response shared by the HTTP/1.1 writer and the
+    * HTTP/2 stream response path, so the body text and header values cannot drift between
+    * protocols.
+    */
+  private def tooManyRequestsResponse(retryAfterSeconds: Int): Eru[Nothing, Response[Body]] = {
     val message = s"Too Many Requests - retry after ${retryAfterSeconds}s.\n"
     val body = Body.Text(message, None, Charset.UTF8)
     val contentLength = message.getBytes(java.nio.charset.StandardCharsets.UTF_8).length
@@ -1167,9 +1180,8 @@ private[server] final class NativeHttpServer(
         case Result.Failure(_) => Headers.empty
       }
 
-    headersEffect.flatMap { headers =>
-      val response = Response(status = StatusCode.TooManyRequests, headers = headers, body = body)
-      HttpWriter.writeResponseWithBuffer(channel, response, writeBuffer).attempt.map(_ => ())
+    headersEffect.map { headers =>
+      Response(status = StatusCode.TooManyRequests, headers = headers, body = body)
     }
   }
 
