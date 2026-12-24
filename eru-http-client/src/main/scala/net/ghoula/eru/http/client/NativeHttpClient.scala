@@ -27,6 +27,11 @@ private[client] final class NativeHttpClient(
 )(using runtime: EruRuntime)
     extends HttpClient {
 
+  /** Execute a request and decode the response body.
+    *
+    * A `Body.Stream` installed by a response interceptor is collected under `maxResponseBytes`
+    * before decoding; collection fails before appending a chunk that would cross the cap.
+    */
   override def execute[A, B](
     request: Request[A]
   )(using encoder: BodyEncoder[A], decoder: BodyDecoder[B]): Eru[HttpError, Response[B]] =
@@ -38,15 +43,18 @@ private[client] final class NativeHttpClient(
       responseAsBody: Response[Body] = response.copy(body = Body.Binary(response.body))
       interceptedResponse <- interceptResponse(responseAsBody)
 
-      _ <- interceptedResponse.body match {
+      boundedBody <- interceptedResponse.body match {
         case t: Body.Text if t.bytes.length > config.maxResponseBytes =>
           Eru.fail(bodyTooLarge("maxResponseBytes", config.maxResponseBytes, t.bytes.length))
         case Body.Binary(b, _) if b.length > config.maxResponseBytes =>
           Eru.fail(bodyTooLarge("maxResponseBytes", config.maxResponseBytes, b.length))
-        case _ => Eru.unit
+        case stream: Body.Stream =>
+          collectStreamBounded(stream, config.maxResponseBytes, "maxResponseBytes")
+            .map(bytes => Body.Binary(bytes, stream.mediaType))
+        case other => Eru.succeed(other)
       }
 
-      decoded <- decoder.decode(interceptedResponse.body).mapError(HttpError.BodyDecodeError.apply)
+      decoded <- decoder.decode(boundedBody).mapError(HttpError.BodyDecodeError.apply)
 
     } yield interceptedResponse.copy(body = decoded)
 
@@ -1188,16 +1196,20 @@ private[client] final class NativeHttpClient(
         checked(t.bytes)
       case Body.Binary(b, _) =>
         checked(b)
-      case Body.Stream(chunks, _, _) =>
-        chunks
-          .flatMap(stream => collectBounded(stream, limit, key))
-          .map(bytes => response.copy(body = bytes))
-          .mapError {
-            case _: HttpError.PayloadTooLarge => bodyTooLarge(key, limit)
-            case e: HttpError => e
-          }
+      case stream: Body.Stream =>
+        collectStreamBounded(stream, limit, key).map(bytes => response.copy(body = bytes))
     }
   }
+
+  /** Collect a stream under a byte cap, sharing the error mapping between `send` and `execute`.
+    */
+  private def collectStreamBounded(stream: Body.Stream, limit: Long, key: String): Eru[HttpError, Bytes] =
+    stream.chunks
+      .flatMap(chunks => collectBounded(chunks, limit, key))
+      .mapError {
+        case _: HttpError.PayloadTooLarge => bodyTooLarge(key, limit)
+        case e: HttpError => e
+      }
 
   /** Collect a chunk stream into Bytes, failing before a chunk would cross the cap. */
   private def collectBounded(stream: ChunkStream, limit: Long, key: String): Eru[HttpError, Bytes] = {

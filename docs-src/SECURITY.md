@@ -240,9 +240,8 @@ memory-safe runtime with explicit bounds (no C-style buffers).
   streaming responses are unchanged.
 - Revocation checking is off by default (JSSE default, `com.sun.net.ssl.checkRevocation` unset).
 - The default `HttpServerConfig` listener is plaintext on `0.0.0.0:8080`.
-- A trusted response interceptor can install a `Body.Stream`; `execute` does not apply
-  `maxResponseBytes` to a stream collected through the decoder (C-12), and the decompression output
-  cap is not re-applied to an installed stream.
+- A trusted response interceptor can install a `Body.Stream`; `execute` collects the stream under
+  `maxResponseBytes`, and the decompression output cap is not re-applied to an installed stream.
 - The cookie jar rejects a `Domain` attribute that does not match the request host, single-label
   suffixes, and a short deny-list of common two-level suffixes. It does not bundle the full Public
   Suffix List, so an unlisted multi-label suffix can still be set.
