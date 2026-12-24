@@ -211,6 +211,20 @@ final class H2ClientConnection private (
     }.mapError(e => H2Error.NetworkError(s"Failed to write frame: ${e.getMessage}", Some(e)))
   }
 
+  /** Write a frame sequence inside one effect so another fiber cannot interleave frames between
+    * HEADERS and its CONTINUATION frames (RFC 9113 Section 6.10).
+    */
+  private def writeFrames(frames: List[H2ParsedFrame]): Eru[H2Error, Unit] = {
+    Eru.effect {
+      frames.foreach { frame =>
+        val encoded = H2FrameCodec.encode(frame)
+        while encoded.hasRemaining do {
+          channel.write(encoded): Unit
+        }
+      }
+    }.mapError(e => H2Error.NetworkError(s"Failed to write frames: ${e.getMessage}", Some(e)))
+  }
+
   /** Send a request on a new stream.
     *
     * @param method
@@ -250,7 +264,7 @@ final class H2ClientConnection private (
       val allHeaders = pseudoHeaders ++ headers
 
       connection.peerSettings.flatMap { peerSettings =>
-        val headerBuffer = ByteBuffer.allocate(peerSettings.maxFrameSize)
+        val headerBuffer = ByteBuffer.allocate(H2Frame.DefaultSettings.MaxHeaderListSize)
 
         connection.encodeHeaders(allHeaders, headerBuffer).mapError(_.toH2Error).flatMap { _ =>
           headerBuffer.flip()
@@ -258,10 +272,10 @@ final class H2ClientConnection private (
           headerBuffer.get(headerBlock)
 
           val endStream = body.forall(_.isEmpty)
+          val headerFrames =
+            H2FrameCodec.headersFrames(streamId, headerBlock, peerSettings.maxFrameSize, endStream)
 
-          val headersFrame = H2FrameCodec.headersFrame(streamId, headerBlock, endStream = endStream, endHeaders = true)
-
-          writeFrame(headersFrame).flatMap { _ =>
+          writeFrames(headerFrames).flatMap { _ =>
             stream.sendHeaders(endStream).flatMap { _ =>
               body match {
                 case Some(data) if data.nonEmpty =>
