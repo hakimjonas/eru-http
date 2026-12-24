@@ -171,7 +171,7 @@ After the five documentation edits and `sbt docs` (exit 0, 0 mdoc errors), the r
 
 ### Remaining deferred items
 
-- Trailer `HEADERS` across `CONTINUATION` frames: deferred; owner maintainer; trigger HTTP/2 trailer or streaming follow-up (see "Recorded deferred items and contract notes").
+- Trailer `HEADERS` across `CONTINUATION` frames: closed in PR #104 (see "Recorded deferred items and contract notes").
 - Raw `ResponseReader`/`HttpParser` non-validation contract: intentional and documented; owner maintainer; trigger any change to the validation boundary.
 - Objective 3 streaming follow-ups (live fixed-`Content-Length` streaming in core `HttpParser`; HTTP/2 frame-level scoped streaming): deferred; owner maintainer; requires human decision.
 - Objective 4 Dependabot secret (`GHOULA_PACKAGES_TOKEN`): deferred; owner repository admin; trigger Dependabot GitHub Packages updates.
