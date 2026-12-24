@@ -176,6 +176,7 @@ also appear in the hostile coverage tables above.
 | H2StreamingResponseSpec | server `server.hostile` | Hostile-gated | HTTP/2 `Response.sse` and direct `Body.Stream` fail closed with 500; fixed bodies return 200. |
 | H2RateLimitSpec | server `server.hostile` | Hostile-gated | HTTP/2 429 shape, XFF subject isolation, connection reuse after 429. |
 | H2ResponseHeadersSpec | server `server` | Always-run | Connection-specific HTTP/2 response fields filtered before HPACK; `te` rule; SSE fails closed with 500; HTTP/1.1 headers unchanged. |
+| ResponseFramingSpec | server `server` | Always-run | HTTP/1.1 response framing derived from the body: handler-set `Content-Length` on a stream without a declared length, mismatched, duplicate, malformed, and conflicting framing answer 500; matching fixed, chunked, and empty framing arms preserved. |
 | BodyStreamContractSpec | server `server` | Always-run | Server chunked request body streams: clean consumption keeps keep-alive; untouched, partial, and failed streams force `Connection: close`; handler status and body preserved. |
 | ChunkStreamContractSpec | core `net.ghoula.eru.http` | Always-run | Typed `ChunkStream.pull` errors, sticky terminal failures, clean end, cumulative cap, framing failures, and `Body.Stream` propagation. |
 | ResponseReaderSpec | core `net.ghoula.eru.http` | Always-run | Public bounded response reader: seed bytes, bodyless HEAD/204/304, Content-Length and chunked caps, read timeouts, `reset()`. |

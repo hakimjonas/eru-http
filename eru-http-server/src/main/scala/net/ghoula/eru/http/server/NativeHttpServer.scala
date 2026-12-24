@@ -1043,10 +1043,16 @@ private[server] final class NativeHttpServer(
           Eru.succeed { WebSocketServer.dropPendingFor(handlerRequest); None }
       }
 
-      response <- handlerResult match {
-        case Result.Success(resp) => addConnectionHeader(handlerRequest, resp)
-        case Result.Failure(httpError: HttpError) =>
-          errorToResponse(httpError).flatMap(addConnectionHeader(handlerRequest, _))
+      baseResponse <- handlerResult match {
+        case Result.Success(resp) => Eru.succeed(resp)
+        case Result.Failure(httpError: HttpError) => errorToResponse(httpError)
+      }
+
+      response <- addConnectionHeader(handlerRequest, baseResponse).attempt.flatMap {
+        case Result.Success(resp) => Eru.succeed(resp)
+        case Result.Failure(error @ HttpError.InvalidResponse(_)) =>
+          errorToResponse(error).flatMap(addConnectionHeader(handlerRequest, _))
+        case Result.Failure(error) => Eru.fail(error)
       }
 
       requestBodyUnconsumed = bodyTracker.exists(tracker => !tracker.isCleanlyConsumed)
@@ -1055,7 +1061,7 @@ private[server] final class NativeHttpServer(
         if requestBodyUnconsumed then withForcedConnectionClose(response)
         else Eru.succeed(response)
 
-      isWebSocketUpgrade = claimed.isDefined
+      isWebSocketUpgrade = claimed.isDefined && WebSocketServer.isUpgradeResponse(response)
 
       responseToSend =
         if isWebSocketUpgrade then
@@ -1101,50 +1107,138 @@ private[server] final class NativeHttpServer(
     }
   }
 
-  /** Add Connection and Content-Length/Transfer-Encoding headers to response if not present.
+  /** Body-derived HTTP/1.1 framing, matching the serialization performed by `HttpWriter`.
+    */
+  private enum BodyFraming {
+    case Fixed(length: Long)
+    case Chunked
+  }
+
+  private def bodyFraming(body: Body): BodyFraming =
+    body match {
+      case Body.Empty => BodyFraming.Fixed(0L)
+      case text: Body.Text => BodyFraming.Fixed(text.bytes.length.toLong)
+      case binary: Body.Binary => BodyFraming.Fixed(binary.value.length.toLong)
+      case Body.Stream(_, Some(length), _) => BodyFraming.Fixed(length)
+      case Body.Stream(_, None, _) => BodyFraming.Chunked
+    }
+
+  private def invalidResponse(reason: String, rfc: String): HttpError =
+    HttpError.InvalidResponse(net.ghoula.eru.http.InvalidResponse(reason, rfc))
+
+  private def parseContentLength(value: String): Option[Long] =
+    if value.isEmpty || !value.forall(ch => ch >= '0' && ch <= '9') then None
+    else value.toLongOption
+
+  /** Validate or add HTTP/1.1 framing headers so they agree with the body serialization.
     *
-    * HTTP/1.1 requires either Content-Length or Transfer-Encoding for message framing. This ensures
-    * we send proper headers for keep-alive support.
+    * The body is the framing source. Fixed bodies (`Body.Empty`, `Body.Text`, `Body.Binary`, and
+    * `Body.Stream` with a declared content length) require a matching `Content-Length`;
+    * `Body.Stream` without a declared content length requires `Transfer-Encoding: chunked`.
+    * Explicit framing headers are rejected before writing when both fields are present, when a
+    * field is duplicated, when `Content-Length` is not a non-negative decimal integer or does not
+    * match a fixed body or appears on a stream without a declared length, or when
+    * `Transfer-Encoding` is not exactly `chunked` or appears on a fixed-length body.
+    */
+  private def prepareFraming(response: Response[Body]): Eru[HttpError, Response[Body]] = {
+    val framing = bodyFraming(response.body)
+    val contentLengths = response.headers.get(HeaderNames.ContentLength).getOrElse(Nil)
+    val transferEncodings = response.headers.get(HeaderNames.TransferEncoding).getOrElse(Nil)
+
+    val preparedHeaders: Eru[HttpError, Headers] =
+      if contentLengths.nonEmpty && transferEncodings.nonEmpty then
+        Eru.fail(
+          invalidResponse(
+            "Content-Length and Transfer-Encoding headers are mutually exclusive",
+            "RFC 9110 Section 6.1"
+          )
+        )
+      else if contentLengths.size > 1 then
+        Eru.fail(invalidResponse("Duplicate Content-Length header", "RFC 9112 Section 6.2"))
+      else if transferEncodings.size > 1 then
+        Eru.fail(invalidResponse("Duplicate Transfer-Encoding header", "RFC 9112 Section 6.1"))
+      else
+        (contentLengths.headOption, transferEncodings.headOption) match {
+          case (Some(header), _) =>
+            val raw = header.value.trim
+            parseContentLength(raw) match {
+              case None =>
+                Eru.fail(
+                  invalidResponse(
+                    s"Content-Length must be a non-negative decimal integer: $raw",
+                    "RFC 9110 Section 8.6"
+                  )
+                )
+              case Some(length) =>
+                framing match {
+                  case BodyFraming.Chunked =>
+                    Eru.fail(
+                      invalidResponse(
+                        "Content-Length cannot frame a Body.Stream without a declared content length",
+                        "RFC 9110 Section 8.6"
+                      )
+                    )
+                  case BodyFraming.Fixed(actual) if length != actual =>
+                    Eru.fail(
+                      invalidResponse(
+                        s"Content-Length $length does not match body length $actual",
+                        "RFC 9110 Section 8.6"
+                      )
+                    )
+                  case BodyFraming.Fixed(_) => Eru.succeed(response.headers)
+                }
+            }
+
+          case (None, Some(header)) =>
+            val trimmed = header.value.trim
+            val normalized = trimmed.toLowerCase(java.util.Locale.ROOT)
+            if normalized != "chunked" then
+              Eru.fail(
+                invalidResponse(
+                  s"Transfer-Encoding must be chunked, got: $trimmed",
+                  "RFC 9112 Section 6.1"
+                )
+              )
+            else
+              framing match {
+                case BodyFraming.Fixed(_) =>
+                  Eru.fail(
+                    invalidResponse(
+                      "Transfer-Encoding: chunked cannot frame a fixed-length body",
+                      "RFC 9112 Section 6.1"
+                    )
+                  )
+                case BodyFraming.Chunked => Eru.succeed(response.headers)
+              }
+
+          case (None, None) =>
+            val (name, value) = framing match {
+              case BodyFraming.Fixed(length) => (HeaderNames.ContentLength, length.toString)
+              case BodyFraming.Chunked => (HeaderNames.TransferEncoding, "chunked")
+            }
+            response.headers
+              .add(name, value)
+              .mapError {
+                case e: HeaderName.InvalidHeaderName =>
+                  invalidResponse(s"Invalid generated framing header: ${e.message}", "RFC 9110 Section 6.1")
+                case e: HeaderValue.InvalidHeaderValue =>
+                  invalidResponse(s"Invalid generated framing header: ${e.message}", "RFC 9110 Section 6.1")
+              }
+        }
+
+    preparedHeaders.map(headers => response.copy(headers = headers))
+  }
+
+  /** Prepare response framing and add a Connection header if not present.
+    *
+    * HTTP/1.1 requires either Content-Length or Transfer-Encoding for message framing. The body is
+    * the framing source (see `prepareFraming`): mismatched explicit framing fails with
+    * `HttpError.InvalidResponse` and is never written; otherwise a missing framing header is added.
     *
     * If the client requests Connection: close, we echo it back in the response.
     */
-  private def addConnectionHeader(request: Request[Body], response: Response[Body]): Eru[Nothing, Response[Body]] = {
-    val withContentLength: Eru[Nothing, Response[Body]] =
-      if response.headers.contains(HeaderNames.ContentLength) ||
-        response.headers.contains(HeaderNames.TransferEncoding)
-      then {
-        Eru.succeed(response)
-      } else {
-        val headerEffect = response.body match {
-          case Body.Empty =>
-            response.headers.add(HeaderNames.ContentLength, "0")
-
-          case Body.Text(_, _, _) | Body.Binary(_, _) =>
-            response.body.contentLength match {
-              case Some(length) =>
-                response.headers.add(HeaderNames.ContentLength, length.toString)
-              case None =>
-                response.headers.add(HeaderNames.ContentLength, "0")
-            }
-
-          case Body.Stream(_, contentLength, _) =>
-            contentLength match {
-              case Some(length) =>
-                response.headers.add(HeaderNames.ContentLength, length.toString)
-              case None =>
-                response.headers.add(HeaderNames.TransferEncoding, "chunked")
-            }
-        }
-        headerEffect
-          .map(newHeaders => response.copy(headers = newHeaders))
-          .attempt
-          .map {
-            case Result.Success(r) => r
-            case Result.Failure(_) => response
-          }
-      }
-
-    withContentLength.flatMap { resp =>
+  private def addConnectionHeader(request: Request[Body], response: Response[Body]): Eru[HttpError, Response[Body]] =
+    prepareFraming(response).flatMap { resp =>
       if resp.headers.contains(HeaderNames.Connection) then {
         Eru.succeed(resp)
       } else {
@@ -1161,7 +1255,6 @@ private[server] final class NativeHttpServer(
           }
       }
     }
-  }
 
   /** Wrap socket with TLS/SSL.
     *
