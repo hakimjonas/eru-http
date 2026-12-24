@@ -3117,7 +3117,7 @@ class HttpClientStreamingSpec extends FunSuite {
           first <- configured.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
             streamText(response)
           }
-          _ <- Eru.effect { goAwayAfterFirst.set(h2GoAwayCount(handle)); () }
+          _ <- Eru.effect { goAwayAfterFirst.set(h2AwaitGoAwayCount(handle, 1)); () }
             .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
           second <- client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
             streamText(response)
