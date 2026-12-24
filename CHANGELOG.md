@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Documentation consistency check** — `scripts/check-docs-consistency.sh` checks the hostile spec inventory and gate matrix in `HOSTILE_TESTING.md`, the spec and source citations in `SECURITY.md`, the Scala, sbt, JDK, and dependency version claims against the build and workflow pins, relative links and repository paths in `docs-src/*.md`, and the generated-copy drift list and stable-file equality. `scripts/test-check-docs-consistency.sh` runs a clean fixture and targeted failure mutations. The CI `build` job runs both before `sbt check`.
 - `Uri.parseEither(String): Either[Uri.InvalidUri, Uri]` — pure synchronous URI validation entry
   point. `Uri.parse(String)` delegates to it through `Eru.fromEither`, so both entry points share one
   parser and return the same `Uri` values, `Uri.InvalidUri` errors, messages, RFC tags, and
