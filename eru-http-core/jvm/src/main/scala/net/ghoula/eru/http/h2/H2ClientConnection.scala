@@ -224,7 +224,8 @@ final class H2ClientConnection private (
     * @param headers
     *   additional headers
     * @param body
-    *   optional request body
+    *   optional request body; an absent body or a present-but-empty array is sent with END_STREAM
+    *   on the request HEADERS frame and no DATA frames
     * @return
     *   Eru effect with the stream ID
     */
@@ -256,7 +257,7 @@ final class H2ClientConnection private (
           val headerBlock = new Array[Byte](headerBuffer.remaining)
           headerBuffer.get(headerBlock)
 
-          val endStream = body.isEmpty
+          val endStream = body.forall(_.isEmpty)
 
           val headersFrame = H2FrameCodec.headersFrame(streamId, headerBlock, endStream = endStream, endHeaders = true)
 

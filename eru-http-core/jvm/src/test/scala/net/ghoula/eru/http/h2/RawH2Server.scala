@@ -73,7 +73,16 @@ object RawH2Server {
     * handle. The connection is closed after the client body returns (or when the body calls
     * `close`).
     */
-  def withServer[A](script: Wire => Unit)(client: Handle => A): A = {
+  def withServer[A](script: Wire => Unit)(client: Handle => A): A =
+    withServerObservingRequest((wire, _) => script(wire))(client)
+
+  /** Like [[withServer]], but `script` also receives the raw client frames read before and
+    * including the first request HEADERS frame (for example the SETTINGS ACK and the HEADERS
+    * bytes). Each element is one complete frame: the 9-byte header plus its payload.
+    */
+  def withServerObservingRequest[A](
+    script: (Wire, List[Array[Byte]]) => Unit
+  )(client: Handle => A): A = {
     val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
     val serverSocket = ServerSocketChannel.open()
 
@@ -102,13 +111,15 @@ object RawH2Server {
           // Wait for the client's request HEADERS (draining the SETTINGS ACK on the way) before
           // the script writes. A close with unread client data sends RST, which can discard the
           // frames the test just sent.
+          val requestFrames = scala.collection.mutable.ListBuffer[Array[Byte]]()
           var sawRequest = false
           while !sawRequest do {
             val frame = readFrameBytes(serverSsl)
+            requestFrames += frame
             if frame(3) == H2Frame.FrameType.Headers then sawRequest = true
           }
 
-          script(wire)
+          script(wire, requestFrames.toList)
           handle.closeRequested.await(10, TimeUnit.SECONDS): Unit
           serverSsl.close()
         } catch {

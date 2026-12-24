@@ -127,6 +127,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/2 empty request bodies** — `H2ClientConnection.sendRequest` sends `END_STREAM` on the
+  request `HEADERS` frame and no `DATA` frames when the body is absent or a present-but-empty byte
+  array. HTTP/2 requests whose body is `Body.Text("")` or an empty `Body.Binary`, such as a `POST`
+  with no content, now complete instead of leaving the stream open until the request timeout.
 - **Fixed-length stream writes** — `HttpWriter.writeStreamWithLength` computes the remaining
   declared length in `Long` and clamps each chunk's write amount before converting to `Int`, so a
   `Body.Stream` with a declared `contentLength` above `Int.MaxValue` writes the chunk bytes, stops

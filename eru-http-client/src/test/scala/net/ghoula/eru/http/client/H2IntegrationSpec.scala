@@ -3,6 +3,7 @@ package net.ghoula.eru.http.client
 import munit.FunSuite
 
 import java.nio.file.Files
+import scala.concurrent.duration.*
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
@@ -128,6 +129,62 @@ class H2IntegrationSpec extends FunSuite {
 
         val bodyText = response.body.asString(Charset.UTF8)
         assert(bodyText.contains("hello http2"), "Body should contain echoed data")
+      }
+    }
+
+    testProgram.assertSuccess
+  }
+
+  test("HTTP/2 - POST with empty Body.Text completes") {
+    val testProgram = withH2Server() { (host, port, clientConfig) =>
+      for {
+        uri <- parseUri(s"https://$host:$port/post")
+        request <- Request
+          .post(uri, Body.Text("", Some(MediaType.textPlain)))
+          .addHeader("Content-Type", "text/plain")
+          .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Header error: $e", "RFC 9110")))
+        response <- clientSend(clientConfig.copy(requestTimeout = 2.seconds), request)
+      } yield {
+        assert(response.status.isSuccessful, s"Expected 2xx, got ${response.status.value}")
+        assertEquals(response.version, HttpVersion.HTTP_2_0, "Expected HTTP/2 response")
+        assertEquals(response.body.asString(Charset.UTF8), """{"echoed": ""}""")
+      }
+    }
+
+    testProgram.assertSuccess
+  }
+
+  test("HTTP/2 - POST with empty Body.Binary completes") {
+    val testProgram = withH2Server() { (host, port, clientConfig) =>
+      for {
+        uri <- parseUri(s"https://$host:$port/post")
+        request <- Request
+          .post(uri, Body.Binary(Bytes.empty, Some(MediaType.applicationOctetStream)))
+          .addHeader("Content-Type", "application/octet-stream")
+          .mapError(e => HttpError.InvalidRequest(InvalidRequest(s"Header error: $e", "RFC 9110")))
+        response <- clientSend(clientConfig.copy(requestTimeout = 2.seconds), request)
+      } yield {
+        assert(response.status.isSuccessful, s"Expected 2xx, got ${response.status.value}")
+        assertEquals(response.version, HttpVersion.HTTP_2_0, "Expected HTTP/2 response")
+        assertEquals(response.body.asString(Charset.UTF8), """{"echoed": ""}""")
+      }
+    }
+
+    testProgram.assertSuccess
+  }
+
+  test("HTTP/2 - POST with Body.Empty completes") {
+    val testProgram = withH2Server() { (host, port, clientConfig) =>
+      for {
+        uri <- parseUri(s"https://$host:$port/post")
+        response <- clientSend(
+          clientConfig.copy(requestTimeout = 2.seconds),
+          Request.post(uri, Body.Empty)
+        )
+      } yield {
+        assert(response.status.isSuccessful, s"Expected 2xx, got ${response.status.value}")
+        assertEquals(response.version, HttpVersion.HTTP_2_0, "Expected HTTP/2 response")
+        assertEquals(response.body.asString(Charset.UTF8), """{"echoed": ""}""")
       }
     }
 

@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, WritableByteChannel}
 
 import net.ghoula.eru.http.TestHelpers.*
+import net.ghoula.eru.prelude.*
 import net.ghoula.eru.{EruRuntime, Result}
 
 /** Tests for HTTP/2 client connection. */
@@ -120,6 +121,125 @@ class H2ClientConnectionSpec extends FunSuite {
     conn.receiveResponse(1, 1024).attempt.unsafeRunSync() match {
       case Result.Failure(H2Error.ConnectionError(H2ErrorCode.EnhanceYourCalm, _)) => ()
       case other => fail(s"expected the completed-response bound to fail the connection, got: $other")
+    }
+  }
+
+  // ============================================================================
+  // Request body framing
+  // ============================================================================
+
+  private def parseFrames(bytes: Array[Byte]): List[H2ParsedFrame] = {
+    val buffer = ByteBuffer.wrap(bytes)
+    val frames = List.newBuilder[H2ParsedFrame]
+    while buffer.hasRemaining do {
+      frames += H2FrameCodec.parseFrame(buffer).assertSuccess
+    }
+    frames.result()
+  }
+
+  test("sendRequest with an empty body array sets END_STREAM on HEADERS and sends no DATA") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+
+    val streamId = conn.sendRequest("POST", "/", "localhost", body = Some(Array.emptyByteArray)).assertSuccess
+    assertEquals(streamId, 1)
+
+    parseFrames(channel.getWrittenData) match {
+      case List(headers: HeadersFrame) =>
+        assertEquals(headers.streamId, 1)
+        assert(headers.isEndStream, "HEADERS must carry END_STREAM for a present-but-empty body")
+        assert(headers.isEndHeaders, "HEADERS must carry END_HEADERS")
+      case other =>
+        fail(s"expected exactly one HEADERS frame, got ${other.map(_.getClass.getSimpleName)}")
+    }
+  }
+
+  test("sendRequest with no body sets END_STREAM on HEADERS and sends no DATA") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+
+    val streamId = conn.sendRequest("POST", "/", "localhost", body = None).assertSuccess
+    assertEquals(streamId, 1)
+
+    parseFrames(channel.getWrittenData) match {
+      case List(headers: HeadersFrame) =>
+        assertEquals(headers.streamId, 1)
+        assert(headers.isEndStream, "HEADERS must carry END_STREAM when body is None")
+        assert(headers.isEndHeaders, "HEADERS must carry END_HEADERS")
+      case other =>
+        fail(s"expected exactly one HEADERS frame, got ${other.map(_.getClass.getSimpleName)}")
+    }
+  }
+
+  test("sendRequest with a non-empty body sends DATA after open HEADERS") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val payload = "hello".getBytes("UTF-8")
+
+    val streamId = conn.sendRequest("POST", "/", "localhost", body = Some(payload)).assertSuccess
+    assertEquals(streamId, 1)
+
+    parseFrames(channel.getWrittenData) match {
+      case List(initial: HeadersFrame, data: DataFrame) =>
+        assertEquals(initial.streamId, 1)
+        assert(!initial.isEndStream, "HEADERS must not carry END_STREAM when DATA follows")
+        assert(initial.isEndHeaders, "HEADERS must carry END_HEADERS")
+        assertEquals(data.streamId, 1)
+        assert(data.data.sameElements(payload), "DATA payload mismatch")
+        assert(data.isEndStream, "final DATA must carry END_STREAM")
+      case other =>
+        fail(s"expected HEADERS and DATA frames, got ${other.map(_.getClass.getSimpleName)}")
+    }
+  }
+
+  test("sendRequest with a multi-frame body ends only the last DATA frame") {
+    val channel = new MockChannel()
+    val conn = H2ClientConnection(channel).assertSuccess
+    val payload = Array.fill[Byte](20000)(0x61.toByte)
+
+    val streamId = conn.sendRequest("POST", "/", "localhost", body = Some(payload)).assertSuccess
+    assertEquals(streamId, 1)
+
+    parseFrames(channel.getWrittenData) match {
+      case List(initial: HeadersFrame, first: DataFrame, last: DataFrame) =>
+        assert(!initial.isEndStream, "HEADERS must not carry END_STREAM when DATA follows")
+        assertEquals(first.data.length, H2Frame.DefaultMaxFrameSize)
+        assert(first.data.forall(_ == 0x61.toByte), "first DATA payload mismatch")
+        assert(!first.isEndStream, "non-final DATA must not carry END_STREAM")
+        assertEquals(last.data.length, payload.length - H2Frame.DefaultMaxFrameSize)
+        assert(last.data.forall(_ == 0x61.toByte), "last DATA payload mismatch")
+        assert(last.isEndStream, "final DATA must carry END_STREAM")
+      case other =>
+        fail(s"expected HEADERS and two DATA frames, got ${other.map(_.getClass.getSimpleName)}")
+    }
+  }
+
+  test("sendRequest with an empty body array sets END_STREAM on the wire") {
+    val status200 = Array(0x88.toByte) // HPACK static-table index 8: :status: 200
+    RawH2Server.withServerObservingRequest { (wire, requestFrames) =>
+      wire.headers(1, status200, endStream = true)
+      val parsed = requestFrames.map(frame => H2FrameCodec.parseFrame(ByteBuffer.wrap(frame)).assertSuccess)
+      val headersFrames = parsed.collect { case headers: HeadersFrame => headers }
+      assertEquals(
+        headersFrames.length,
+        1,
+        s"expected one request HEADERS frame, got ${parsed.map(_.getClass.getSimpleName)}"
+      )
+      val requestHeaders = headersFrames.head
+      assertEquals(requestHeaders.streamId, 1)
+      assert(requestHeaders.isEndStream, "request HEADERS must carry END_STREAM for an empty body")
+      assert(requestHeaders.isEndHeaders, "request HEADERS must carry END_HEADERS")
+      val dataFrames = parsed.collect { case data: DataFrame => data }
+      assert(dataFrames.isEmpty, s"no DATA frame expected for an empty body, got ${dataFrames.length}")
+    } { handle =>
+      val channel = RawH2Server.openClient(handle)
+      try {
+        val conn = H2ClientConnection.connect(channel).assertSuccess
+        val streamId = conn.sendRequest("POST", "/", "localhost", body = Some(Array.emptyByteArray)).assertSuccess
+        assertEquals(streamId, 1)
+        val response = conn.receiveResponse(1, 1024L).timeout(java.time.Duration.ofSeconds(2)).assertSuccess
+        assertEquals(response._1.find(_._1 == ":status").map(_._2), Some("200"))
+      } finally channel.close()
     }
   }
 
