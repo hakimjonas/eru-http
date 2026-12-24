@@ -33,7 +33,7 @@ environment forwarding, restart it with `sbt --client shutdown`.
 
 ## Layout
 
-The test tree contains 43 hostile-gated specs (7 core, 31 server, 5 client);
+The test tree contains 44 hostile-gated specs (7 core, 31 server, 6 client);
 `HostileTestBase` and the client raw-server helpers are support files, not
 gated specs.
 
@@ -92,6 +92,7 @@ eru-http-client/src/test/scala/net/ghoula/eru/http/client/hostile/
   H2ResponseValidationSpec.scala     — HTTP/2 response pseudo-header and header validation
   Http1ClientHostileSpec.scala       — malformed HTTP/1.1 responses against the client parser
   TlsProtocolDowngradeSpec.scala     — TLS protocol and cipher downgrade rejection
+  TlsHostnameMismatchSpec.scala      — TLS hostname verification mismatch rejection
   WebSocketClientHostileSpec.scala   — malformed WebSocket frames against the client
 ```
 
@@ -161,6 +162,7 @@ skipped unless `HOSTILE=true` or `-Dhostile=true`.
 | H2ResponseValidationSpec | Rejects duplicate or missing `:status`, unknown pseudo-header, pseudo-header after a regular header, and uppercase header name. |
 | Http1ClientHostileSpec | Malformed HTTP/1.1 responses: absurd or missing chunked termination, oversized trailers, truncated Content-Length, bytes after body, 1xx skipping and flood bound, bodyless HEAD/204/304 reuse, duplicate Content-Length, obs-fold, invalid header names, status-line limits and numeric validation, chunk extensions, forbidden trailers, `Connection: close` with short body, redirect scheme/host and Location validation, CL+TE conflict, and non-chunked transfer coding. |
 | TlsProtocolDowngradeSpec | Real TLS handshakes: TLS 1.3-only server rejects TLS 1.1; weak CBC cipher rejected by the allowlist. |
+| TlsHostnameMismatchSpec | Matching `localhost` cert succeeds under trust-all plus `verifyHostname = true`; wrong-host cert fails the TLS handshake and the handler does not run. |
 | WebSocketClientHostileSpec | Fragmented message over `maxMessageSize` fails before the fragment is read; second non-final data frame mid-fragmentation is a protocol error; inbound frame over `maxFrameSize` is bounded by `maxMessageSize`; interleaved control frame resumes assembly; invalid close code, non-UTF-8 close reason, and masked server frame are rejected. |
 
 ## Related contract and security specs
