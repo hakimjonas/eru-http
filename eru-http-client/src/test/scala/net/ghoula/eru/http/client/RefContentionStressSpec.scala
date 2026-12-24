@@ -55,7 +55,7 @@ class RefContentionStressSpec extends FunSuite {
     val fibers = (1 to operations).map { i =>
       val (host, port) = hosts(i % hosts.length)
       for {
-        acquired <- pool.acquire(host, port)
+        acquired <- pool.acquire(host, port, "http")
         _ <- pool.release(acquired)
       } yield ()
     }.toList
@@ -93,7 +93,7 @@ class RefContentionStressSpec extends FunSuite {
     val fibers = (1 to operations).map { i =>
       val (host, port) = hosts(i % hosts.length)
       for {
-        acquired <- pool.acquire(host, port)
+        acquired <- pool.acquire(host, port, "http")
         _ <- pool.release(acquired)
       } yield ()
     }.toList
@@ -132,7 +132,7 @@ class RefContentionStressSpec extends FunSuite {
       val (host, port) = hosts(i % hosts.length)
       for {
         start <- Eru.effect(System.nanoTime())
-        acquired <- pool.acquire(host, port)
+        acquired <- pool.acquire(host, port, "http")
         end <- Eru.effect(System.nanoTime())
         _ <- Eru.effect(latencies.add((end - start) / 1_000_000))
         _ <- pool.release(acquired)
@@ -181,7 +181,7 @@ class RefContentionStressSpec extends FunSuite {
         val fibers = (1 to batchSize).map { i =>
           val (host, port) = hosts((batch * batchSize + i) % hosts.length)
           for {
-            acquired <- pool.acquire(host, port)
+            acquired <- pool.acquire(host, port, "http")
             _ <- pool.release(acquired)
           } yield ()
         }.toList

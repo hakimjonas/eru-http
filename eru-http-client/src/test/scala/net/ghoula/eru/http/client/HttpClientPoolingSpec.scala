@@ -2,11 +2,13 @@ package net.ghoula.eru.http.client
 
 import munit.{FunSuite, Location}
 
+import java.nio.file.{Files, Path}
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
+import net.ghoula.eru.http.server.{HttpServer, HttpServerConfig, RequestHandler}
 import net.ghoula.eru.prelude.*
 
 /** Integration tests for HTTP client connection pooling.
@@ -25,7 +27,15 @@ class HttpClientPoolingSpec extends FunSuite {
 
   given runtime: EruRuntime = EruRuntime.shared
 
+  private var keystore: Option[(Path, String)] = None
+
+  override def beforeAll(): Unit = {
+    keystore = Some(TestKeystores.generateSelfSignedKeystore())
+    super.beforeAll()
+  }
+
   override def afterAll(): Unit = {
+    keystore.foreach { case (path, _) => Files.deleteIfExists(path): Unit }
     try {
       EruRuntime.shared.cleanup()
     } catch {
@@ -33,6 +43,37 @@ class HttpClientPoolingSpec extends FunSuite {
     }
     super.afterAll()
   }
+
+  private def dualProtocolClientConfig: HttpClientConfig =
+    HttpClientConfig.default.withInsecureTls.copy(connectTimeout = 2.seconds, requestTimeout = 5.seconds)
+
+  private def withDualProtocolBackends[A](tlsBody: String, plainBody: String)(
+    use: (Int, DualProtocolForwarder) => A
+  ): A = {
+    val (keyStorePath, password) = keystore.getOrElse(fail("TLS keystore was not initialized"))
+    val tlsConfig = TlsConfig.default
+      .copy(keyStorePath = Some(keyStorePath.toString), keyStorePassword = Some(password))
+    val tlsHandler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.text(tlsBody)))
+    val serverConfig = HttpServerConfig.localhost.withPort(0).withTls(tlsConfig)
+    val plain = TestHttpServer.simple(body = plainBody)
+    try {
+      val tlsServer = HttpServer.create(serverConfig, tlsHandler).assertSuccess
+      try {
+        val tlsAddress = tlsServer.start.assertSuccess
+        val forwarder = new DualProtocolForwarder(plain.port, tlsAddress.port)
+        try use(forwarder.port, forwarder)
+        finally forwarder.close()
+      } finally tlsServer.shutdown.assertSuccess
+    } finally plain.shutdown()
+  }
+
+  private def responseBodyText(response: Response[Body]): Eru[HttpError, String] =
+    response.body match {
+      case Body.Stream(chunks, _, _) => chunks.flatMap(_.toBytes).map(_.asString(Charset.UTF8))
+      case Body.Binary(bytes, _) => Eru.succeed(bytes.asString(Charset.UTF8))
+      case Body.Text(value, _, _) => Eru.succeed(value)
+      case Body.Empty => Eru.succeed("")
+    }
 
   extension [E, A](eru: Eru[E, A]) {
     def assertSuccess(using loc: Location): A = {
@@ -396,6 +437,73 @@ class HttpClientPoolingSpec extends FunSuite {
       client.shutdown.unsafeRunSync()
     } finally {
       server.shutdown()
+    }
+  }
+
+  test("HttpClient - http then https on one host:port do not share a pooled connection") {
+    withDualProtocolBackends(tlsBody = "tls-backend", plainBody = "plain-backend") { (port, forwarder) =>
+      val httpRequest = Request.get(Uri.parse(s"http://localhost:$port/").assertSuccess)
+      val httpsRequest = Request.get(Uri.parse(s"https://localhost:$port/").assertSuccess)
+
+      val (httpResponse, httpsResponse) = HttpClient
+        .scoped(dualProtocolClientConfig) { client =>
+          for {
+            httpResponse <- client.send(httpRequest)
+            httpsResponse <- client.send(httpsRequest)
+          } yield (httpResponse, httpsResponse)
+        }
+        .assertSuccess
+
+      assertEquals(httpResponse.status, StatusCode.Ok)
+      assertEquals(httpResponse.body.asString(Charset.UTF8), "plain-backend")
+      assertEquals(httpsResponse.status, StatusCode.Ok)
+      assertEquals(httpsResponse.body.asString(Charset.UTF8), "tls-backend")
+      assertEquals(forwarder.acceptedConnections, 2)
+    }
+  }
+
+  test("HttpClient - https then http on one host:port do not share a pooled connection") {
+    withDualProtocolBackends(tlsBody = "tls-backend", plainBody = "plain-backend") { (port, forwarder) =>
+      val httpsRequest = Request.get(Uri.parse(s"https://localhost:$port/").assertSuccess)
+      val httpRequest = Request.get(Uri.parse(s"http://localhost:$port/").assertSuccess)
+
+      // HTTP/1.1 on both requests so the pooled HTTPS connection is the candidate for reuse.
+      val http1Config = dualProtocolClientConfig.copy(enableHttp2 = false)
+      val (httpsResponse, httpResponse) = HttpClient
+        .scoped(http1Config) { client =>
+          for {
+            httpsResponse <- client.send(httpsRequest)
+            httpResponse <- client.send(httpRequest)
+          } yield (httpsResponse, httpResponse)
+        }
+        .assertSuccess
+
+      assertEquals(httpsResponse.status, StatusCode.Ok)
+      assertEquals(httpsResponse.body.asString(Charset.UTF8), "tls-backend")
+      assertEquals(httpResponse.status, StatusCode.Ok)
+      assertEquals(httpResponse.body.asString(Charset.UTF8), "plain-backend")
+      assertEquals(forwarder.acceptedConnections, 2)
+    }
+  }
+
+  test("HttpClient - streaming responses mix https then http on one host:port") {
+    withDualProtocolBackends(tlsBody = "tls-backend", plainBody = "plain-backend") { (port, forwarder) =>
+      val httpsRequest = Request.get(Uri.parse(s"https://localhost:$port/").assertSuccess)
+      val httpRequest = Request.get(Uri.parse(s"http://localhost:$port/").assertSuccess)
+      val streamingConfig = dualProtocolClientConfig.copy(enableHttp2 = false)
+
+      val (httpsBody, httpBody) = HttpClient
+        .scoped(streamingConfig) { client =>
+          for {
+            httpsBody <- client.withStreamingResponse(httpsRequest)(responseBodyText)
+            httpBody <- client.withStreamingResponse(httpRequest)(responseBodyText)
+          } yield (httpsBody, httpBody)
+        }
+        .assertSuccess
+
+      assertEquals(httpsBody, "tls-backend")
+      assertEquals(httpBody, "plain-backend")
+      assertEquals(forwarder.acceptedConnections, 2)
     }
   }
 

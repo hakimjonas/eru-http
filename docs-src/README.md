@@ -62,7 +62,7 @@ program.unsafeRunSync()
 
 The core module contains the validated HTTP model. `Method`, `StatusCode`, `HeaderName`, `HeaderValue`, `Uri`, and `Port` are opaque types with constructors that reject invalid values; there is no unvalidated way to build them outside the `private[http]` boundary. `Request` and `Response` validate method/body combinations and forbidden header combinations before transmission.
 
-The client and server are thin layers over the model. The server accepts connections on virtual threads, frames HTTP/1.1 and HTTP/2 (over TLS with ALPN), and hands each request to a `RequestHandler`. Middleware transforms handlers: `Middleware.compression`, `cors`, `auth`, `bearerAuth`, `requestId`, `errorHandlerDefault`, and conditional application via `when`, `forPath`, and `forMethod`. The client pools connections per host, reuses TLS sessions and HTTP/2 connections across requests, and applies request and response interceptors.
+The client and server are thin layers over the model. The server accepts connections on virtual threads, frames HTTP/1.1 and HTTP/2 (over TLS with ALPN), and hands each request to a `RequestHandler`. Middleware transforms handlers: `Middleware.compression`, `cors`, `auth`, `bearerAuth`, `requestId`, `errorHandlerDefault`, and conditional application via `when`, `forPath`, and `forMethod`. The client pools connections per scheme, host, and port, reuses TLS sessions and HTTP/2 connections across requests, and applies request and response interceptors.
 
 Streaming bodies are `ChunkStream` values with backpressure, shared by client and server. WebSocket support (RFC 6455) covers both sides, including the server-side ping/pong watchdog.
 
