@@ -81,9 +81,16 @@ object CompleteApp {
               Eru.succeed(Response.badRequest(Body.text("article text is required")))
             } else {
               articles.add(text.trim)
-              Eru.succeed(
-                Response(status = StatusCode.Created, headers = Headers.empty, body = Body.text(s"stored: $text"))
-              )
+              for
+                location <- Uri
+                  .parse("/articles")
+                  .mapError(HttpError.InvalidUri.apply)
+                created <- Response
+                  .created(location, Body.text(s"stored: $text"))
+                  .mapError(e =>
+                    HttpError.InvalidResponse(InvalidResponse(s"invalid 201 response: $e", "RFC 9110 Section 15"))
+                  )
+              yield created
             }
           }
 

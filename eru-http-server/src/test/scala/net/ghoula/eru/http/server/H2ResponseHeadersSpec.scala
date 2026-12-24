@@ -247,7 +247,6 @@ class H2ResponseHeadersSpec extends FunSuite {
         "X-Nominated" -> "hidden",
         "te" -> "trailers",
         "content-type" -> "text/plain",
-        "content-length" -> body.getBytes(UTF_8).length.toString,
         "cache-control" -> "no-cache",
         "x-allowed" -> "yes",
         "x-custom" -> "kept",
@@ -279,7 +278,6 @@ class H2ResponseHeadersSpec extends FunSuite {
       resp.regularHeaders,
       List(
         ("cache-control", "no-cache"),
-        ("content-length", body.getBytes(UTF_8).length.toString),
         ("content-type", "text/plain"),
         ("te", "trailers"),
         ("x-allowed", "yes"),
@@ -288,6 +286,28 @@ class H2ResponseHeadersSpec extends FunSuite {
       ),
       s"unexpected regular headers: ${resp.decodedHeaders}"
     )
+  }
+
+  test("HTTP/2 response preserves Content-Length on a valid fixed response") {
+    val body = "fixed body"
+    val responseHeaders = headersFrom(
+      List(
+        "content-length" -> body.getBytes(UTF_8).length.toString,
+        "x-allowed" -> "yes"
+      )
+    )
+    val handler: RequestHandler = _ => Eru.succeed(Response(StatusCode.Ok, responseHeaders, Body.text(body)))
+
+    val resp = performGet(handler)
+
+    assertEquals(resp.status, Some(200), s"expected 200; frames: ${describe(resp.frames)}")
+    assertEquals(
+      resp.header("content-length"),
+      Some(body.getBytes(UTF_8).length.toString),
+      s"unexpected headers: ${resp.decodedHeaders}"
+    )
+    assertEquals(resp.headerValues("x-allowed"), List("yes"), s"unexpected headers: ${resp.decodedHeaders}")
+    assertEquals(resp.bodyText, body, s"unexpected body; frames: ${describe(resp.frames)}")
   }
 
   test("HTTP/2 response removes te headers whose trimmed value is not exactly trailers") {

@@ -561,7 +561,11 @@ private[server] final class NativeHttpServer(
     }
   }
 
-  /** Convert, validate, dispatch and respond to one HTTP/2 request. */
+  /** Convert, dispatch, and respond to one HTTP/2 request.
+    *
+    * Handler responses are validated with `Response.validate` before writing. An invalid handler
+    * response answers 500 through `errorToResponse` with valid headers and body.
+    */
   private def handleH2Request(
     h2conn: H2ServerConnection,
     rawSocket: SocketChannel,
@@ -594,28 +598,36 @@ private[server] final class NativeHttpServer(
       }
 
       responseEffect.flatMap { response =>
-        val resolvedEffect = response.body match {
-          case Body.Stream(_, _, _) =>
-            errorToResponse(
-              HttpError.InvalidResponse(
-                InvalidResponse("Streaming responses are not supported over HTTP/2", "RFC 9113")
-              )
-            )
-          case _ => Eru.succeed(response)
-        }
-
-        resolvedEffect.flatMap { resolved =>
-          val statusCode = resolved.status.value
-          val responseHeaders = resolved.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
-
-          val bodyBytes = resolved.body match {
-            case Body.Empty => None
-            case t: Body.Text => Some(t.bytes.unsafeArray)
-            case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
-            case Body.Stream(_, _, _) => None
+        val validatedEffect: Eru[HttpError, Response[Body]] =
+          response.validate.attempt.flatMap {
+            case Result.Success(valid) => Eru.succeed(valid)
+            case Result.Failure(invalid) => errorToResponse(HttpError.InvalidResponse(invalid))
           }
 
-          h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
+        validatedEffect.flatMap { validated =>
+          val resolvedEffect = validated.body match {
+            case Body.Stream(_, _, _) =>
+              errorToResponse(
+                HttpError.InvalidResponse(
+                  InvalidResponse("Streaming responses are not supported over HTTP/2", "RFC 9113")
+                )
+              )
+            case _ => Eru.succeed(validated)
+          }
+
+          resolvedEffect.flatMap { resolved =>
+            val statusCode = resolved.status.value
+            val responseHeaders = resolved.headers.toList.map { case (name, value) => (name.toLowerCase, value) }
+
+            val bodyBytes = resolved.body match {
+              case Body.Empty => None
+              case t: Body.Text => Some(t.bytes.unsafeArray)
+              case Body.Binary(bytes, _) => Some(bytes.unsafeArray)
+              case Body.Stream(_, _, _) => None
+            }
+
+            h2conn.sendResponse(streamId, statusCode, responseHeaders, bodyBytes).mapError(h2ErrorToHttpError)
+          }
         }
       }
     }
@@ -1022,6 +1034,12 @@ private[server] final class NativeHttpServer(
     * interrupted write cannot strand the process-global entry. If the handler fails or answers
     * anything else, `dropPendingFor` reclaims whatever the handler may have registered for this
     * request (a wrapping middleware can discard a marked 101 after the insert).
+    *
+    * Handler responses are validated with `Response.validate` before writing. An invalid response
+    * (a body on 1xx/204/304/205, a missing required header, or `Content-Length` together with
+    * `Transfer-Encoding`) answers 500 through `errorToResponse`, with framing prepared by
+    * `addConnectionHeader`; the error response is not revalidated, and the WebSocket upgrade guard
+    * uses the final response.
     */
   private def runHandlerAndWrite(
     request: Request[Body],
@@ -1048,11 +1066,17 @@ private[server] final class NativeHttpServer(
         case Result.Failure(httpError: HttpError) => errorToResponse(httpError)
       }
 
-      response <- addConnectionHeader(handlerRequest, baseResponse).attempt.flatMap {
+      framed <- addConnectionHeader(handlerRequest, baseResponse).attempt.flatMap {
         case Result.Success(resp) => Eru.succeed(resp)
         case Result.Failure(error @ HttpError.InvalidResponse(_)) =>
           errorToResponse(error).flatMap(addConnectionHeader(handlerRequest, _))
         case Result.Failure(error) => Eru.fail(error)
+      }
+
+      response <- framed.validate.attempt.flatMap {
+        case Result.Success(valid) => Eru.succeed(valid)
+        case Result.Failure(invalid) =>
+          errorToResponse(HttpError.InvalidResponse(invalid)).flatMap(addConnectionHeader(handlerRequest, _))
       }
 
       requestBodyUnconsumed = bodyTracker.exists(tracker => !tracker.isCleanlyConsumed)
