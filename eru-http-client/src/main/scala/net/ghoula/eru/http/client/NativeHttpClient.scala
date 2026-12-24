@@ -703,7 +703,7 @@ private[client] final class NativeHttpClient(
       reader <- getHttp1Reader(conn, channel, isHttps)
       _ <- Eru.effect { reader.readTimeoutMillis = perReadTimeoutMillis }
         .mapError(e => HttpError.NetworkError(s"Failed to set read timeout: ${e.getMessage}", Some(e)))
-      parsed <- parseHttp1Response(reader, requestWithDefaults.method)
+      parsed <- parseHttp1StreamingResponse(reader, requestWithDefaults.method)
       _ <- updateCookieJar(requestWithDefaults.uri, parsed.headers)
       result <-
         if config.followRedirects && isRedirect(parsed.status) && redirectCount < config.maxRedirects then {
@@ -752,7 +752,7 @@ private[client] final class NativeHttpClient(
                     val updatedHeaders = headersWithoutEncoding.remove(HeaderNames.ContentLength)
                     response.copy(
                       headers = updatedHeaders,
-                      body = Body.Stream(Eru.succeed(adapted), streamBody.contentLength, streamBody.mediaType)
+                      body = Body.Stream(Eru.succeed(adapted), None, streamBody.mediaType)
                     )
                   }
               case _ =>
@@ -947,8 +947,29 @@ private[client] final class NativeHttpClient(
     reader: BufferedSocketReader,
     method: Method
   ): Eru[HttpError, Response[Body]] =
-    HttpParser
-      .parseResponseWithReader(reader, maxBodySize = parserBodyLimit, requestMethod = Some(method))
+    parseHttp1ResponseWith(reader, method, streamFixedBodies = false)
+
+  /** Parse an HTTP/1.1 response for the scoped streaming path, returning a fixed `Content-Length`
+    * body as a live `Body.Stream` before the full body is read, then validate it with
+    * `Response.validate`. Raw and decompressed caps, timeouts, and failures follow the same mapped
+    * shapes as the materializing path.
+    */
+  private def parseHttp1StreamingResponse(
+    reader: BufferedSocketReader,
+    method: Method
+  ): Eru[HttpError, Response[Body]] =
+    parseHttp1ResponseWith(reader, method, streamFixedBodies = true)
+
+  private def parseHttp1ResponseWith(
+    reader: BufferedSocketReader,
+    method: Method,
+    streamFixedBodies: Boolean
+  ): Eru[HttpError, Response[Body]] = {
+    val parsed =
+      if streamFixedBodies then
+        HttpParser.parseResponseWithReaderStreaming(reader, maxBodySize = parserBodyLimit, requestMethod = Some(method))
+      else HttpParser.parseResponseWithReader(reader, maxBodySize = parserBodyLimit, requestMethod = Some(method))
+    parsed
       .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
       .mapError {
         case _: TimeoutException => HttpError.TimeoutError(s"Read timeout after ${config.requestTimeout}")
@@ -958,6 +979,7 @@ private[client] final class NativeHttpClient(
         case e: Throwable => HttpError.NetworkError(s"Read error: ${e.getMessage}", Some(e))
       }
       .flatMap(response => response.validate.mapError(HttpError.InvalidResponse.apply))
+  }
 
   /** Add Content-Type from the body's declared media type if the header is not already set.
     *

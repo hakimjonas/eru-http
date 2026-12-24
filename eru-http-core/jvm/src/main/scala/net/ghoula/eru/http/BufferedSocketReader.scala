@@ -137,6 +137,29 @@ private[http] final class BufferedSocketReader(
     result
   }
 
+  /** Read up to `maxBytes` currently available bytes, blocking at most once to fill the buffer.
+    *
+    * Returns at least one byte when data is available, and fewer than `maxBytes` when only that
+    * many bytes are buffered or the channel delivered a short read. This is the read-some
+    * counterpart to [[readBytes]] for incrementally streamed fixed-length bodies; it preserves the
+    * existing `readTimeoutMillis` behavior through `fillBuffer`.
+    *
+    * @throws java.io.EOFException
+    *   when the peer closed and no bytes are available
+    */
+  def readUpTo(maxBytes: Int): Array[Byte] = {
+    require(maxBytes > 0, s"maxBytes must be positive, got $maxBytes")
+    if !buffer.hasRemaining then fillBuffer()
+    if !buffer.hasRemaining then {
+      throw new java.io.EOFException("Connection closed while reading body")
+    }
+
+    val count = Math.min(buffer.remaining(), maxBytes)
+    val result = new Array[Byte](count)
+    buffer.get(result)
+    result
+  }
+
   /** Check if there's buffered data available without blocking.
     *
     * This is useful for checking if there are pending frames before making flow control decisions.

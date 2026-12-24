@@ -96,7 +96,7 @@ object HttpParser {
       effectiveHeaders <-
         if isAbsoluteForm && headers.contains(HeaderNames.Host) then overrideHostFromTarget(headers, uri)
         else Eru.succeed(headers)
-      body <- readBodyBuffered(reader, effectiveHeaders, maxBodySize)
+      body <- readBodyBuffered(reader, effectiveHeaders, maxBodySize, streamFixedBodies = false)
       // Body acquisition done: the request is fully framed. Lazy chunked pulls happen after this
       // effect returns, driven by the handler — the caller sets the body-phase deadline for them.
       _ <- Eru.effect(reader.readTimeoutMillis = 0).mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
@@ -189,10 +189,12 @@ object HttpParser {
     * at a message boundary, so callers must close or discard the connection and must not reset or
     * reuse the reader.
     *
-    * Reset the reader between complete responses only, after a fixed body is fully read or a
-    * `Body.Stream` has been fully consumed through its terminating chunk and trailers. `reset()`
-    * preserves unread buffered bytes for the next response and does not change the timeout. The
-    * caller owns the reader and channel.
+    * Reset the reader between complete responses only, after a fixed body is fully read, a fixed
+    * streaming body is consumed to clean `None`, or a chunked `Body.Stream` has been fully consumed
+    * through its terminating chunk and trailers. `reset()` preserves unread buffered bytes for the
+    * next response and does not change the timeout. The caller owns the reader and channel.
+    * [[parseResponseWithReaderStreaming]] is the additive opt-in that returns fixed
+    * `Content-Length` bodies as live streams; this method keeps the materializing default.
     *
     * @param reader
     *   The buffered socket reader to use
@@ -209,6 +211,49 @@ object HttpParser {
     reader: BufferedSocketReader,
     maxBodySize: Int = Int.MaxValue,
     requestMethod: Option[Method] = None
+  ): Eru[HttpError, Response[Body]] =
+    parseResponseWithReaderImpl(reader, maxBodySize, requestMethod, streamFixedBodies = false)
+
+  /** Parse an HTTP response using an existing reader, returning fixed `Content-Length` bodies as
+    * live [[Body.Stream]] values instead of materializing them.
+    *
+    * The framing checks, duplicate `Content-Length` rejection, `Transfer-Encoding` precedence and
+    * conflict rejection, invalid or negative `Content-Length` rejection, bodyless HEAD/204/304
+    * handling, `Content-Length: 0` handling, and declared-length cap check are the same as
+    * [[parseResponseWithReader]]. A non-zero declared length within `maxBodySize` returns after the
+    * status line and headers with `Body.Stream` whose `contentLength` is `Some(declared)` and
+    * `mediaType` is `None`, without reading the body during parse.
+    *
+    * Each stream pull reads at most a bounded chunk of currently available bytes, decrements the
+    * remaining declared length, returns `None` only after exactly the declared bytes are delivered,
+    * and caches a terminal failure per stream step. A socket timeout during a pull fails with
+    * `HttpError.TimeoutError`; EOF or another I/O failure before the declared length fails with
+    * `HttpError.NetworkError`. The stream never reads past the declared length, so bytes belonging
+    * to a following response stay buffered for `reset()` and the next parse. The parser remains raw
+    * and does not call `Response.validate`.
+    *
+    * @param reader
+    *   the buffered socket reader to use
+    * @param maxBodySize
+    *   maximum allowed body size in bytes; a declared length above the cap fails with
+    *   `HttpError.PayloadTooLarge` before any body read or allocation
+    * @param requestMethod
+    *   request method, used to treat HEAD responses as bodyless; 204 and 304 are always bodyless
+    * @return
+    *   an Eru effect containing the parsed response
+    */
+  def parseResponseWithReaderStreaming(
+    reader: BufferedSocketReader,
+    maxBodySize: Int = Int.MaxValue,
+    requestMethod: Option[Method] = None
+  ): Eru[HttpError, Response[Body]] =
+    parseResponseWithReaderImpl(reader, maxBodySize, requestMethod, streamFixedBodies = true)
+
+  private def parseResponseWithReaderImpl(
+    reader: BufferedSocketReader,
+    maxBodySize: Int,
+    requestMethod: Option[Method],
+    streamFixedBodies: Boolean
   ): Eru[HttpError, Response[Body]] = {
     def readFinal(interimSeen: Int): Eru[HttpError, Response[Body]] =
       for {
@@ -230,7 +275,7 @@ object HttpParser {
           } else if isBodyless(requestMethod, status) then {
             Eru.succeed(Response(status, headers, Body.Empty, version))
           } else {
-            readBodyBuffered(reader, headers, maxBodySize)
+            readBodyBuffered(reader, headers, maxBodySize, streamFixedBodies)
               .map(body => Response(status, headers, body, version))
           }
       } yield response
@@ -437,7 +482,8 @@ object HttpParser {
   private def readBodyBuffered(
     reader: BufferedSocketReader,
     headers: Headers,
-    maxBodySize: Int
+    maxBodySize: Int,
+    streamFixedBodies: Boolean
   ): Eru[HttpError, Body] = {
     val contentLengths = headers.get(HeaderNames.ContentLength).getOrElse(Nil)
     val transferEncodings = headers.get(HeaderNames.TransferEncoding).getOrElse(Nil)
@@ -480,6 +526,15 @@ object HttpParser {
               Eru.succeed(Body.Empty)
             } else if length > maxBodySize.toLong then {
               Eru.fail(HttpError.PayloadTooLarge(length, maxBodySize))
+            } else if streamFixedBodies then {
+              val chunkStream = createFixedChunkStream(reader, length)
+              Eru.succeed(
+                Body.Stream(
+                  chunks = Eru.succeed(chunkStream),
+                  contentLength = Some(length),
+                  mediaType = None
+                )
+              )
             } else {
               Eru.effect {
                 val bytes = reader.readBytes(length.toInt)
@@ -520,6 +575,56 @@ object HttpParser {
           else Eru.succeed(length)
         }
     }
+
+  /** Maximum bytes allocated and returned by one fixed-length body stream pull. */
+  private val FixedBodyChunkSize: Int = 8192
+
+  /** Creates a ChunkStream that lazily reads a fixed `Content-Length` body from a
+    * BufferedSocketReader without materializing it.
+    *
+    * Each pull reads up to `FixedBodyChunkSize` bytes currently available from the reader, bounded
+    * by the remaining declared length, and returns as soon as at least one byte is available. The
+    * stream never reads past the declared length and returns `None` only after exactly the declared
+    * bytes have been delivered. A terminal failure is cached per stream step so pulling the same
+    * failed stream value again returns the same `HttpError` without reading more bytes.
+    */
+  private def createFixedChunkStream(
+    reader: BufferedSocketReader,
+    remaining: Long
+  ): ChunkStream = {
+    val terminalFailure = new java.util.concurrent.atomic.AtomicReference[Option[HttpError]](None)
+    ChunkStream.eval {
+      Eru.defer {
+        terminalFailure.get() match {
+          case Some(error) =>
+            Eru.succeed(ChunkStream.fail(error))
+          case None if remaining <= 0L =>
+            Eru.succeed(ChunkStream.Empty)
+          case None =>
+            val toRead = math.min(remaining, FixedBodyChunkSize.toLong).toInt
+            Eru
+              .effect(reader.readUpTo(toRead))
+              .mapError {
+                case e: java.net.SocketTimeoutException =>
+                  HttpError.TimeoutError(s"Request body timeout: ${e.getMessage}")
+                case e: Throwable =>
+                  HttpError.NetworkError(s"Error reading body: ${e.getMessage}", Some(e))
+              }
+              .attempt
+              .map {
+                case Result.Success(bytes) =>
+                  val nextRemaining = remaining - bytes.length.toLong
+                  val chunk = Chunk.fromBytes(Bytes.fromArray(bytes))
+                  if nextRemaining <= 0L then ChunkStream.single(chunk)
+                  else ChunkStream.single(chunk) ++ createFixedChunkStream(reader, nextRemaining)
+                case Result.Failure(error) =>
+                  terminalFailure.compareAndSet(None, Some(error)): Unit
+                  ChunkStream.fail(terminalFailure.get().getOrElse(error))
+              }
+        }
+      }
+    }
+  }
 
   /** Read chunked message body (Transfer-Encoding: chunked) - streaming version
     *
@@ -755,17 +860,21 @@ object HttpParser {
   * `HttpParser.parseResponseWithReader`, so connection reuse keeps buffered bytes across responses.
   * The caller owns the channel; `ResponseReader` never closes it.
   *
-  * Body cap: `parseResponse(maxBodySize, ...)` bounds the response body in bytes. A
+  * Body cap: `parseResponse` and `parseResponseStreaming` bound the response body in bytes. A
   * `Content-Length` payload larger than `maxBodySize` fails with `HttpError.PayloadTooLarge` before
   * any body bytes are read or allocated. A `Transfer-Encoding: chunked` response is returned as
   * `Body.Stream`; the cumulative cap is checked on each `ChunkStream.pull`, and a chunk that
-  * crosses it fails the pull with `HttpError.PayloadTooLarge`. The stream is not buffered.
+  * crosses it fails the pull with `HttpError.PayloadTooLarge`. `parseResponseStreaming` returns a
+  * non-zero fixed `Content-Length` body within the cap as a live `Body.Stream` with
+  * `contentLength = Some(declared)` and `mediaType = None`, without reading body bytes during
+  * parse; `parseResponse` keeps returning `Body.Binary`. None of these streams is buffered as a
+  * whole.
   *
   * Timeout: `readTimeoutMillis` is a per-read socket-level deadline in milliseconds; `0` disables
-  * it. It applies to the status line, headers, a fixed `Content-Length` body, and every later
-  * `Body.Stream.pull` read (chunk-size line, chunk payload, trailers). It stays set on the reader
-  * after `parseResponse` returns, and changing it between pulls updates the live stream deadline.
-  * Expiry surfaces as `HttpError.TimeoutError`.
+  * it. It applies to the status line, headers, a materialized fixed `Content-Length` body, and
+  * every later `Body.Stream.pull` read (chunked chunk-size line, chunk payload, trailers, or a
+  * fixed streaming pull). It stays set on the reader after parsing returns, and changing it between
+  * pulls updates the live stream deadline. Expiry surfaces as `HttpError.TimeoutError`.
   *
   * Timeout enforcement is provided by `BufferedSocketReader` for `SocketChannel` and
   * `SSLSocketChannel`. For an arbitrary `ReadableByteChannel`, the timeout cannot interrupt a
@@ -774,20 +883,23 @@ object HttpParser {
   * Connection state: the channel is not closed when a read times out, but a timed-out response has
   * consumed a partial message and is not at a message boundary. After a timeout the caller must
   * close or discard the connection and must not call `reset()` or reuse the reader. Call `reset()`
-  * only between complete responses, after a fixed body is fully read or a `Body.Stream` has been
-  * fully consumed through its terminating chunk and trailers. `reset()` preserves unread bytes of
-  * the next response, clears line state, and does not reset `readTimeoutMillis`. `hasBufferedData`
-  * exposes the reader's buffered state for callers that need to reject stray bytes. Do not call
-  * `reset()` after a timeout or an incomplete body.
+  * only between complete responses, after a materialized fixed body is fully read, a fixed
+  * streaming body is consumed to clean `None`, or a chunked `Body.Stream` has been fully consumed
+  * through its terminating chunk and trailers. `reset()` preserves unread bytes of the next
+  * response, clears line state, and does not reset `readTimeoutMillis`. `hasBufferedData` exposes
+  * the reader's buffered state for callers that need to reject stray bytes. Do not call `reset()`
+  * after a timeout, an early stop, or an incomplete body.
   *
-  * Chunked stream contract: a `Body.Stream` is consumed linearly through `ChunkStream.pull`, which
-  * returns `Some((chunk, rest))` per chunk, `None` at the clean end, and a typed `HttpError` on
-  * failure (`PayloadTooLarge`, `TimeoutError`, `InvalidRequest`, or `NetworkError`). A failed pull
-  * terminates the stream, and a parser-produced stream caches its terminal failure per stream step
-  * so pulling the same failed stream value again returns the same error without reading further
-  * bytes. Errors are observed only when pulled: a caller that stops early or ignores the stream
-  * never sees a later failure and must discard the connection instead of calling `reset()` or
-  * reusing the reader.
+  * Stream contract: a `Body.Stream` is consumed linearly through `ChunkStream.pull`, which returns
+  * `Some((chunk, rest))` per chunk, `None` at the clean end, and a typed `HttpError` on failure
+  * (`PayloadTooLarge`, `TimeoutError`, `InvalidRequest`, or `NetworkError`). For a fixed streaming
+  * body, `None` arrives only after exactly the declared length, truncation fails with
+  * `NetworkError`, timeout fails with `TimeoutError`, and the stream never reads past the declared
+  * length. A failed pull terminates the stream, and a parser-produced stream caches its terminal
+  * failure per stream step so pulling the same failed stream value again returns the same error
+  * without reading further bytes. Earlier delivered chunks remain delivered. Errors are observed
+  * only when pulled: a caller that stops early or ignores the stream never sees a later failure and
+  * must discard the connection instead of calling `reset()` or reusing the reader.
   */
 final class ResponseReader private[http] (private val reader: BufferedSocketReader) {
 
@@ -806,6 +918,32 @@ final class ResponseReader private[http] (private val reader: BufferedSocketRead
     requestMethod: Option[Method] = None
   ): Eru[HttpError, Response[Body]] =
     HttpParser.parseResponseWithReader(reader, maxBodySize, requestMethod)
+
+  /** Parses the next HTTP/1.1 response, returning a fixed `Content-Length` body as a live
+    * `Body.Stream` instead of materializing it.
+    *
+    * Framing, cap, and bodyless rules match [[parseResponse]]. A non-zero declared length within
+    * `maxBodySize` returns after headers with `Body.Stream` whose `contentLength` is
+    * `Some(declared)` and `mediaType` is `None`, without reading the body during parse. Pulls read
+    * bounded chunks of available bytes, return `None` only after exactly the declared bytes, cache
+    * a terminal failure per stream step, and map timeout to `HttpError.TimeoutError` and premature
+    * EOF or I/O failure to `HttpError.NetworkError`. Call `reset()` only after the fixed stream has
+    * been consumed to clean `None` (or after a bodyless or zero-length response), never after an
+    * early stop, failure, or timeout.
+    *
+    * @param maxBodySize
+    *   maximum body size in bytes; exactly `maxBodySize` is accepted and `maxBodySize + 1` fails
+    *   with `HttpError.PayloadTooLarge` before any read
+    * @param requestMethod
+    *   request method, used to treat HEAD responses as bodyless; 204 and 304 are always bodyless
+    * @return
+    *   an Eru effect containing the parsed response, or a typed `HttpError`
+    */
+  def parseResponseStreaming(
+    maxBodySize: Int = Int.MaxValue,
+    requestMethod: Option[Method] = None
+  ): Eru[HttpError, Response[Body]] =
+    HttpParser.parseResponseWithReaderStreaming(reader, maxBodySize, requestMethod)
 
   /** Per-read socket-level timeout in milliseconds; `0` disables it. */
   def readTimeoutMillis: Int = reader.readTimeoutMillis

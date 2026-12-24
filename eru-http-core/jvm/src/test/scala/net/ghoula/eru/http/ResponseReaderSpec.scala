@@ -5,6 +5,7 @@ import munit.FunSuite
 import java.net.{InetAddress, InetSocketAddress, ServerSocket}
 import java.nio.ByteBuffer
 import java.nio.channels.{ReadableByteChannel, SocketChannel}
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.util.Try
 
@@ -31,6 +32,44 @@ class ResponseReaderSpec extends FunSuite {
 
   private def responseReader(bytes: String): ResponseReader =
     ResponseReader(new MockChannel(bytes.getBytes("UTF-8")))
+
+  /** Channel whose reads are gated by offered byte chunks or an EOF marker. */
+  private final class GatedChannel extends ReadableByteChannel {
+    private val queue = new java.util.concurrent.LinkedBlockingQueue[Option[Array[Byte]]]()
+    private var current: Array[Byte] = Array.emptyByteArray
+    private var offset = 0
+    private var eof = false
+    private val reads = new AtomicInteger(0)
+
+    def offer(bytes: Array[Byte]): Unit = queue.put(Some(bytes))
+    def finish(): Unit = queue.put(None)
+    def readCalls: Int = reads.get()
+
+    override def read(dst: ByteBuffer): Int = {
+      reads.incrementAndGet()
+      if !eof && offset >= current.length then {
+        queue.take() match {
+          case Some(bytes) =>
+            current = bytes
+            offset = 0
+          case None =>
+            eof = true
+            current = Array.emptyByteArray
+            offset = 0
+        }
+      }
+      if eof && offset >= current.length then -1
+      else {
+        val count = math.min(dst.remaining(), current.length - offset)
+        dst.put(current, offset, count)
+        offset += count
+        count
+      }
+    }
+
+    override def isOpen: Boolean = true
+    override def close(): Unit = ()
+  }
 
   /** Runs a local loopback server that writes `partial`, flushes, and holds the connection open
     * until the test releases it (or a bounded fallback delay elapses). The fallback closes the
@@ -309,6 +348,189 @@ class ResponseReaderSpec extends FunSuite {
     second.body match {
       case Body.Binary(bytes, _) => assertEquals(bytes.asString(Charset.UTF8), "world")
       case other => fail(s"Expected Body.Binary, got $other")
+    }
+  }
+
+  // ===== Opt-in fixed-length streaming =====
+
+  test("parseResponseStreaming returns a fixed body stream before body bytes arrive") {
+    val channel = new GatedChannel
+    channel.offer("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".getBytes("US-ASCII"))
+    val reader = ResponseReader(channel)
+
+    val response = reader.parseResponseStreaming().assertSuccess
+    assertEquals(channel.readCalls, 1, "parse must read headers only and not consume body bytes")
+    val stream = response.body match {
+      case streamBody: Body.Stream => streamBody
+      case other => fail(s"Expected Body.Stream, got $other")
+    }
+    assertEquals(stream.contentLength, Some(5L))
+    assertEquals(stream.mediaType, None)
+
+    channel.offer("hello".getBytes("US-ASCII"))
+    val chunks = stream.chunks.assertSuccess
+    val (chunk, rest) = chunks.pull.assertSuccess.getOrElse(fail("Expected the fixed body chunk"))
+    assertEquals(chunk.asString(Charset.UTF8), "hello")
+    assertEquals(rest.pull.assertSuccess, None)
+  }
+
+  test("parseResponseStreaming delivers a split fixed body incrementally in bounded chunks") {
+    val remainder = Array.tabulate[Byte](20000)(i => (i % 251).toByte)
+    val totalLength = 3 + remainder.length
+    val channel = new GatedChannel
+    val reader = ResponseReader(channel, bufferSize = 64, maxLineLength = 256)
+    channel.offer(
+      s"HTTP/1.1 200 OK\r\nContent-Length: $totalLength\r\n\r\n".getBytes("US-ASCII")
+    )
+
+    val response = reader.parseResponseStreaming().assertSuccess
+    val stream = response.body match {
+      case streamBody: Body.Stream => streamBody
+      case other => fail(s"Expected Body.Stream, got $other")
+    }
+    assertEquals(stream.contentLength, Some(totalLength.toLong))
+
+    val chunks = stream.chunks.assertSuccess
+    channel.offer("abc".getBytes("US-ASCII"))
+    val (first, rest) = chunks.pull.assertSuccess.getOrElse(fail("Expected the first fixed chunk"))
+    assertEquals(first.asString(Charset.UTF8), "abc")
+
+    channel.offer(remainder)
+    val out = new java.io.ByteArrayOutputStream()
+    out.write(first.bytes.toArray)
+    var sizes = List(first.bytes.length)
+    var cursor = rest
+    var done = false
+    while !done do {
+      cursor.pull.assertSuccess match {
+        case Some((chunk, next)) =>
+          assert(chunk.bytes.length <= 8192, s"chunk exceeded bound: ${chunk.bytes.length}")
+          sizes = chunk.bytes.length :: sizes
+          out.write(chunk.bytes.toArray)
+          cursor = next
+        case None => done = true
+      }
+    }
+
+    val expected = "abc".getBytes("US-ASCII") ++ remainder
+    assert(java.util.Arrays.equals(out.toByteArray, expected), "streamed fixed body bytes diverged")
+    assert(sizes.length > 1, "body larger than the reader buffer must span multiple pulls")
+    assert(sizes.forall(_ <= 8192), s"pull sizes exceeded bound: $sizes")
+  }
+
+  test("parseResponseStreaming keeps HEAD, 204, 304, and Content-Length 0 bodyless") {
+    val head = responseReader("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+      .parseResponseStreaming(requestMethod = Some(Method.HEAD))
+      .assertSuccess
+    assertEquals(head.body, Body.Empty)
+    val noContent = responseReader("HTTP/1.1 204 No Content\r\nContent-Length: 100\r\n\r\n")
+      .parseResponseStreaming()
+      .assertSuccess
+    assertEquals(noContent.body, Body.Empty)
+    val notModified = responseReader("HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n")
+      .parseResponseStreaming()
+      .assertSuccess
+    assertEquals(notModified.body, Body.Empty)
+    val zero = responseReader("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+      .parseResponseStreaming()
+      .assertSuccess
+    assertEquals(zero.body, Body.Empty)
+  }
+
+  test("parseResponseStreaming stops at the declared length and reset preserves the next response") {
+    val raw =
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello" +
+        "HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\nsecond"
+    val reader = responseReader(raw)
+    reader.readTimeoutMillis = 123
+
+    val first = reader.parseResponseStreaming().assertSuccess
+    val stream = first.body match {
+      case streamBody: Body.Stream => streamBody
+      case other => fail(s"Expected Body.Stream, got $other")
+    }
+    assertEquals(stream.contentLength, Some(5L))
+    assertEquals(stream.toBytes.assertSuccess.asString(Charset.UTF8), "hello")
+    assert(reader.hasBufferedData, "next response bytes must remain buffered after the declared body")
+
+    reader.reset()
+    assertEquals(reader.readTimeoutMillis, 123, "reset must not clear the read timeout")
+
+    val second = reader.parseResponse().assertSuccess
+    assertEquals(second.status, StatusCode.Created)
+    second.body match {
+      case Body.Binary(bytes, _) => assertEquals(bytes.asString(Charset.UTF8), "second")
+      case other => fail(s"Expected Body.Binary, got $other")
+    }
+    assertEquals(reader.hasBufferedData, false)
+  }
+
+  test("parseResponseStreaming rejects over-cap Content-Length before reading or allocating") {
+    val headerChannel = new GatedChannel
+    headerChannel.offer("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n".getBytes("US-ASCII"))
+    val error = ResponseReader(headerChannel).parseResponseStreaming(maxBodySize = 5).assertFailure
+    error match {
+      case HttpError.PayloadTooLarge(declared, max) =>
+        assertEquals(declared, 6L)
+        assertEquals(max, 5)
+      case other => fail(s"Expected PayloadTooLarge, got $other")
+    }
+    assertEquals(headerChannel.readCalls, 1, "over-cap parse must not read body bytes")
+
+    val largeChannel = new GatedChannel
+    largeChannel.offer("HTTP/1.1 200 OK\r\nContent-Length: 2147483648\r\n\r\n".getBytes("US-ASCII"))
+    val largeError = ResponseReader(largeChannel).parseResponseStreaming(maxBodySize = 5).assertFailure
+    largeError match {
+      case HttpError.PayloadTooLarge(declared, max) =>
+        assertEquals(declared, 2147483648L)
+        assertEquals(max, 5)
+      case other => fail(s"Expected PayloadTooLarge for > Int.MaxValue length, got $other")
+    }
+    assertEquals(largeChannel.readCalls, 1, "over-cap parse must not read body bytes")
+  }
+
+  test("parseResponseStreaming fails a truncated fixed body with NetworkError and caches the failure") {
+    val channel = new GatedChannel
+    channel.offer("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".getBytes("US-ASCII"))
+    val reader = ResponseReader(channel)
+    val response = reader.parseResponseStreaming().assertSuccess
+    val stream = response.body match {
+      case streamBody: Body.Stream => streamBody.chunks.assertSuccess
+      case other => fail(s"Expected Body.Stream, got $other")
+    }
+
+    channel.offer("ab".getBytes("US-ASCII"))
+    channel.finish()
+    val (first, rest) = stream.pull.assertSuccess.getOrElse(fail("Expected the partial fixed chunk"))
+    assertEquals(first.asString(Charset.UTF8), "ab")
+    val firstFailure = rest.pull.assertFailure
+    firstFailure match {
+      case _: HttpError.NetworkError => ()
+      case other => fail(s"Expected NetworkError on truncated fixed body, got $other")
+    }
+    val readsAfterFailure = channel.readCalls
+    val secondFailure = rest.pull.assertFailure
+    assertEquals(secondFailure, firstFailure)
+    assertEquals(channel.readCalls, readsAfterFailure, "cached fixed failure must not read further bytes")
+  }
+
+  test("fixed-body streaming pull timeout fails with TimeoutError and leaves the channel open") {
+    withStallingServer("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab") { (reader, channel) =>
+      val response = reader.parseResponseStreaming().assertSuccess
+      val stream = response.body match {
+        case streamBody: Body.Stream => streamBody.chunks.assertSuccess
+        case other => fail(s"Expected Body.Stream, got $other")
+      }
+      val (first, rest) = stream.pull.assertSuccess.getOrElse(fail("Expected the partial fixed chunk"))
+      assertEquals(first.asString(Charset.UTF8), "ab")
+
+      reader.readTimeoutMillis = 200
+      val error = rest.pull.assertFailure
+      error match {
+        case _: HttpError.TimeoutError => ()
+        case other => fail(s"Expected TimeoutError during fixed pull, got $other")
+      }
+      assert(channel.isOpen, "socket-level timeout must leave the channel open")
     }
   }
 }

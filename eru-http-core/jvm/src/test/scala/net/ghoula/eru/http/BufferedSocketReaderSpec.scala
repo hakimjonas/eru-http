@@ -78,6 +78,28 @@ class BufferedSocketReaderSpec extends FunSuite {
     assertEquals(new String(bytes), "Hello")
   }
 
+  test("readUpTo returns available bytes without filling to maxBytes") {
+    val reader = new BufferedSocketReader(new MockChannel("hello".getBytes))
+    assertEquals(new String(reader.readUpTo(64)), "hello")
+  }
+
+  test("readUpTo bounds each read by maxBytes and throws EOFException at end of stream") {
+    val reader = new BufferedSocketReader(new MockChannel("abcdefghij".getBytes))
+    assertEquals(new String(reader.readUpTo(4)), "abcd")
+    assertEquals(new String(reader.readUpTo(4)), "efgh")
+    assertEquals(new String(reader.readUpTo(4)), "ij")
+    intercept[java.io.EOFException] {
+      reader.readUpTo(4)
+    }
+  }
+
+  test("readUpTo throws EOFException when the channel is already closed") {
+    val reader = new BufferedSocketReader(new MockChannel(Array.emptyByteArray))
+    intercept[java.io.EOFException] {
+      reader.readUpTo(8)
+    }
+  }
+
   // ===== Pipelining preservation tests =====
 
   test("reset preserves unconsumed bytes for HTTP/1.1 pipelining") {

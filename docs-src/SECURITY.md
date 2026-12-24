@@ -196,7 +196,7 @@ PROXY-protocol + XFF resolution rules:
 | Bounded direct-buffer pool (cap: `maxConnections` × 4 KB) | Enforced | `HttpClientConfig.maxConnections` | `ConnectionPoolSpec` (buffer reuse); `ConnectionPool` sizes the pool from `maxConnections` |
 | Per-host connection semaphore + global semaphore (FIFO fair) | Enforced | `maxConnections`, `maxConnectionsPerHost` | `HttpClientPoolingSpec` (per-host and global limits), `RefContentionStressSpec` (contention stress) |
 | TLS hostname verification on by default | Enforced | `TlsConfig.verifyHostname` | Client TLS path (`SSLSocketChannel.scala`); no hostname-mismatch test yet (deferred, D-15) |
-| Bounded response bodies, raw and decompressed (64 MiB each by default) | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes` | `CompressionSpec`, `ResponseSizeLimitSpec` |
+| Bounded response bodies, raw and decompressed (64 MiB each by default); fixed streaming declared cap checks before allocation, fixed truncation failure, fixed pull timeout, and failed or unconsumed stream cleanup | Enforced | `HttpClientConfig.maxResponseBytes`, `maxDecompressedBytes` | `CompressionSpec`, `ResponseSizeLimitSpec`, `ResponseReaderSpec`, `HttpClientStreamingSpec` |
 | Credentials stripped on cross-origin redirects (`Authorization`, `Proxy-Authorization`, explicit `Cookie`) | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 | Redirected requests regenerate Host from the new target URI | Enforced | (automatic) | `HttpClientSpec`, `HttpClientRedirectSpec` redirect tests |
 

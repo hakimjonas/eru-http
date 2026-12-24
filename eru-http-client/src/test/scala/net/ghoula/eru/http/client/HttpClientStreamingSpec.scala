@@ -491,7 +491,7 @@ class HttpClientStreamingSpec extends FunSuite {
     }
   }
 
-  test("HttpClient - fixed Content-Length materializes Body.Binary and bodyless responses arrive as Body.Empty") {
+  test("HttpClient - fixed Content-Length streams Body.Stream and bodyless responses arrive as Body.Empty") {
     withRawServer { (request, exchange) =>
       request.path match {
         case "/fixed" =>
@@ -517,7 +517,10 @@ class HttpClientStreamingSpec extends FunSuite {
               text <- response.body match {
                 case Body.Binary(bytes, _) => Eru.succeed(s"Binary:${bytes.asString(Charset.UTF8)}")
                 case Body.Empty => Eru.succeed("Empty")
-                case Body.Stream(_, _, _) => Eru.fail(HttpError.ProtocolError("unexpected stream", "test"))
+                case Body.Stream(chunks, contentLength, _) =>
+                  chunks
+                    .flatMap(_.toBytes)
+                    .map(bytes => s"Stream(${contentLength.getOrElse("none")}):${bytes.asString(Charset.UTF8)}")
                 case other => Eru.succeed(other.toString)
               }
               _ <- Eru.effect {
@@ -531,15 +534,225 @@ class HttpClientStreamingSpec extends FunSuite {
           _ <- call("/head", Method.HEAD)
           _ <- call("/no-content")
           _ <- call("/not-modified")
-        } yield ()
+          sent <- client.send(Request.get(uri(url + "/fixed")))
+        } yield sent.body.asString(Charset.UTF8)
       }
 
-      awaitSuccess(result)
+      assertEquals(awaitSuccess(result), "hello")
       assertEquals(
         observed.get(),
-        List("/fixed" -> "Binary:hello", "/head" -> "Empty", "/no-content" -> "Empty", "/not-modified" -> "Empty")
+        List(
+          "/fixed" -> "Stream(5):hello",
+          "/head" -> "Empty",
+          "/no-content" -> "Empty",
+          "/not-modified" -> "Empty"
+        )
       )
       assertEquals(server.connections, 1)
+    }
+  }
+
+  test("HttpClient - fixed Content-Length streaming invokes callback before the server sends the remainder") {
+    val releaseServer = new CountDownLatch(1)
+    val callbackStarted = new AtomicBoolean(false)
+    val serverTimedOut = new AtomicBoolean(false)
+    val firstChunkBeforeRelease = new AtomicReference[String]("")
+    val capturedStatus = new AtomicReference[StatusCode](StatusCode.Ok)
+    val capturedVersion = new AtomicReference[HttpVersion](HttpVersion.HTTP_1_0)
+    val capturedBodyKind = new AtomicReference[String]("")
+    val capturedContentLength = new AtomicReference[Option[Long]](None)
+    val capturedContentType = new AtomicReference[Option[String]](None)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/fixed-latch" then {
+        exchange.write(
+          "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nfirst-"
+        )
+        if !releaseServer.await(2, TimeUnit.SECONDS) then serverTimedOut.set(true)
+        exchange.write("second")
+      }
+    } { server =>
+      val result = runGuarded(HttpClientConfig.default) { client =>
+        client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/fixed-latch"))) { response =>
+          capturedStatus.set(response.status)
+          capturedVersion.set(response.version)
+          capturedBodyKind.set(response.body.getClass.getSimpleName)
+          capturedContentType.set(response.headers.getFirst(HeaderNames.ContentType).map(_.value))
+          response.body match {
+            case streamBody: Body.Stream =>
+              capturedContentLength.set(streamBody.contentLength)
+              streamBody.chunks.flatMap { stream =>
+                stream.pull.flatMap {
+                  case Some((chunk, rest)) =>
+                    callbackStarted.set(true)
+                    firstChunkBeforeRelease.set(chunk.asString(Charset.UTF8))
+                    releaseServer.countDown()
+                    rest.toBytes.map(bytes => chunk.asString(Charset.UTF8) + bytes.asString(Charset.UTF8))
+                  case None =>
+                    releaseServer.countDown()
+                    Eru.fail(HttpError.ProtocolError("expected a first chunk before release", "test"))
+                }
+              }
+            case other =>
+              releaseServer.countDown()
+              Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      assertEquals(awaitSuccess(result), "first-second")
+      assert(!serverTimedOut.get(), "server latch expired, so the callback was not invoked headers-first")
+      assert(callbackStarted.get(), "callback did not run before the server released the rest of the body")
+      assertEquals(firstChunkBeforeRelease.get(), "first-")
+      assertEquals(capturedStatus.get(), StatusCode.Ok)
+      assertEquals(capturedVersion.get(), HttpVersion.HTTP_1_1)
+      assertEquals(capturedBodyKind.get(), "Stream")
+      assertEquals(capturedContentLength.get(), Some(12L))
+      assertEquals(capturedContentType.get(), Some("text/plain"))
+    }
+  }
+
+  test("HttpClient - fixed streaming clean consumption reuses the connection and restores the reader timeout") {
+    withRawServer { (request, exchange) =>
+      request.path match {
+        case "/fixed" =>
+          exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+        case "/slow" =>
+          exchange.write(chunkedHeaders)
+          exchange.writeChunk("a")
+          Thread.sleep(500)
+          exchange.writeChunk("b")
+          exchange.finishChunks()
+      }
+    } { server =>
+      val config = HttpClientConfig.default.copy(requestTimeout = 300.millis).withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/fixed"))) {
+            streamText
+          }
+          second <- client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/fixed"))) {
+            streamText
+          }
+          third <- client.send(Request.get(uri(s"http://localhost:${server.port}/slow")))
+        } yield (first, second, third.body.asString(Charset.UTF8))
+      }
+
+      assertEquals(awaitSuccess(result), ("hello", "hello", "ab"))
+      assertEquals(server.connections, 1, "clean fixed streaming consumption must release the connection for reuse")
+      assertEquals(server.requests, 3)
+    }
+  }
+
+  test("HttpClient - redirect with a fixed intermediate body delivers a fixed streaming final response and cookies") {
+    val callbackCount = callbacks()
+    val observedCookie = new AtomicReference[Option[String]](None)
+
+    withRawServer { (request, exchange) =>
+      request.path match {
+        case "/start" =>
+          exchange.write(
+            "HTTP/1.1 302 Found\r\nLocation: /final\r\nSet-Cookie: route=final; Path=/\r\n" +
+              "Content-Length: 4\r\n\r\nskip"
+          )
+        case "/final" =>
+          observedCookie.set(request.header("cookie"))
+          exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nfinal!!")
+        case _ =>
+          exchange.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+      }
+    } { server =>
+      val jar = CookieJar.inMemory.assertSuccess
+      val config = HttpClientConfig.default
+        .copy(cookieJar = Some(jar))
+        .withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/start"))) { response =>
+          callbackCount.incrementAndGet()
+          response.body match {
+            case streamBody: Body.Stream =>
+              streamBody.chunks
+                .flatMap(_.toBytes)
+                .map(bytes => (response.status, streamBody.contentLength, bytes.asString(Charset.UTF8)))
+            case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      assertEquals(awaitSuccess(result), (StatusCode.Ok, Some(7L), "final!!"))
+      assertEquals(callbackCount.get(), 1)
+      assertEquals(server.requests, 2)
+      assertEquals(server.connections, 2, "the intermediate fixed redirect connection must be removed, not reused")
+      assertEquals(observedCookie.get(), Some("route=final"))
+    }
+  }
+
+  test(
+    "HttpClient - response interceptor sees fixed responses as Body.Stream and reuse follows underlying consumption"
+  ) {
+    val seenKinds = new AtomicReference[List[String]](Nil)
+    val seenLengths = new AtomicReference[List[Option[Long]]](Nil)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/unconsumed" || request.path == "/consumed" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nunderlying")
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      def record(response: Response[Body]): Unit = {
+        seenKinds.set(seenKinds.get() :+ response.body.getClass.getSimpleName)
+        response.body match {
+          case streamBody: Body.Stream =>
+            seenLengths.set(seenLengths.get() :+ streamBody.contentLength)
+          case _ => seenLengths.set(seenLengths.get() :+ None)
+        }
+      }
+      val unconsumedInterceptor: ResponseInterceptor = response => {
+        record(response)
+        Eru.succeed(response.copy(body = Body.Text("replaced-unconsumed")))
+      }
+      val consumedInterceptor: ResponseInterceptor = response => {
+        record(response)
+        response.body match {
+          case streamBody: Body.Stream =>
+            streamBody.chunks
+              .flatMap(_.toBytes)
+              .map(_ => response.copy(body = Body.Text("replaced-consumed")))
+          case _ => Eru.succeed(response.copy(body = Body.Text("replaced-consumed")))
+        }
+      }
+
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          unconsumed <- client
+            .withResponseInterceptor(unconsumedInterceptor)
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/unconsumed"))) {
+              streamText
+            }
+            .attempt
+          consumed <- client
+            .withResponseInterceptor(consumedInterceptor)
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/consumed"))) {
+              streamText
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (unconsumed, consumed, next)
+      }
+
+      val (unconsumed, consumed, next) = awaitSuccess(result)
+      assertEquals(expectSuccess(unconsumed), "replaced-unconsumed")
+      assertEquals(expectSuccess(consumed), "replaced-consumed")
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(seenKinds.get(), List("Stream", "Stream"))
+      assertEquals(seenLengths.get(), List(Some(10L), Some(10L)))
+      assertEquals(
+        server.connections,
+        2,
+        "unconsumed fixed interceptor body removes its connection; consumed body and next send reuse the second"
+      )
     }
   }
 
@@ -1757,6 +1970,362 @@ class HttpClientStreamingSpec extends FunSuite {
           assert(message.contains("maxDecompressedBytes="), message)
         case other => fail(s"expected Decompression failed NetworkError, got $other")
       }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - compressed fixed stream delivers decompressed chunks before the full body and strips headers") {
+    val plaintext = "fixed-gzip-stream-payload-" * 2048
+    val compressed = Compression
+      .compress(Bytes.fromString(plaintext, Charset.UTF8), ContentEncoding.Gzip)
+      .assertSuccess
+    val trailerLength = 8
+    val prefixLength = compressed.length - trailerLength
+    assert(prefixLength > 10, s"expected a gzip stream longer than the trailer, got ${compressed.length} bytes")
+    val releaseServer = new CountDownLatch(1)
+    val serverTimedOut = new AtomicBoolean(false)
+    val callbackStarted = new AtomicBoolean(false)
+    val firstChunkBeforeRelease = new AtomicReference[String]("")
+    val capturedKind = new AtomicReference[String]("")
+    val capturedContentLength = new AtomicReference[Option[Long]](Some(-1L))
+    val headerEncoding = new AtomicReference[Option[String]](None)
+    val headerLength = new AtomicReference[Option[String]](None)
+
+    withRawServer { (_, exchange) =>
+      exchange.write(
+        s"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${compressed.length}\r\n\r\n"
+      )
+      val prefix = java.util.Arrays.copyOfRange(compressed.unsafeArray, 0, prefixLength)
+      exchange.writeBytes(prefix)
+      if !releaseServer.await(2, TimeUnit.SECONDS) then serverTimedOut.set(true)
+      val suffix = java.util.Arrays.copyOfRange(compressed.unsafeArray, prefixLength, compressed.length)
+      exchange.writeBytes(suffix)
+    } { server =>
+      val result = runGuarded(HttpClientConfig.default) { client =>
+        client.withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/fixed-gz"))) { response =>
+          capturedKind.set(response.body.getClass.getSimpleName)
+          headerEncoding.set(response.headers.getFirst(HeaderNames.ContentEncoding).map(_.value))
+          headerLength.set(response.headers.getFirst(HeaderNames.ContentLength).map(_.value))
+          response.body match {
+            case streamBody: Body.Stream =>
+              capturedContentLength.set(streamBody.contentLength)
+              streamBody.chunks.flatMap { stream =>
+                stream.pull.flatMap {
+                  case Some((chunk, rest)) =>
+                    callbackStarted.set(true)
+                    firstChunkBeforeRelease.set(chunk.asString(Charset.UTF8))
+                    releaseServer.countDown()
+                    rest.toBytes.map(restBytes => chunk.asString(Charset.UTF8) + restBytes.asString(Charset.UTF8))
+                  case None =>
+                    releaseServer.countDown()
+                    Eru.fail(HttpError.ProtocolError("expected a decompressed chunk before release", "test"))
+                }
+              }
+            case other =>
+              releaseServer.countDown()
+              Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      assertEquals(awaitSuccess(result), plaintext)
+      assert(
+        !serverTimedOut.get(),
+        "server latch expired, so the decompressed stream did not run before the rest arrived"
+      )
+      assert(callbackStarted.get(), "callback did not receive decompressed data before the full body arrived")
+      assert(firstChunkBeforeRelease.get().nonEmpty, "expected a non-empty first decompressed chunk")
+      assert(
+        plaintext.startsWith(firstChunkBeforeRelease.get()),
+        "first decompressed chunk must be a prefix of the body"
+      )
+      assertEquals(capturedKind.get(), "Stream")
+      assertEquals(capturedContentLength.get(), None)
+      assertEquals(headerEncoding.get(), None)
+      assertEquals(headerLength.get(), None)
+    }
+  }
+
+  test("HttpClient - compressed fixed stream over maxDecompressedBytes fails with the decompression cap shape") {
+    val plain = Bytes.fromArray(Array.fill[Byte](128 * 1024)('x'.toByte))
+    val compressed = Compression.compress(plain, ContentEncoding.Gzip).assertSuccess
+    val capturedKind = new AtomicReference[String]("")
+    val capturedContentLength = new AtomicReference[Option[Long]](Some(-1L))
+    val headerEncoding = new AtomicReference[Option[String]](None)
+    val headerLength = new AtomicReference[Option[String]](None)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/fixed-bomb" then {
+        exchange.write(
+          s"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${compressed.length}\r\n\r\n"
+        )
+        exchange.writeBytes(compressed.unsafeArray)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default
+        .withMaxDecompressedBytes(64L * 1024)
+        .withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          streamOutcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/fixed-bomb"))) { response =>
+              capturedKind.set(response.body.getClass.getSimpleName)
+              headerEncoding.set(response.headers.getFirst(HeaderNames.ContentEncoding).map(_.value))
+              headerLength.set(response.headers.getFirst(HeaderNames.ContentLength).map(_.value))
+              response.body match {
+                case streamBody: Body.Stream =>
+                  capturedContentLength.set(streamBody.contentLength)
+                  streamText(response)
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (streamOutcome, next)
+      }
+
+      val (streamOutcome, next) = awaitSuccess(result)
+      val error = expectFailure(streamOutcome)
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("maxDecompressedBytes=65536"), message)
+          assert(message.contains("Decompression failed"), message)
+        case other => fail(s"expected decompression NetworkError, got $other")
+      }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(capturedKind.get(), "Stream")
+      assertEquals(capturedContentLength.get(), None)
+      assertEquals(headerEncoding.get(), None)
+      assertEquals(headerLength.get(), None)
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - truncated fixed body delivers earlier chunk then fails NetworkError and removes the connection") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/truncated-fixed" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npartial")
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          observed <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/truncated-fixed"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, rest)) =>
+                        rest.pull.attempt.map(outcome => (chunk.asString(Charset.UTF8), outcome))
+                      case None =>
+                        Eru.fail(HttpError.ProtocolError("expected first chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (observed, next)
+      }
+
+      val ((chunk, outcome), next) = awaitSuccess(result)
+      assertEquals(chunk, "partial")
+      outcome match {
+        case Result.Failure(_: HttpError.NetworkError) => ()
+        case other => fail(s"expected NetworkError on truncated fixed body, got $other")
+      }
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assertEquals(server.connections, 2, "truncated fixed body must remove the connection")
+    }
+  }
+
+  test("HttpClient - timeout during a fixed stream pull propagates TimeoutError and releases the permit") {
+    val firstChunk = new AtomicReference[String]("")
+    val serverObservedClose = new AtomicBoolean(false)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/stall-fixed" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart")
+        serverObservedClose.set(exchange.awaitClientClose(2000))
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.copy(requestTimeout = 200.millis).withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          streamOutcome <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/stall-fixed"))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, rest)) =>
+                        firstChunk.set(chunk.asString(Charset.UTF8))
+                        rest.pull.flatMap {
+                          case None => Eru.succeed("unexpected-completion")
+                          case Some(_) => Eru.fail(HttpError.ProtocolError("unexpected chunk after stall", "test"))
+                        }
+                      case None => Eru.fail(HttpError.ProtocolError("expected first chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (streamOutcome, next)
+      }
+
+      val (streamOutcome, next) = awaitSuccess(result)
+      val timeoutError = expectFailure(streamOutcome)
+      assert(isTimeoutError(timeoutError), s"expected TimeoutError, got $timeoutError")
+      assertEquals(firstChunk.get(), "part")
+      assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assert(serverObservedClose.get(), "fixed stream timeout should remove and close the connection")
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - early return without consuming a fixed stream closes the connection and releases the permit") {
+    val callbackCount = callbacks()
+    val serverObservedClose = new AtomicBoolean(false)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/held-fixed" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npartial")
+        serverObservedClose.set(exchange.awaitClientClose(2000))
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/held-fixed"))) { _ =>
+              callbackCount.incrementAndGet()
+              Eru.succeed("returned-early")
+            }
+            .attempt
+          second <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assertEquals(callbackCount.get(), 1)
+      assertEquals(expectSuccess(first), "returned-early")
+      assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(serverObservedClose.get(), "server should observe the connection close on fixed early return")
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - early return after one fixed chunk closes the connection and releases the permit") {
+    val callbackCount = callbacks()
+    val serverObservedClose = new AtomicBoolean(false)
+
+    withRawServer { (request, exchange) =>
+      if request.path == "/held-fixed-chunk" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial")
+        serverObservedClose.set(exchange.awaitClientClose(2000))
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/held-fixed-chunk"))) { response =>
+              callbackCount.incrementAndGet()
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.map {
+                      case Some((chunk, _)) => chunk.asString(Charset.UTF8)
+                      case None => ""
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          second <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assertEquals(callbackCount.get(), 1)
+      assertEquals(expectSuccess(first), "partial")
+      assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(serverObservedClose.get(), "server should observe the connection close after one fixed chunk")
+      assertEquals(server.connections, 2)
+    }
+  }
+
+  test("HttpClient - Connection: close removes the connection even after clean fixed consumption") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/close-fixed" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nclosing")
+        exchange.setCloseAfterResponse(true)
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/close-fixed"))) {
+              streamText
+            }
+            .attempt
+          second <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assertEquals(expectSuccess(first), "closing")
+      assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assertEquals(server.connections, 2, "Connection: close must not return the fixed connection to the pool")
+    }
+  }
+
+  test("HttpClient - extra bytes after a clean fixed body remove the connection and fail with ProtocolError") {
+    withRawServer { (request, exchange) =>
+      if request.path == "/extra-fixed" then {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbodyJUNK")
+      } else {
+        exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+      }
+    } { server =>
+      val config = HttpClientConfig.default.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        for {
+          extra <- client
+            .withStreamingResponse(Request.get(uri(s"http://localhost:${server.port}/extra-fixed"))) { response =>
+              streamText(response)
+            }
+            .attempt
+          next <- client.send(Request.get(uri(s"http://localhost:${server.port}/ok"))).attempt
+        } yield (extra, next)
+      }
+
+      val (extra, next) = awaitSuccess(result)
+      val error = expectFailure(extra)
+      assert(isProtocolError(error))
+      assert(error.message.contains("Unexpected bytes after the response body"), error.message)
       assertEquals(expectSuccess(next).status, StatusCode.Ok)
       assertEquals(server.connections, 2)
     }
