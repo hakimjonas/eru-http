@@ -135,6 +135,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **HTTP/1.1 response framing** — the server derives HTTP/1.1 framing from the response body and rejects explicit framing headers that disagree with that body framing before writing. A handler-set `Content-Length` on `Body.Stream` without a declared content length, a mismatched, malformed, or duplicate `Content-Length`, `Content-Length` together with `Transfer-Encoding`, a duplicate or non-`chunked` `Transfer-Encoding`, and `Transfer-Encoding: chunked` on a fixed-length body answer 500 before writing; matching explicit fixed and chunked framing, automatic framing for fixed, chunked, and empty bodies, and HTTP/2 response handling are unchanged.
 - **`Headers.toList` duplicate values** — `Headers.toList` now emits every stored value for a
   duplicate field name, in insertion order, with distinct field names in the underlying
   case-insensitive `TreeMap` order and the original stored field-name casing. Previously the
