@@ -91,6 +91,46 @@ terminating chunk and trailers. `reset()` preserves unread bytes of the next res
 state, and leaves `readTimeoutMillis` unchanged; `hasBufferedData` reports whether unread bytes are
 buffered.
 
+### Server-sent events
+
+`ServerSentEvent.parseChunks(stream, onEvent, charset)` reads a `ChunkStream` incrementally. It
+pulls one chunk per step, decodes bytes with `charset` across chunk boundaries, and invokes
+`onEvent` as soon as a blank line completes an event. Returning `false` stops immediately: later
+events in the current chunk are not delivered and no further chunk is pulled. Returning `true`
+continues to the end of the stream.
+
+```scala mdoc:silent
+import net.ghoula.eru._
+import net.ghoula.eru.http._
+
+def collectSse(
+  stream: ChunkStream,
+  charset: Charset = Charset.UTF8
+): Eru[ParseError, List[ServerSentEvent]] = {
+  var events = List.empty[ServerSentEvent]
+  ServerSentEvent
+    .parseChunks(
+      stream,
+      event => {
+        events = events :+ event
+        event.event != Some("disconnect")
+      },
+      charset
+    )
+    .map(_ => events)
+}
+```
+
+The parser accepts WHATWG CRLF, LF, and CR line endings, including a CRLF split across two chunks,
+and preserves multi-byte characters split across chunks. Malformed byte sequences are replaced by
+the charset decoder, matching `Bytes.asString`. A stream failure maps to `ParseError("stream",
+s"stream failed before the end: ${error.message}")` after any events already delivered; an SSE
+parse error such as an ID containing NUL fails immediately without pulling more chunks. Two
+compatibility choices match `parse(text)` and differ from WHATWG EventSource: a block with
+`event`, `id`, or `retry` and no `data` dispatches an event with empty data, and `id`/`retry` reset
+after each dispatch. `parseStream(stream, charset)` remains available as the whole-stream
+compatibility API that materializes chunks before parsing.
+
 ### Semantics (RFC 9110, 9111, 6265)
 
 | Type | Description |
@@ -102,7 +142,7 @@ buffered.
 | `HttpDate` | RFC 9110 date parsing and formatting. |
 | `Cookie` / `SameSite` | Opaque RFC 6265 cookie. `Cookie.of` validates every field; `parseSetCookie` and `parseCookie` are the wire parsers; extensions `name`, `value`, `domain`, `path`, `expires`, `maxAge`, `secure`, `httpOnly`, `sameSite`, `toSetCookieHeader`, `toCookieHeader`; validated `withName`, `withValue`, `withDomain`, `withPath`; total `withExpires`, `withMaxAge`, `withSecure`, `withHttpOnly`, `withSameSite`. |
 | `Multipart` / `Part` | RFC 7578 form data. `Part.formField`, `Part.file`, `Part.fileFromBytes`; `Multipart.formData`, `toBody`, `contentType`. |
-| `ServerSentEvent` | Event construction (`data`, `event`, `comment`), `parse`, `toSSE`, `toChunkStream`. |
+| `ServerSentEvent` | Event construction (`data`, `event`, `comment`), `parse`, `parseChunks`, `parseStream`, `toSSE`, `toChunkStream`, `commentStream`. `parseChunks(stream, onEvent, charset)` incrementally pulls one chunk at a time and invokes `onEvent` on each completed event; returning `false` stops immediately without pulling another chunk. Supports split frames and split multi-byte sequences, CRLF/LF/CR endings including split CRLF, and replaces malformed bytes per the charset decoder contract. Stream failures map to `ParseError("stream", ...)` after delivering earlier events; ID-NUL parse errors fail immediately. Like `parse`, blocks with `event`, `id`, or `retry` and no `data` dispatch an event with empty data, and `id`/`retry` reset after each dispatch. `parseStream` remains the whole-stream compatibility API. |
 | `TlsConfig` / `TlsVersion` | TLS settings: `default`, `insecure`, `tls13Only`, `disabled`; versions `TLSv1_2`, `TLSv1_3`. |
 | `Port` | Opaque 1–65535. `Port.HTTP`, `HTTPS`; `apply(Int)` validates. |
 | `HttpError` | The shared error enum: `InvalidRequest`, `InvalidResponse`, `InvalidUri`, `InvalidMethod`, `InvalidStatusCode`, `InvalidMediaType`, `InvalidCookie`, `BodyEncodeError`, `BodyDecodeError`, `NetworkError`, `TimeoutError`, `ConnectionError`, `ProtocolError`, `PayloadTooLarge`. |

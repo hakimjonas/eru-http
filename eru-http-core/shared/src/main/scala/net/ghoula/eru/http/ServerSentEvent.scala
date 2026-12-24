@@ -99,8 +99,11 @@ object ServerSentEvent {
 
   /** Parses SSE events from text stream.
     *
+    * This is the whole-text reference parser. [[parseChunks]] drives the same state machine over a
+    * [[ChunkStream]].
+    *
     * The parser handles the SSE text format per WHATWG spec:
-    *   - Lines ending with \n
+    *   - Lines ending with CRLF, LF, or CR
     *   - Field format: "name: value"; the value starts after the colon, skipping one optional space
     *   - Comments start with ":"
     *   - Blank lines dispatch events
@@ -110,6 +113,10 @@ object ServerSentEvent {
     *   - Negative or invalid retry values are ignored
     *   - A trailing event without a final blank line is still dispatched
     *
+    * Compatibility decisions that differ from WHATWG EventSource: a block with `event:`, `id:`, or
+    * `retry:` and no `data:` dispatches an event with empty data, and `id`/`retry` state resets
+    * after each dispatch instead of persisting for reconnection.
+    *
     * @param text
     *   the SSE text to parse
     * @return
@@ -117,97 +124,14 @@ object ServerSentEvent {
     */
   def parse(text: String): Eru[ParseError, List[ServerSentEvent]] = {
     val events = scala.collection.mutable.ListBuffer[ServerSentEvent]()
-    val currentData = scala.collection.mutable.ListBuffer[String]()
-    var currentEvent: Option[String] = None
-    var currentId: Option[String] = None
-    var currentRetry: Option[Int] = None
-    var error: Option[ParseError] = None
-
-    def dispatchEvent(): Unit = {
-      if currentData.nonEmpty || currentEvent.isDefined || currentId.isDefined || currentRetry.isDefined then {
-        val data = if currentData.isEmpty then "" else currentData.mkString("\n")
-        events += ServerSentEvent(
-          data = data,
-          id = currentId,
-          event = currentEvent,
-          retry = currentRetry
-        )
-        currentData.clear()
-        currentEvent = None
-        currentId = None
-        currentRetry = None
-      }
+    val parser = new SseParser(event => { events += event; true })
+    val result = parser.feed(text) match {
+      case FeedResult.Continue => parser.finish()
+      case other => other
     }
-
-    val lines = text.split("\n", -1)
-    var lineNum = 0
-
-    var i = 0
-    while i < lines.length && error.isEmpty do {
-      val line = lines(i)
-      lineNum += 1
-
-      if line.isEmpty then {
-        dispatchEvent()
-      } else if line.startsWith(":") then {
-        ()
-      } else {
-        val colonIndex = line.indexOf(':')
-        if colonIndex >= 0 then {
-          val fieldName = line.substring(0, colonIndex)
-          val valueStart = colonIndex + 1
-          val fieldValue = if valueStart < line.length && line.charAt(valueStart) == ' ' then {
-            line.substring(valueStart + 1)
-          } else if valueStart < line.length then {
-            line.substring(valueStart)
-          } else {
-            ""
-          }
-
-          fieldName match {
-            case "data" =>
-              currentData += fieldValue
-
-            case "event" =>
-              currentEvent = Some(fieldValue)
-
-            case "id" =>
-              if fieldValue.contains('\u0000') then {
-                error = Some(
-                  ParseError(
-                    line,
-                    s"ID field cannot contain null character (line $lineNum)"
-                  )
-                )
-              } else {
-                currentId = Some(fieldValue)
-              }
-
-            case "retry" =>
-              try {
-                val retryValue = fieldValue.toInt
-                if retryValue >= 0 then {
-                  currentRetry = Some(retryValue)
-                }
-              } catch {
-                case _: NumberFormatException =>
-                  ()
-              }
-
-            case _ =>
-              ()
-          }
-        }
-      }
-
-      i += 1
-    }
-
-    error match {
-      case Some(err) => Eru.fail(err)
-      case None =>
-        dispatchEvent()
-        Eru.succeed(events.toList)
+    result match {
+      case FeedResult.Continue | FeedResult.Stop => Eru.succeed(events.toList)
+      case FeedResult.Failed(error) => Eru.fail(error)
     }
   }
 
@@ -271,12 +195,74 @@ object ServerSentEvent {
     }
   }
 
-  /** Parses SSE events from a ChunkStream.
+  /** Incrementally parses SSE events from a ChunkStream.
     *
-    * Consumes the entire stream, concatenates all chunks, and parses the result as SSE text.
+    * Pulls one chunk at a time, decodes it incrementally with `charset`, and invokes `onEvent` as
+    * soon as a blank line completes an event. Only the current incomplete line and event are
+    * buffered; the stream is never materialized. Decoding preserves multi-byte characters split
+    * across chunks and replaces malformed byte sequences using the charset decoder replacement
+    * contract (the same outcome as [[Bytes.asString]]).
     *
-    * Note: This loads the entire stream into memory. For very large streams, consider implementing
-    * incremental parsing.
+    * Line endings CRLF, LF, and CR are supported, including a CRLF split across chunks. Field,
+    * comment, ID, retry, trailing-event, and data-less-dispatch behavior matches [[parse(text)]].
+    *
+    * `onEvent` returns `true` to continue and `false` to stop. On `false`, parsing stops
+    * immediately, discards buffered partial line and event state, does not deliver later events
+    * from the current chunk, does not pull another chunk, and returns success.
+    *
+    * A `ChunkStream.pull` failure maps to `ParseError("stream", s"stream failed before the end:
+    * ${error.message}")`; events delivered before the failure remain delivered. An SSE parse error
+    * (an ID containing NUL) fails immediately without pulling further chunks; earlier events remain
+    * delivered.
+    *
+    * @param stream
+    *   the chunk stream to parse
+    * @param onEvent
+    *   callback invoked for each completed event; return `true` to continue or `false` to stop
+    * @param charset
+    *   the character encoding (defaults to UTF-8)
+    * @return
+    *   an Eru effect that succeeds on normal completion or early stop, or fails with ParseError
+    */
+  def parseChunks(
+    stream: ChunkStream,
+    onEvent: ServerSentEvent => Boolean,
+    charset: Charset = Charset.UTF8
+  ): Eru[ParseError, Unit] = {
+    val parser = new SseParser(onEvent)
+    val decoder = new IncrementalDecoder(charset)
+
+    def finish(result: FeedResult): Eru[ParseError, Unit] = result match {
+      case FeedResult.Continue | FeedResult.Stop => Eru.succeed(())
+      case FeedResult.Failed(error) => Eru.fail(error)
+    }
+
+    def loop(current: ChunkStream): Eru[ParseError, Unit] = {
+      current.pull
+        .mapError(error => ParseError("stream", s"stream failed before the end: ${error.message}"))
+        .flatMap {
+          case None =>
+            parser.feed(decoder.finish()) match {
+              case FeedResult.Continue => finish(parser.finish())
+              case other => finish(other)
+            }
+          case Some((chunk, rest)) =>
+            val text = decoder.decode(chunk.bytes.unsafeArray)
+            parser.feed(text) match {
+              case FeedResult.Continue => loop(rest)
+              case other => finish(other)
+            }
+        }
+    }
+
+    loop(stream)
+  }
+
+  /** Parses SSE events from a ChunkStream by materializing the whole stream.
+    *
+    * Compatibility API that consumes the entire stream with `toBytes` and delegates to [[parse]].
+    * Retained for callers that need a list; use [[parseChunks]] for incremental parsing with
+    * per-event delivery and early stop.
     *
     * @param stream
     *   the chunk stream to parse
@@ -306,5 +292,196 @@ object ServerSentEvent {
     */
   def commentStream(text: String, charset: Charset = Charset.UTF8): ChunkStream = {
     ChunkStream.single(Chunk.fromString(comment(text), charset))
+  }
+
+  private enum FeedResult {
+    case Continue
+    case Stop
+    case Failed(error: ParseError)
+  }
+
+  private final class SseParser(onEvent: ServerSentEvent => Boolean) {
+    private val currentLine = new StringBuilder
+    private val currentData = scala.collection.mutable.ListBuffer[String]()
+    private var currentEvent: Option[String] = None
+    private var currentId: Option[String] = None
+    private var currentRetry: Option[Int] = None
+    private var lineNum = 0
+    private var pendingCarriageReturn = false
+
+    def feed(chars: CharSequence): FeedResult = {
+      var i = 0
+      var result = FeedResult.Continue
+      while i < chars.length && result == FeedResult.Continue do {
+        val ch = chars.charAt(i)
+        if pendingCarriageReturn then {
+          pendingCarriageReturn = false
+          if ch != '\n' then result = handleChar(ch)
+        } else {
+          result = handleChar(ch)
+        }
+        i += 1
+      }
+      result
+    }
+
+    def finish(): FeedResult = {
+      pendingCarriageReturn = false
+      finishLine() match {
+        case FeedResult.Continue => dispatchEvent()
+        case other => other
+      }
+    }
+
+    private def handleChar(ch: Char): FeedResult = {
+      if ch == '\r' then {
+        val result = finishLine()
+        pendingCarriageReturn = true
+        result
+      } else if ch == '\n' then finishLine()
+      else {
+        currentLine.append(ch)
+        FeedResult.Continue
+      }
+    }
+
+    private def finishLine(): FeedResult = {
+      lineNum += 1
+      val line = currentLine.toString
+      currentLine.clear()
+      if line.isEmpty then dispatchEvent()
+      else if line.startsWith(":") then FeedResult.Continue
+      else {
+        val colonIndex = line.indexOf(':')
+        if colonIndex < 0 then FeedResult.Continue
+        else {
+          val fieldName = line.substring(0, colonIndex)
+          val valueStart = colonIndex + 1
+          val fieldValue =
+            if valueStart < line.length && line.charAt(valueStart) == ' ' then line.substring(valueStart + 1)
+            else if valueStart < line.length then line.substring(valueStart)
+            else ""
+
+          fieldName match {
+            case "data" =>
+              currentData += fieldValue
+              FeedResult.Continue
+
+            case "event" =>
+              currentEvent = Some(fieldValue)
+              FeedResult.Continue
+
+            case "id" =>
+              if fieldValue.contains('\u0000') then
+                FeedResult.Failed(ParseError(line, s"ID field cannot contain null character (line $lineNum)"))
+              else {
+                currentId = Some(fieldValue)
+                FeedResult.Continue
+              }
+
+            case "retry" =>
+              try {
+                val retryValue = fieldValue.toInt
+                if retryValue >= 0 then currentRetry = Some(retryValue)
+              } catch {
+                case _: NumberFormatException => ()
+              }
+              FeedResult.Continue
+
+            case _ => FeedResult.Continue
+          }
+        }
+      }
+    }
+
+    private def dispatchEvent(): FeedResult = {
+      if currentData.nonEmpty || currentEvent.isDefined || currentId.isDefined || currentRetry.isDefined then {
+        val data = if currentData.isEmpty then "" else currentData.mkString("\n")
+        val event = ServerSentEvent(
+          data = data,
+          id = currentId,
+          event = currentEvent,
+          retry = currentRetry
+        )
+        currentData.clear()
+        currentEvent = None
+        currentId = None
+        currentRetry = None
+        if onEvent(event) then FeedResult.Continue else FeedResult.Stop
+      } else FeedResult.Continue
+    }
+  }
+
+  private final class IncrementalDecoder(charset: Charset) {
+    private val decoder = java.nio.charset.Charset
+      .forName(charset.name)
+      .newDecoder()
+      .onMalformedInput(java.nio.charset.CodingErrorAction.REPLACE)
+      .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPLACE)
+    private var leftover = Array.emptyByteArray
+
+    def decode(bytes: Array[Byte]): String = {
+      val input =
+        if leftover.isEmpty then java.nio.ByteBuffer.wrap(bytes)
+        else {
+          val combined = java.nio.ByteBuffer.allocate(leftover.length + bytes.length)
+          combined.put(leftover).put(bytes).flip()
+          combined
+        }
+      val text = new StringBuilder
+      decodeAvailable(input, endOfInput = false, text)
+      val remaining = input.remaining()
+      leftover =
+        if remaining == 0 then Array.emptyByteArray
+        else {
+          val rest = new Array[Byte](remaining)
+          input.get(rest)
+          rest
+        }
+      text.toString
+    }
+
+    def finish(): String = {
+      val input = java.nio.ByteBuffer.wrap(leftover)
+      leftover = Array.emptyByteArray
+      val text = new StringBuilder
+      decodeAvailable(input, endOfInput = true, text)
+      flush(text)
+      text.toString
+    }
+
+    private def decodeAvailable(input: java.nio.ByteBuffer, endOfInput: Boolean, text: StringBuilder): Unit = {
+      val output = java.nio.CharBuffer.allocate(math.max(16, input.remaining() + 8))
+      var done = false
+      while !done do {
+        val result = decoder.decode(input, output, endOfInput)
+        output.flip()
+        text.append(output)
+        output.clear()
+        if result.isUnderflow then done = true
+        else if result.isOverflow then ()
+        else {
+          result.throwException()
+          done = true
+        }
+      }
+    }
+
+    private def flush(text: StringBuilder): Unit = {
+      val output = java.nio.CharBuffer.allocate(16)
+      var done = false
+      while !done do {
+        val result = decoder.flush(output)
+        output.flip()
+        text.append(output)
+        output.clear()
+        if result.isUnderflow then done = true
+        else if result.isOverflow then ()
+        else {
+          result.throwException()
+          done = true
+        }
+      }
+    }
   }
 }
