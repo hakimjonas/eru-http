@@ -454,4 +454,26 @@ class UriParserSpec extends FunSuite {
         fail(s"Unexpected failure: ${error.message}")
     }
   }
+
+  test("Uri.defaultPort - scheme-aware defaults with Locale.ROOT folding") {
+    assertEquals(Uri.defaultPort(Some("http")), Some(80))
+    assertEquals(Uri.defaultPort(Some("https")), Some(443))
+    assertEquals(Uri.defaultPort(Some("HTTP")), Some(80))
+    assertEquals(Uri.defaultPort(Some("FTP")), None)
+    assertEquals(Uri.defaultPort(None), None)
+  }
+
+  test("Uri.hostHeader - omits only the scheme default port") {
+    assertEquals(Uri.hostHeader(Some("http"), "example.com", Some(80)), "example.com")
+    assertEquals(Uri.hostHeader(Some("http"), "example.com", Some(443)), "example.com:443")
+    assertEquals(Uri.hostHeader(Some("https"), "example.com", Some(443)), "example.com")
+    assertEquals(Uri.hostHeader(Some("https"), "example.com", Some(80)), "example.com:80")
+    assertEquals(Uri.hostHeader(Some("http"), "example.com", None), "example.com")
+    assertEquals(Uri.hostHeader(Some("HTTP"), "example.com", Some(80)), "example.com")
+    assertEquals(Uri.hostHeader(Some("ftp"), "example.com", Some(21)), "example.com:21")
+    assertEquals(Uri.hostHeader(None, "example.com", Some(80)), "example.com:80")
+    assertEquals(Uri.hostHeader(None, "example.com", None), "example.com")
+    assertEquals(Uri.hostHeader(Some("http"), "[::1]", Some(443)), "[::1]:443")
+    assertEquals(Uri.hostHeader(Some("https"), "[::1]", Some(443)), "[::1]")
+  }
 }

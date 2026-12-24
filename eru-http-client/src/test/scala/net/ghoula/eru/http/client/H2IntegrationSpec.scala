@@ -277,6 +277,26 @@ class H2IntegrationSpec extends FunSuite {
     assertEquals(response.body.asString(Charset.UTF8), "first,second|alpha,beta")
   }
 
+  test("HTTP/2 - handler sees Host synthesized from :authority when absent") {
+    val handler: RequestHandler = req => {
+      val host = req.headers.get("Host").map(_.map(_.value).mkString(",")).getOrElse("missing")
+      Eru.succeed(Response.ok(Body.text(host)))
+    }
+
+    val testProgram = HttpServer.scoped(serverConfig)(handler) { server =>
+      for {
+        address <- server.start
+        uri <- parseUri(s"https://${address.host}:${address.port}/host")
+        response <- clientSend(HttpClientConfig.default.withTls(TlsConfig.insecure), Request.get(uri))
+      } yield (response, address)
+    }
+
+    val (response, address) = testProgram.assertSuccess
+    assertEquals(response.status, StatusCode.Ok)
+    assertEquals(response.version, HttpVersion.HTTP_2_0)
+    assertEquals(response.body.asString(Charset.UTF8), s"${address.host}:${address.port}")
+  }
+
   test("HTTP/2 - large request and response header blocks split across HEADERS and CONTINUATION") {
     val largeValue = "~" * (24 * 1024)
 

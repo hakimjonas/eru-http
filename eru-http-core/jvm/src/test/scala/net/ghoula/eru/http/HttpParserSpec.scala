@@ -131,6 +131,30 @@ class HttpParserSpec extends FunSuite {
     assertEquals(hostHeader, Some("real.example.com"))
   }
 
+  test("parseRequest absolute-form keeps an explicit port that is not the scheme default") {
+    val cases = List(
+      "GET http://real.example.com:443/foo HTTP/1.1\r\nHost: attacker.example\r\n\r\n" -> "real.example.com:443",
+      "GET https://real.example.com:80/foo HTTP/1.1\r\nHost: attacker.example\r\n\r\n" -> "real.example.com:80"
+    )
+    val observed = cases.map { case (req, _) =>
+      HttpParser.parseRequest(reader(req)).assertSuccess.headers.getFirst(HeaderNames.Host).map(_.value)
+    }
+    assertEquals(observed, cases.map { case (_, expected) => Some(expected) })
+  }
+
+  test("parseRequest absolute-form omits the scheme default port") {
+    val https443 = "GET https://real.example.com:443/foo HTTP/1.1\r\nHost: attacker.example\r\n\r\n"
+    val http80 = "GET http://real.example.com:80/foo HTTP/1.1\r\nHost: attacker.example\r\n\r\n"
+    assertEquals(
+      HttpParser.parseRequest(reader(https443)).assertSuccess.headers.getFirst(HeaderNames.Host).map(_.value),
+      Some("real.example.com")
+    )
+    assertEquals(
+      HttpParser.parseRequest(reader(http80)).assertSuccess.headers.getFirst(HeaderNames.Host).map(_.value),
+      Some("real.example.com")
+    )
+  }
+
   test("parseRequest leaves a missing Host header missing in absolute-form (server rejects it)") {
     val req = "GET http://real.example.com/foo HTTP/1.1\r\n\r\n"
     val request = HttpParser.parseRequest(reader(req)).assertSuccess

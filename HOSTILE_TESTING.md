@@ -184,14 +184,14 @@ also appear in the hostile coverage tables above.
 | HttpClientStreamingSpec | client `net.ghoula.eru.http.client` | Always-run | Scoped streaming responses: headers-first chunked delivery, redirects including 303 POST, interceptors, caps and decompression, timeouts, cleanup, HTTP/2 ALPN rejection. |
 | SSLSocketChannelReadSpec | core `net.ghoula.eru.http` | Always-run | Coalesced final data and close-notify, separated records, clean close-notify EOF, partial-record EOF. |
 | H2ServerConnectionSpec | core `h2` | Always-run | Preface, frame bounds, header-list cap, response header filtering, split response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB, GOAWAY, SETTINGS overflow. |
-| H2IntegrationSpec | client `client` | Always-run | HTTP/2 GET/POST, empty bodies, multiple requests, compressed response, response cap, split request and response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB. |
-| H2ValidationSpec | examples `net.ghoula.eru.http` | Always-run | HTTP/2 wire validation: QUERY Content-Type, GET body, `:path` control characters, `:scheme`. |
+| H2IntegrationSpec | client `client` | Always-run | HTTP/2 GET/POST, empty bodies, multiple requests, compressed response, response cap, split request and response HEADERS/CONTINUATION header blocks between the peer max frame size and 64 KiB, and Host synthesized from `:authority` when absent. |
+| H2ValidationSpec | examples `net.ghoula.eru.http` | Always-run | HTTP/2 wire validation: QUERY Content-Type, GET body, `:path` control characters, `:scheme`, Host synthesis from `:authority`, matching explicit Host, conflicting Host/`:authority`, and duplicate Host rejection. |
 | HttpClientRedirectSpec | client `client` | Always-run | 303 method becomes bodyless GET with content headers removed; GET/HEAD retention; cross-origin credentials and content headers; 307/308 replay. |
-| HttpClientSpec | client `client` | Always-run | QUERY redirects, credential stripping on cross-origin redirects, Host generation, cookie jar, decompression. |
+| HttpClientSpec | client `client` | Always-run | QUERY redirects, credential stripping on cross-origin redirects, Host generation and scheme-aware default ports, HTTP/2 `:authority` formatting, cookie jar, decompression. |
 | TlsHardeningSpec | core `net.ghoula.eru.http` | Always-run | Protocol and cipher parameters, AEAD allowlist, DRBG SecureRandom, unknown cipher rejection. |
 | PostQuantumKeyExchangeSpec | core `net.ghoula.eru.http` | Always-run | X25519MLKEM768 default offer, pinned handshake, classical fallback, unknown named-group rejection. |
 | CoreTypesSpec | core shared `net.ghoula.eru.http` | Always-run | Method, status, header, URI, request/response validation, QUERY semantics. |
-| HttpParserSpec | core `net.ghoula.eru.http` | Always-run | Request/response framing, Content-Length bounds, absolute-form Host, header syntax rejections, chunk sizes. |
+| HttpParserSpec | core `net.ghoula.eru.http` | Always-run | Request/response framing, Content-Length bounds, absolute-form Host with scheme-aware default ports, header syntax rejections, chunk sizes. |
 | MiddlewareSpec | server `server` | Always-run | CORS CR/LF rejection, auth, error mapping, compression, body limits. |
 | PerIpGovernorSpec | server `server` | Always-run | Connection cap, accept-rate and request-rate buckets, fail-closed tracked-IP cap, concurrency. |
 | ProxyProtocolSpec | server `server` | Always-run | PROXY v2 frame parsing, invalid/oversize/truncated rejection, signature bytes, already-peeked bytes. |

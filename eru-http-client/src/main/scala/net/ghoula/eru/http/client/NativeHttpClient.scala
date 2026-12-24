@@ -361,9 +361,7 @@ private[client] final class NativeHttpClient(
       requestWithType <- addContentTypeIfNeeded(requestWithCookies)
 
       method = request.method.value
-      host = request.uri.host.getOrElse("localhost")
-      port = request.uri.port.map(_.value).getOrElse(if request.uri.scheme.contains("https") then 443 else 80)
-      authority = if port == 443 || port == 80 then host else s"$host:$port"
+      authority = NativeHttpClient.h2Authority(request.uri)
       scheme = request.uri.scheme.getOrElse("https")
       path = {
         val p = request.uri.path
@@ -1250,8 +1248,7 @@ private[client] final class NativeHttpClient(
               request.uri.host,
               HttpError.InvalidRequest(InvalidRequest("Missing host in URI", "RFC 9110"))
             )
-            port <- getPort(request.uri)
-            hostValue = if port == 80 || port == 443 then host else s"$host:$port"
+            hostValue = Uri.hostHeader(request.uri.scheme, host, request.uri.port.map(_.value))
           } yield List((HeaderNames.Host, hostValue))
         }
 
@@ -1304,15 +1301,7 @@ private[client] final class NativeHttpClient(
   /** Get port from URI
     */
   private def getPort(uri: Uri): Eru[HttpError, Int] =
-    Eru.succeed {
-      uri.port.map(_.value).getOrElse {
-        uri.scheme match {
-          case Some("https") => 443
-          case Some("http") => 80
-          case _ => 80
-        }
-      }
-    }
+    Eru.succeed(uri.port.map(_.value).orElse(Uri.defaultPort(uri.scheme)).getOrElse(80))
 
   /** Handle HTTP redirect.
     *
@@ -1422,13 +1411,7 @@ private[client] final class NativeHttpClient(
     */
   private def sameOrigin(a: Uri, b: Uri): Boolean = {
     def effectivePort(uri: Uri): Option[Int] =
-      uri.port.map(_.value).orElse {
-        uri.scheme match {
-          case Some("https") => Some(443)
-          case Some("http") => Some(80)
-          case _ => None
-        }
-      }
+      uri.port.map(_.value).orElse(Uri.defaultPort(uri.scheme))
 
     a.scheme == b.scheme && a.host == b.host && effectivePort(a) == effectivePort(b)
   }
@@ -1456,6 +1439,17 @@ private[client] final class NativeHttpClient(
 }
 
 private[client] object NativeHttpClient {
+
+  /** Build the HTTP/2 `:authority` value for a URI using the shared scheme-aware default-port rule.
+    *
+    * The scheme defaults to `https` and the host to `localhost` when absent.
+    */
+  private[client] def h2Authority(uri: Uri): String =
+    Uri.hostHeader(
+      Some(uri.scheme.getOrElse("https")),
+      uri.host.getOrElse("localhost"),
+      uri.port.map(_.value)
+    )
 
   /** Create a native HTTP client. */
   def create(config: HttpClientConfig)(using runtime: EruRuntime): Eru[HttpError, NativeHttpClient] =
