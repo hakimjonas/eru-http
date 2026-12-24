@@ -62,6 +62,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Streaming body error contract** — parser-produced chunked request and response streams surface
+  typed `HttpError` values through `ChunkStream.pull` (`PayloadTooLarge`, `TimeoutError`,
+  `InvalidRequest`, `NetworkError`), with earlier chunks delivered and clean end reported as `None`.
+  A failed parser stream step caches its terminal failure, so pulling that same stream value again
+  returns the same `HttpError` without reading further bytes; stale comments claiming silent
+  truncation are corrected in `HttpParser` and `QueryMethodSpec`. On the server, a chunked request
+  body stream that the handler leaves untouched, stops consuming, or observes as failed forces
+  `Connection: close` and ends the keep-alive loop, including handler-mapped and rate-limited
+  responses, without changing response status or body mapping. Scoped client tests cover truncated
+  bodies, sticky mapped failures, corrupt decompression, and abandoned streams with malformed
+  trailing chunks. `ChunkStream` and `Body.Stream` scaladoc and `API.md` document the contract.
 - **HTTP/2 server** — `H2ServerConnection.receiveRequest` is now `private[http]`; the peer GOAWAY
   control signal is internal. The request lifecycle is unchanged.
 - **Runtime** — minimum runtime is JDK 25.0.5.1 or later. TLS 1.3 hybrid post-quantum key exchange

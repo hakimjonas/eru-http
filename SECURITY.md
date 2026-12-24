@@ -76,6 +76,7 @@ What the default does not cover:
 | GET/HEAD/DELETE/TRACE with body → 400 | Enforced | (always) | `RequestValidateSpec` | RFC 9110 §9 |
 | Chunked trailer section fully consumed | Enforced | (always) | `ChunkedTrailerSpec` | RFC 9112 §7.1.2 |
 | Forbidden trailer headers (CL, TE, Host, etc.) → parser rejects | Enforced — the rejection surfaces as a 400 (body-stream failure semantics); pipeline stays aligned | (always) | `ChunkedTrailerSpec` | RFC 9112 §7.1.3 |
+| Unconsumed or failed chunked request body stream → response `Connection: close` | Enforced — untouched, partially consumed, or failed request streams close the connection and end keep-alive | (always) | `BodyStreamContractSpec` | RFC 9112 §7.1 |
 | Parse errors return `400` + `Connection: close` (not silent TCP close) | Enforced | (always) | `ParseErrorResponseSpec` | — |
 | Max header-block size 64 KiB; max line 8 KiB | Enforced | `HttpParser` constants | `HttpParserSpec` | — |
 | CRLF injection blocked on inbound header-value parse | Enforced | (always) | `CoreTypesSpec` | RFC 9110 §5.5 |
@@ -144,7 +145,10 @@ cannot know whether it sits directly on untrusted traffic; an edge-exposed deplo
 
 429 responses include `Retry-After`, `X-RateLimit-Limit`,
 `X-RateLimit-Remaining`, `X-RateLimit-Reset`. 429 does NOT close the
-TCP connection — keep-alive is preserved across rate-limited requests.
+TCP connection for bodyless or in-memory request bodies — keep-alive is
+preserved across rate-limited requests. A chunked request body stream
+left unconsumed by the rate-limit rejection forces `Connection: close`
+under the request-stream rule.
 
 PROXY-protocol + XFF resolution rules:
 - PROXY v2 preamble is parsed on the raw socket before the TLS handshake

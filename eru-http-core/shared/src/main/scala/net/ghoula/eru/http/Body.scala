@@ -96,6 +96,15 @@ object Body {
     *   - Backpressure support via Eru effects
     *   - Progress tracking via chunk consumption
     *
+    * A streaming body is consumed linearly through its [[ChunkStream]]: each successful
+    * `ChunkStream.pull` returns the next chunk and its continuation, `None` marks the clean end of
+    * the framed body, and a failure terminates the stream with a typed `HttpError` (for parser
+    * streams: `PayloadTooLarge`, `TimeoutError`, `InvalidRequest`, or `NetworkError`). Errors are
+    * observed only when pulled: a consumer that stops at a chunk or leaves the stream untouched
+    * never observes a later failure and must discard the connection or message boundary instead of
+    * reusing it. On the server, a request `Body.Stream` that the handler does not consume to clean
+    * `None`, or whose pull fails, forces `Connection: close` and ends the keep-alive loop.
+    *
     * @param chunks
     *   an Eru effect producing a stream of byte chunks
     * @param contentLength
@@ -111,7 +120,9 @@ object Body {
     val isEmpty: Boolean = false
 
     /** Consumes the entire stream into memory. Use with caution - only for streams known to be
-      * small. Fails when the stream ends in [[ChunkStream.Fail]].
+      * small. Pulls until clean `None` and fails when the stream ends in [[ChunkStream.Fail]],
+      * propagating the typed `HttpError` from [[ChunkStream.pull]] unchanged. A failed pull
+      * terminates the stream; callers stop at `None` or failure.
       */
     def toBytes: Eru[HttpError, Bytes] = {
       chunks.flatMap { stream =>
@@ -120,7 +131,9 @@ object Body {
     }
 
     /** Consumes the entire stream into a string. Use with caution - only for streams known to be
-      * small. Fails when the stream ends in [[ChunkStream.Fail]].
+      * small. Fails with the same typed error as [[toBytes]] when any pull fails; bytes delivered
+      * before the failing pull are not returned. A failed pull terminates the stream; callers stop
+      * at `None` or failure.
       */
     def asString(charset: Charset = Charset.UTF8): Eru[HttpError, String] = {
       toBytes.map(bytes => bytes.asString(charset))
@@ -249,19 +262,39 @@ object Chunk {
 /** A stream of chunks with Eru-based backpressure.
   *
   * ChunkStream represents a potentially infinite stream of chunks. It integrates with Eru effects
-  * for proper resource management and backpressure.
+  * for proper resource management and backpressure. A stream is consumed linearly: each successful
+  * pull returns the next chunk and a continuation `rest`; callers continue from `rest` and stop at
+  * clean end (`None`) or a failure.
   */
 sealed trait ChunkStream {
 
-  /** Pulls the next chunk from the stream. Returns None when the stream is exhausted. Fails with
-    * the framing error when the stream ends in [[ChunkStream.Fail]] — for example a malformed chunk
-    * line or a forbidden trailer rejected by the server's parser. Consumers that want the old
-    * never-fail behavior can `attempt` and map the failure away, but silently truncating is no
-    * longer built in.
+  /** Pulls the next chunk from the stream.
+    *
+    * Returns `Eru.succeed(Some((chunk, rest)))` for each next chunk, `Eru.succeed(None)` at the
+    * clean end of the framed body, and `Eru.fail(httpError)` on a typed failure. The parser
+    * produces `HttpError.InvalidRequest` for malformed chunk framing, `HttpError.PayloadTooLarge`
+    * for the cumulative cap, `HttpError.TimeoutError` for read timeouts, and
+    * `HttpError.NetworkError` for truncated bodies or transport failures. `Body.Stream.toBytes` and
+    * `asString` and [[ChunkStream.fold]] and [[ChunkStream.toBytes]] propagate the failure
+    * unchanged.
+    *
+    * The stream is consumed linearly: each successful pull returns the continuation `rest`; stop at
+    * `None` or failure. A failed pull terminates the stream, and callers must not continue
+    * consuming it. [[ChunkStream.Empty.pull]] returns `None` repeatedly, and [[ChunkStream.Fail]]
+    * returns the same error on repeated pulls. A parser-produced stream caches its terminal failure
+    * per stream step, so pulling that same failed stream value again returns the same `HttpError`
+    * without reading more bytes. Previously pulled chunk steps and repeated pulls after a
+    * successful chunk are not cached; use the continuation.
+    *
+    * Errors are observed only when pulled. A consumer that stops at a chunk or ignores an untouched
+    * stream never sees a later framing, cap, or timeout failure and must discard the connection or
+    * message boundary instead of reusing it. On the server, a request stream not consumed to clean
+    * `None`, or whose pull fails, forces `Connection: close` and ends the keep-alive loop.
     */
   def pull: Eru[HttpError, Option[(Chunk, ChunkStream)]]
 
-  /** Folds over all chunks in the stream. Fails when the stream ends in [[ChunkStream.Fail]].
+  /** Folds over all chunks in the stream. Fails with the typed `HttpError` from [[pull]] when a
+    * pull fails; the failure is propagated unchanged.
     */
   def fold[A](initial: A)(f: (A, Chunk) => A): Eru[HttpError, A] = {
     def loop(current: A, stream: ChunkStream): Eru[HttpError, A] = {
@@ -309,15 +342,16 @@ object ChunkStream {
     def pull: Eru[HttpError, Option[(Chunk, ChunkStream)]] = Eru.succeed(None)
   }
 
-  /** A stream that ends in a framing failure. Surfaced by the server when the chunked body cannot
-    * be parsed or violates a limit (malformed chunk size, forbidden trailer, cumulative-size cap),
-    * so consumers see the failure instead of a silently truncated body.
+  /** A stream that ends in a framing failure. `pull` fails with `error` on every call, so repeated
+    * pulls return the same failure value. Surfaced by the parser when the chunked body cannot be
+    * parsed or violates a limit (malformed chunk size, forbidden trailer, cumulative-size cap), so
+    * consumers see the failure instead of a silently truncated body.
     */
   final case class Fail(error: HttpError) extends ChunkStream {
     def pull: Eru[HttpError, Option[(Chunk, ChunkStream)]] = Eru.fail(error)
   }
 
-  /** A stream that ends in the given framing failure.
+  /** Creates a stream whose every `pull` fails with `error`; repeated pulls return the same error.
     */
   def fail(error: HttpError): ChunkStream = Fail(error)
 
