@@ -273,6 +273,147 @@ class H2ServerConnectionSpec extends FunSuite {
     }
   }
 
+  test("sendResponse filters connection-specific response headers and preserves allowed headers") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    conn.connection.registerPeerStream(1).assertSuccess
+    conn.connection.getStream(1).assertSuccess.get.receiveHeaders(endStream = true).assertSuccess
+
+    val body = "filtered body".getBytes("UTF-8")
+    conn
+      .sendResponse(
+        1,
+        200,
+        List(
+          ("Connection", "keep-alive"),
+          ("Keep-Alive", "timeout=5"),
+          ("Proxy-Connection", "keep-alive"),
+          ("Transfer-Encoding", "chunked"),
+          ("Upgrade", "websocket"),
+          ("Connection", "X-Hop, close"),
+          ("X-Hop", "secret"),
+          ("te", "trailers"),
+          ("te", "gzip"),
+          ("content-type", "text/plain"),
+          ("x-allowed", "yes"),
+          ("x-custom", "kept")
+        ),
+        Some(body)
+      )
+      .assertSuccess
+
+    val buffer = ByteBuffer.wrap(channel.getWrittenData)
+    val frames = scala.collection.mutable.ListBuffer[H2ParsedFrame]()
+    while buffer.remaining >= H2Frame.HeaderSize do {
+      frames += H2FrameCodec.parseFrame(buffer).assertSuccess
+    }
+
+    frames.head match {
+      case headers: HeadersFrame =>
+        assert(!headers.isEndStream, "HEADERS must not end the stream when a body follows")
+        val decoded = new HpackDecoder()
+          .decode(ByteBuffer.wrap(headers.headerBlock))
+          .assertSuccess
+          .map { case (name, value, _) => (name, value) }
+
+        assertEquals(decoded.head, (":status", "200"))
+        assertEquals(
+          decoded.tail,
+          List(
+            ("te", "trailers"),
+            ("content-type", "text/plain"),
+            ("x-allowed", "yes"),
+            ("x-custom", "kept")
+          )
+        )
+      case other =>
+        fail(s"Expected HeadersFrame, got ${other.getClass}")
+    }
+
+    assertEquals(frames.length, 2, s"expected HEADERS and DATA frames, got ${frames.map(_.getClass.getSimpleName)}")
+    frames.lift(1) match {
+      case Some(data: DataFrame) =>
+        assert(data.isEndStream, "DATA should end the stream")
+        assertEquals(new String(data.data, "UTF-8"), "filtered body")
+      case other =>
+        fail(s"Expected one DATA frame, got $other")
+    }
+  }
+
+  test("sendResponse matches forbidden headers case-insensitively and nominates all Connection tokens") {
+    val channel = new MockChannel()
+    val conn = H2ServerConnection(channel).assertSuccess
+
+    conn.connection.registerPeerStream(1).assertSuccess
+    conn.connection.getStream(1).assertSuccess.get.receiveHeaders(endStream = true).assertSuccess
+
+    val body = "hello".getBytes("UTF-8")
+    conn
+      .sendResponse(
+        1,
+        200,
+        List(
+          ("Connection", "X-Hop, , X-Other"),
+          ("connection", "x-third"),
+          ("KEEP-ALIVE", "timeout=5"),
+          ("X-Hop", "drop-1"),
+          ("x-other", "drop-2"),
+          ("X-Third", "drop-3"),
+          ("TE", "TRAILERS"),
+          ("te", "trailers, deflate"),
+          ("X-Note", "connection: keep-alive"),
+          ("content-length", body.length.toString),
+          ("x-allowed", "yes")
+        ),
+        Some(body)
+      )
+      .assertSuccess
+
+    val buffer = ByteBuffer.wrap(channel.getWrittenData)
+    val frames = scala.collection.mutable.ListBuffer[H2ParsedFrame]()
+    while buffer.remaining >= H2Frame.HeaderSize do {
+      frames += H2FrameCodec.parseFrame(buffer).assertSuccess
+    }
+
+    frames.head match {
+      case headers: HeadersFrame =>
+        val decoded = new HpackDecoder()
+          .decode(ByteBuffer.wrap(headers.headerBlock))
+          .assertSuccess
+          .map { case (name, value, _) => (name, value) }
+
+        assertEquals(decoded.head, (":status", "200"))
+        assertEquals(
+          decoded.tail,
+          List(
+            ("te", "TRAILERS"),
+            ("x-note", "connection: keep-alive"),
+            ("content-length", body.length.toString),
+            ("x-allowed", "yes")
+          )
+        )
+        val forbidden = Set("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
+        assert(
+          decoded.tail.forall { case (name, _) =>
+            val lower = name.toLowerCase(java.util.Locale.ROOT)
+            !forbidden.contains(lower) && lower != "x-hop" && lower != "x-other" && lower != "x-third"
+          },
+          s"forbidden or nominated headers survived: ${decoded.tail}"
+        )
+      case other =>
+        fail(s"Expected HeadersFrame, got ${other.getClass}")
+    }
+
+    assertEquals(frames.length, 2, s"expected HEADERS and DATA frames, got ${frames.map(_.getClass.getSimpleName)}")
+    frames.lift(1) match {
+      case Some(data: DataFrame) =>
+        assertEquals(new String(data.data, "UTF-8"), "hello")
+      case other =>
+        fail(s"Expected one DATA frame, got $other")
+    }
+  }
+
   // ============================================================================
   // Shutdown
   // ============================================================================
