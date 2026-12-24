@@ -23,7 +23,7 @@ surface. Each defense is listed with:
 |---|---|---|---|---|
 | TLS 1.2 + 1.3 only; TLS ≤ 1.1 rejected at the engine | Enforced | `TlsConfig.protocols` | `TlsProtocolDowngradeSpec`, `TlsHardeningSpec` | RFC 8446 |
 | AEAD-only cipher allowlist (no CBC / RC4 / 3DES / NULL / EXPORT) | Enforced | `TlsConfig.cipherSuites` | `TlsProtocolDowngradeSpec` | — |
-| Hostname verification on client | Enforced | `TlsConfig.verifyHostname` (default `true`) | Client TLS path (`SSLSocketChannel.scala`); no hostname-mismatch test yet (deferred, D-15) | RFC 9110 §4.3.4 |
+| Hostname verification on client | Enforced | `TlsConfig.verifyHostname` (default `true`) | `TlsHostnameMismatchSpec` (trust-all trust store, `verifyHostname = true`: matching `localhost` cert succeeds; wrong-host cert fails handshake before the handler runs); `SSLSocketChannel.scala` | RFC 9110 §4.3.4 |
 | SNI + ALPN (`h2`, `http/1.1`) | Enforced | (automatic) | `H2IntegrationSpec` | RFC 7301, 6066 |
 | TLS handshake timeout | Enforced (default 10s) | `HttpServerConfig.tlsHandshakeTimeout` | `TlsHandshakeTimeoutSpec` | — (Slowloris-over-TLS) |
 | TLS 1.3 hybrid key exchange (X25519MLKEM768) | Enforced by runtime default (JDK 25.0.5+) | `TlsConfig.namedGroups`, honored by `HttpServerConfig`, `HttpClientConfig`, and `WebSocketClientConfig` (JVM property `jdk.tls.namedGroups` remains a fallback) | `PostQuantumKeyExchangeSpec` | JDK-8314323 / JEP 527 |
@@ -81,7 +81,7 @@ What the default does not cover:
 | Forbidden trailer headers (CL, TE, Host, etc.) → parser rejects | Enforced — the rejection surfaces as a 400 (body-stream failure semantics); pipeline stays aligned | (always) | `ChunkedTrailerSpec` | RFC 9112 §7.1.3 |
 | Unconsumed or failed chunked request body stream → response `Connection: close` | Enforced — untouched, partially consumed, or failed request streams close the connection and end keep-alive | (always) | `BodyStreamContractSpec` | RFC 9112 §7.1 |
 | Parse errors return `400` + `Connection: close` (not silent TCP close) | Enforced | (always) | `ParseErrorResponseSpec` | — |
-| Max header-block size 64 KiB; max line 8 KiB | Enforced | `HttpParser.MAX_HEADERS_SIZE` (64 KiB); `BufferedSocketReader` `maxLineLength` default (8192 bytes) | `HttpParserSpec` covers parser behavior; neither cap has a dedicated boundary test (deferred, D-16) | — |
+| Max header-block size 64 KiB; max line 8 KiB | Enforced | `HttpParser.MAX_HEADERS_SIZE` (64 KiB total header-line bytes including CRLF); `BufferedSocketReader` `maxLineLength` default (8192 bytes, CRLF counted) | `HttpParserSpec` (header-block and default line-cap boundaries); `BufferedSocketReaderSpec` (line-length boundary) | — |
 | CRLF injection blocked on inbound header-value parse | Enforced | (always) | `CoreTypesSpec` | RFC 9110 §5.5 |
 | CRLF injection blocked on outbound via `Headers.add` / `.parse` | Enforced | (always) | `CoreTypesSpec` | RFC 9110 §5.5 |
 | `Headers.unsafeApply` / `unsafeAdd` inaccessible from user code | Enforced (`private[http]`) | — | Compile-time | — |
@@ -279,9 +279,10 @@ The watch list, each entry naming the action it forces:
 
 Pinned jobs use an exact three-part version and advance only after the weekly `jdk-latest` canary
 is green on that version. Advisories naming SunJSSE or `java.security` skip the soak once the
-canary is green. The security floor is 25.0.5.1 for CVE-2026-114938. The build gate
-`ghoulaCheckVersions` (the `sbt-ghoula` plugin task with `ghoulaJdkFloor = 25.0.5.1`) runs in
-`sbt check` and the release publish job, and rejects an older build JVM; the published artifact has
+canary is green. The security floor is 25.0.5.1 for CVE-2026-114938. The build gate is the
+`sbt-ghoula` plugin's `ghoulaCheckVersions` task, using its default `ghoulaJdkFloor = 25.0.5.1`
+(the repository does not override it); it runs in `sbt check` and as `sbt ghoulaCheckVersions` in
+the release publish job, and rejects a build JVM below the floor. The published artifact performs
 no runtime version check, and its `-release:25` bytecode target fixes the class file version to
 Java 25 (so it loads on JDK 25.0.0+) without setting the minimum patch release. The CI,
 conformance, and release jobs pin `java-version: '25.0.5'`, and the `jdk-latest` canary sets

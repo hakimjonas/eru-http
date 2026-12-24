@@ -40,6 +40,37 @@ class BufferedSocketReaderSpec extends FunSuite {
     assertEquals(reader.readLine(), "line3")
   }
 
+  test("readLine accepts a CRLF-terminated line at the exact maxLineLength") {
+    val content = "a" * 14
+    val reader = new BufferedSocketReader(
+      new MockChannel((content + "\r\n").getBytes),
+      maxLineLength = 16
+    )
+    assertEquals(reader.readLine(), content)
+  }
+
+  test("readLine rejects a CRLF-terminated line one byte above maxLineLength") {
+    val content = "a" * 15
+    val reader = new BufferedSocketReader(
+      new MockChannel((content + "\r\n").getBytes),
+      maxLineLength = 16
+    )
+    val error = intercept[IllegalStateException] {
+      reader.readLine()
+    }
+    assertEquals(error.getMessage, "Line length exceeded 16 bytes")
+  }
+
+  test("readLine rejects a bare LF within maxLineLength as MalformedLineException") {
+    val reader = new BufferedSocketReader(
+      new MockChannel("line\n".getBytes),
+      maxLineLength = 16
+    )
+    intercept[MalformedLineException] {
+      reader.readLine()
+    }
+  }
+
   test("readBytes reads exact number of bytes") {
     val channel = new MockChannel("Hello, World!".getBytes)
     val reader = new BufferedSocketReader(channel)

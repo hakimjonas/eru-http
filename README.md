@@ -18,9 +18,9 @@ libraryDependencies ++= Seq(
 
 ## Requirements
 
-The artifact loads on JDK 25.0.0 or later. Hybrid key exchange (X25519MLKEM768) and the October
-2026 CPU fixes require JDK 25.0.5.1 or later; `TlsCapabilities.hybridKeyExchange` reports the runtime
-capability programmatically.
+The published artifact loads on JDK 25.0.0 or later (load floor; no runtime version check). Hybrid
+key exchange (X25519MLKEM768) and the October 2026 CPU fixes require JDK 25.0.5.1 or later (security
+floor); `TlsCapabilities.hybridKeyExchange` reports the runtime capability programmatically.
 
 eru-http builds against Scala 3.9.0.
 

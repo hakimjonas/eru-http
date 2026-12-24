@@ -273,6 +273,56 @@ class HttpParserSpec extends FunSuite {
     }
   }
 
+  private def headerBlockRequest(totalHeaderBytes: Int): String = {
+    val hostLine = "Host: x"
+    val lines = scala.collection.mutable.ArrayBuffer(hostLine)
+    var remaining = totalHeaderBytes - (hostLine.length + 2)
+    var index = 0
+    while remaining > 0 do {
+      val prefix = s"X-Pad-$index: "
+      val increment = math.min(remaining, 8192)
+      val valueLength = increment - (prefix.length + 2)
+      assert(valueLength >= 0, s"remaining $remaining too small for prefix $prefix")
+      lines += (prefix + ("a" * valueLength))
+      remaining -= increment
+      index += 1
+    }
+    assertEquals(lines.map(_.length + 2).sum, totalHeaderBytes)
+    s"GET / HTTP/1.1\r\n${lines.mkString("\r\n")}\r\n\r\n"
+  }
+
+  test("parseRequest accepts a header block at exactly 64 KiB") {
+    val request = HttpParser.parseRequest(reader(headerBlockRequest(64 * 1024))).assertSuccess
+    assertEquals(request.headers.getFirst(HeaderNames.Host).map(_.value), Some("x"))
+  }
+
+  test("parseRequest rejects a header block above 64 KiB") {
+    val request = HttpParser.parseRequest(reader(headerBlockRequest(64 * 1024 + 2)))
+    request.assertFailure match {
+      case HttpError.InvalidRequest(e) =>
+        assertEquals(e.reason, "Headers too large (max 65536 bytes)")
+        assertEquals(e.rfc, "RFC 9112 Section 2.3")
+      case other => fail(s"Expected InvalidRequest, got $other")
+    }
+  }
+
+  test("parseRequest accepts a header line at the default 8192-byte line cap") {
+    val value = "a" * (8190 - "X-Pad: ".length)
+    val req = s"GET / HTTP/1.1\r\nHost: x\r\nX-Pad: $value\r\n\r\n"
+    val request = HttpParser.parseRequest(reader(req)).assertSuccess
+    assertEquals(request.headers.getFirst("X-Pad").map(_.value.length), Some(value.length))
+  }
+
+  test("parseRequest rejects a header line one byte above the default line cap") {
+    val value = "a" * (8191 - "X-Pad: ".length)
+    val req = s"GET / HTTP/1.1\r\nHost: x\r\nX-Pad: $value\r\n\r\n"
+    HttpParser.parseRequest(reader(req)).assertFailure match {
+      case HttpError.NetworkError(message, _) =>
+        assertEquals(message, "Error reading line: Line length exceeded 8192 bytes")
+      case other => fail(s"Expected NetworkError, got $other")
+    }
+  }
+
   test("parseRequest folds header names with Locale.ROOT under Turkish default locale") {
     withTurkishLocale {
       val req =
