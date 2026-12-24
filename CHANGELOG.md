@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before the body is read, chunked bodies enforce the cumulative cap on each `ChunkStream.pull`,
   and timeout expiry (including chunk payload reads) surfaces as `HttpError.TimeoutError`. Existing
   `HttpParser.parseResponse(SocketChannel)` and `parseResponseWithReader` behavior is unchanged.
+- `ServerSentEvent.parseChunks(stream, onEvent, charset)` — incremental SSE parsing over
+  `ChunkStream`. Pulls one chunk at a time, decodes UTF-8/`charset` across chunk boundaries, emits
+  each event when its terminating blank line arrives, supports CRLF/LF/CR endings including split
+  CRLF, and stops immediately when `onEvent` returns `false` without pulling another chunk. Stream
+  failures map to `ParseError("stream", ...)` after earlier events; SSE parse errors fail
+  immediately. `parse(text)` now supports WHATWG CRLF/LF/CR endings; `parseStream` remains the
+  whole-stream compatibility API. Data-less blocks still dispatch and `id`/`retry` still reset per
+  event.
 
 ### Changed
 
