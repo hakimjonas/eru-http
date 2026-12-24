@@ -4,6 +4,7 @@ import munit.{FunSuite, Location}
 
 import java.io.{ByteArrayOutputStream, EOFException, IOException, OutputStream}
 import java.net.{InetAddress, ServerSocket, Socket, SocketException, SocketTimeoutException}
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.Locale
@@ -14,6 +15,7 @@ import scala.concurrent.duration.*
 import net.ghoula.eru.*
 import net.ghoula.eru.http.*
 import net.ghoula.eru.http.client.TestHelpers.*
+import net.ghoula.eru.http.h2.*
 import net.ghoula.eru.http.server.{HttpServer, HttpServerConfig, RequestHandler}
 import net.ghoula.eru.prelude.*
 
@@ -341,6 +343,50 @@ class HttpClientStreamingSpec extends FunSuite {
     }
 
   private def callbacks(): AtomicInteger = new AtomicInteger(0)
+
+  private def h2HeaderBlock(headers: List[(String, String)]): Array[Byte] = {
+    val encoder = HpackEncoder()
+    val buffer = ByteBuffer.allocate(4096)
+    val _ = encoder.encode(headers, buffer).assertSuccess
+    buffer.flip()
+    val block = new Array[Byte](buffer.remaining)
+    buffer.get(block)
+    block
+  }
+
+  private val h2Status200: Array[Byte] = h2HeaderBlock(List((":status", "200")))
+
+  private def h2Status(code: Int, extra: List[(String, String)] = Nil): Array[Byte] =
+    h2HeaderBlock((":status", code.toString) :: extra)
+
+  private def h2Uri(handle: RawH2Server.Handle, path: String = "/"): Uri =
+    uri(s"https://localhost:${handle.port}$path")
+
+  private def h2Config: HttpClientConfig = HttpClientConfig.default.withTls(TlsConfig.insecure)
+
+  private def h2WindowIncrements(frames: List[H2ParsedFrame], streamId: Int): List[Int] =
+    frames.collect { case update: WindowUpdateFrame if update.streamId == streamId => update.windowSizeIncrement }
+
+  private def h2IsGoAway(frame: H2ParsedFrame): Boolean = frame match {
+    case _: GoAwayFrame => true
+    case _ => false
+  }
+
+  private def h2IsWindowUpdate(frame: H2ParsedFrame): Boolean = frame match {
+    case _: WindowUpdateFrame => true
+    case _ => false
+  }
+
+  private def h2IsHeaders(frame: H2ParsedFrame): Boolean = frame match {
+    case _: HeadersFrame => true
+    case _ => false
+  }
+
+  private def h2SawGoAway(handle: RawH2Server.Handle): Boolean =
+    handle.awaitObserved(3000)(_.exists(h2IsGoAway)).exists(h2IsGoAway)
+
+  private def h2GoAwayCount(handle: RawH2Server.Handle): Int =
+    handle.observedFrames.count(h2IsGoAway)
 
   private val chunkedHeaders =
     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n"
@@ -2342,13 +2388,9 @@ class HttpClientStreamingSpec extends FunSuite {
       )
       .copy(enableHttp2 = true, acceptorThreads = 1)
 
-  test("HttpClient - HTTP/2 ALPN rejects before use and releases the connection for a later normal send") {
-    val handler: RequestHandler = req =>
-      if req.version == HttpVersion.HTTP_2_0 then Eru.succeed(Response.ok(Body.text("ok-h2")))
-      else {
-        val stream = ChunkStream.fromString("ok-http1")
-        Eru.succeed(Response(StatusCode.Ok, Headers.empty, Body.Stream(Eru.succeed(stream), None)))
-      }
+  test("HttpClient - HTTPS HTTP/2 scoped streaming delivers a live stream and keeps the client usable") {
+    val callbackCount = callbacks()
+    val handler: RequestHandler = _ => Eru.succeed(Response.ok(Body.text("ok-h2")))
 
     val baseConfig = HttpClientConfig.default.withTls(TlsConfig.insecure).withMaxConnections(1)
     val result = HttpServer
@@ -2358,32 +2400,43 @@ class HttpClientStreamingSpec extends FunSuite {
           targetUri <- parseUri(s"https://${address.host}:${address.port}/status")
           outcome <- HttpClient.scoped(baseConfig) { client =>
             for {
-              rejected <- client
+              streamed <- client
                 .withStreamingResponse(Request.get(targetUri)) { response =>
-                  streamText(response)
+                  callbackCount.incrementAndGet()
+                  response.body match {
+                    case streamBody: Body.Stream =>
+                      assertEquals(streamBody.contentLength, None)
+                      streamText(response).map(body => (response.status, response.version, body))
+                    case other =>
+                      Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+                  }
                 }
                 .attempt
               normal <- client.send(Request.get(targetUri)).attempt
-            } yield (rejected, normal)
+              streamedAgain <- client
+                .withStreamingResponse(Request.get(targetUri)) { response =>
+                  callbackCount.incrementAndGet()
+                  streamText(response).map(body => (response.version, body))
+                }
+                .attempt
+            } yield (streamed, normal, streamedAgain)
           }
         } yield outcome
       }
       .assertSuccess
 
-    val (rejected, normal) = result
-    val error = expectFailure(rejected)
-    error match {
-      case HttpError.InvalidRequest(InvalidRequest(reason, _)) =>
-        assert(reason.contains("HTTP/2"), reason)
-        assert(reason.contains("HTTP/1.1"), reason)
-      case other => fail(s"expected InvalidRequest HTTP/2 rejection, got $other")
-    }
-    normal match {
-      case Result.Success(response) =>
-        assertEquals(response.status, StatusCode.Ok)
-        assertEquals(response.version, HttpVersion.HTTP_2_0)
-      case Result.Failure(e) => fail(s"subsequent normal send failed: $e")
-    }
+    val (streamed, normal, streamedAgain) = result
+    val (status, version, body) = expectSuccess(streamed)
+    assertEquals(status, StatusCode.Ok)
+    assertEquals(version, HttpVersion.HTTP_2_0)
+    assertEquals(body, "ok-h2")
+    val normalResponse = expectSuccess(normal)
+    assertEquals(normalResponse.status, StatusCode.Ok)
+    assertEquals(normalResponse.version, HttpVersion.HTTP_2_0)
+    val (againVersion, againBody) = expectSuccess(streamedAgain)
+    assertEquals(againVersion, HttpVersion.HTTP_2_0)
+    assertEquals(againBody, "ok-h2")
+    assertEquals(callbackCount.get(), 2, "use must run once for each scoped request")
   }
 
   test("HttpClient - HTTPS HTTP/1.1 streaming works when enableHttp2 is false") {
@@ -2418,5 +2471,1009 @@ class HttpClientStreamingSpec extends FunSuite {
     assertEquals(status, StatusCode.Ok)
     assertEquals(version, HttpVersion.HTTP_1_1)
     assertEquals(body, "tls-http1-stream")
+  }
+
+  test("H2 scoped streaming - headers-first delivery with 1xx and split final HEADERS/CONTINUATION") {
+    val callbackEntered = new CountDownLatch(1)
+    val releaseRemainder = new CountDownLatch(1)
+    val serverTimedOut = new AtomicBoolean(false)
+    val callbackCount = callbacks()
+    val firstChunk = new AtomicReference[String]("")
+    val capturedVersion = new AtomicReference[HttpVersion](HttpVersion.HTTP_1_1)
+    val capturedBodyKind = new AtomicReference[String]("")
+    val capturedContentLength = new AtomicReference[Option[Long]](Some(-1L))
+    val finalHeaders = h2Status(200, List(("x-final", "yes")))
+    val split = finalHeaders.length / 2
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, h2Status(100), endStream = false)
+      wire.headers(1, finalHeaders.take(split), endStream = false, endHeaders = false)
+      wire.continuation(1, finalHeaders.drop(split), endHeaders = true)
+      if !callbackEntered.await(2, TimeUnit.SECONDS) then serverTimedOut.set(true)
+      wire.data(1, "first-".getBytes(StandardCharsets.UTF_8), endStream = false)
+      if !releaseRemainder.await(2, TimeUnit.SECONDS) then serverTimedOut.set(true)
+      wire.data(1, "second".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+          callbackCount.incrementAndGet()
+          capturedVersion.set(response.version)
+          capturedBodyKind.set(response.body.getClass.getSimpleName)
+          callbackEntered.countDown()
+          response.body match {
+            case streamBody: Body.Stream =>
+              capturedContentLength.set(streamBody.contentLength)
+              streamBody.chunks.flatMap { stream =>
+                stream.pull.flatMap {
+                  case Some((chunk, rest)) =>
+                    firstChunk.set(chunk.asString(Charset.UTF8))
+                    releaseRemainder.countDown()
+                    rest.toBytes.map(restBytes => chunk.asString(Charset.UTF8) + restBytes.asString(Charset.UTF8))
+                  case None => Eru.fail(HttpError.ProtocolError("expected a first chunk", "test"))
+                }
+              }
+            case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      assertEquals(awaitSuccess(result), "first-second")
+      assert(!serverTimedOut.get(), "server latch expired before callback or first chunk")
+      assertEquals(firstChunk.get(), "first-")
+      assertEquals(capturedVersion.get(), HttpVersion.HTTP_2_0)
+      assertEquals(capturedBodyKind.get(), "Stream")
+      assertEquals(capturedContentLength.get(), None)
+      assertEquals(callbackCount.get(), 1)
+    }
+  }
+
+  test("H2 scoped streaming - flow control over the initial window, deferred credit, and clean completion") {
+    val frameSize = 16384
+    val firstFrames = List(frameSize, frameSize, frameSize, 65535 - 3 * frameSize)
+    val tailSize = 4096
+    val tail = Array.fill[Byte](tailSize)('t'.toByte)
+    val serverReleased = new CountDownLatch(1)
+    val serverTimedOut = new AtomicBoolean(false)
+
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      firstFrames.zipWithIndex.foreach { case (size, index) =>
+        wire.data(1, Array.fill[Byte](size)(('a' + index).toByte), endStream = false)
+      }
+      val needed = firstFrames.sum
+      val creditFrames = handle.awaitObserved(3000) { frames =>
+        h2WindowIncrements(frames, 0).sum >= needed && h2WindowIncrements(frames, 1).sum >= needed
+      }
+      if h2WindowIncrements(creditFrames, 0).sum < needed || h2WindowIncrements(creditFrames, 1).sum < needed then
+        serverTimedOut.set(true)
+      wire.data(1, tail, endStream = true)
+      val total = needed + tailSize
+      handle.awaitObserved(3000)(frames => h2WindowIncrements(frames, 0).sum >= total): Unit
+      serverReleased.countDown()
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+          response.body match {
+            case streamBody: Body.Stream =>
+              streamBody.chunks.flatMap { stream =>
+                def loop(current: ChunkStream, acc: String): Eru[HttpError, String] =
+                  current.pull.flatMap {
+                    case None => Eru.succeed(acc)
+                    case Some((chunk, rest)) => loop(rest, acc + chunk.asString(Charset.UTF8))
+                  }
+                loop(stream, "")
+              }
+            case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      val body = awaitSuccess(result)
+      assert(!serverTimedOut.get(), "client did not release flow-control credit for delivered chunks")
+      assert(serverReleased.await(3, TimeUnit.SECONDS), "server did not observe the final connection credit")
+      assertEquals(body.length, firstFrames.sum + tailSize)
+      val observed = handle.observedFrames
+      val connUpdates = h2WindowIncrements(observed, 0)
+      val streamUpdates = h2WindowIncrements(observed, 1)
+      assert(connUpdates.nonEmpty && connUpdates.forall(_ > 0), s"bad connection updates: $connUpdates")
+      assert(streamUpdates.nonEmpty && streamUpdates.forall(_ > 0), s"bad stream updates: $streamUpdates")
+      assertEquals(streamUpdates.sum, firstFrames.sum, "no stream credit after END_STREAM")
+      assertEquals(connUpdates.sum, firstFrames.sum + tailSize)
+    }
+  }
+
+  test("H2 scoped streaming - single-frame and split trailer HEADERS end the scoped body cleanly") {
+    val trailerOne = h2HeaderBlock(List(("x-trailer", "one")))
+    val trailerTwo = h2HeaderBlock(List(("x-trailer", "two")))
+    val trailerSplit = trailerTwo.length / 2
+    val goAwayDuringRequests = new AtomicInteger(0)
+
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "one".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(1, trailerOne, endStream = true)
+      handle.awaitObserved(3000) { frames =>
+        frames.exists { case h: HeadersFrame => h.streamId == 3; case _ => false }
+      }: Unit
+      wire.headers(3, h2Status200, endStream = false)
+      wire.data(3, "two".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.headers(3, trailerTwo.take(trailerSplit), endStream = true, endHeaders = false)
+      wire.continuation(3, trailerTwo.drop(trailerSplit), endHeaders = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        def call(): Eru[HttpError, String] =
+          client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            response.body match {
+              case streamBody: Body.Stream =>
+                streamBody.chunks.flatMap { stream =>
+                  def loop(current: ChunkStream, acc: String): Eru[HttpError, String] =
+                    current.pull.flatMap {
+                      case None => Eru.succeed(acc)
+                      case Some((chunk, rest)) => loop(rest, acc + chunk.asString(Charset.UTF8))
+                    }
+                  loop(stream, "")
+                }
+              case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+            }
+          }
+        for {
+          first <- call()
+          second <- call()
+          _ <- Eru.effect { goAwayDuringRequests.set(h2GoAwayCount(handle)); () }
+            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+        } yield (first, second)
+      }
+
+      assertEquals(awaitSuccess(result), ("one", "two"))
+      assertEquals(goAwayDuringRequests.get(), 0, "clean trailer completion reused the connection without GOAWAY")
+    }
+  }
+
+  test("H2 scoped streaming - pre-use Content-Length cap fails before use and removes the connection") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, h2Status(200, List(("content-length", "11"))), endStream = false)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxResponseBytes(10).withMaxConnections(1)) { client =>
+        client
+          .withStreamingResponse(Request.get(h2Uri(handle))) { _ =>
+            callbackCount.incrementAndGet()
+            Eru.succeed(())
+          }
+          .attempt
+      }
+
+      val error = expectFailure(awaitSuccess(result))
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("maxResponseBytes=10"), message)
+        case other => fail(s"expected NetworkError maxResponseBytes, got $other")
+      }
+      assertEquals(callbackCount.get(), 0)
+      assert(h2SawGoAway(handle), "pre-use cap failure must remove the H2 connection with GOAWAY")
+    }
+  }
+
+  test("H2 scoped streaming - duplicate, non-decimal, and negative Content-Length fail before use") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withSequentialInteractiveServer(3) { (index, wire, _) =>
+      val values = index match {
+        case 0 => List(("content-length", "10"), ("content-length", "10"))
+        case 1 => List(("content-length", "ten"))
+        case _ => List(("content-length", "-1"))
+      }
+      wire.headers(1, h2Status(200, values), endStream = false)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        def call(): Eru[HttpError, Result[HttpError, Unit]] =
+          client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { _ =>
+              callbackCount.incrementAndGet()
+              Eru.succeed(())
+            }
+            .attempt
+        for {
+          first <- call()
+          second <- call()
+          third <- call()
+        } yield (first, second, third)
+      }
+
+      val (first, second, third) = awaitSuccess(result)
+      List(first, second, third).foreach { outcome =>
+        expectFailure(outcome) match {
+          case _: HttpError.ProtocolError => ()
+          case other => fail(s"expected ProtocolError for Content-Length, got $other")
+        }
+      }
+      assertEquals(callbackCount.get(), 0)
+    }
+  }
+
+  test(
+    "H2 scoped streaming - DATA crossing maxResponseBytes delivers earlier chunks then fails and removes the connection"
+  ) {
+    val delivered = new AtomicInteger(0)
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "1234".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.data(1, "5678".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.data(1, "9".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxResponseBytes(5).withMaxConnections(1)) { client =>
+        client
+          .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            response.body match {
+              case streamBody: Body.Stream =>
+                streamBody.chunks.flatMap { stream =>
+                  def loop(current: ChunkStream): Eru[HttpError, Unit] =
+                    current.pull.flatMap {
+                      case None => Eru.succeed(())
+                      case Some((chunk, rest)) =>
+                        Eru.effect { delivered.addAndGet(chunk.bytes.length); () }
+                          .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+                          .flatMap(_ => loop(rest))
+                    }
+                  loop(stream)
+                }
+              case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+            }
+          }
+          .attempt
+      }
+
+      val error = expectFailure(awaitSuccess(result))
+      error match {
+        case HttpError.NetworkError(message, _) => assert(message.contains("maxResponseBytes=5"), message)
+        case other => fail(s"expected NetworkError maxResponseBytes, got $other")
+      }
+      assertEquals(delivered.get(), 4)
+      assert(h2SawGoAway(handle), "during-stream cap failure must remove the connection")
+    }
+  }
+
+  test("H2 scoped streaming - a single DATA frame over the cap fails before returning its bytes") {
+    val delivered = new AtomicInteger(0)
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "1234".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxResponseBytes(3).withMaxConnections(1)) { client =>
+        client
+          .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            response.body match {
+              case streamBody: Body.Stream =>
+                streamBody.chunks.flatMap { stream =>
+                  stream.pull.map {
+                    case Some((chunk, _)) =>
+                      delivered.addAndGet(chunk.bytes.length): Unit
+                      ()
+                    case None => ()
+                  }
+                }
+              case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+            }
+          }
+          .attempt
+      }
+
+      val error = expectFailure(awaitSuccess(result))
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("maxResponseBytes=3"), message)
+          assert(message.contains("received 4"), message)
+        case other => fail(s"expected NetworkError maxResponseBytes, got $other")
+      }
+      assertEquals(delivered.get(), 0)
+      assert(h2SawGoAway(handle), "single-frame over-cap failure must remove the connection")
+    }
+  }
+
+  test("H2 scoped streaming - headers timeout removes the connection and the next request uses a fresh connection") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, _) =>
+      if index == 1 then {
+        wire.headers(1, h2Status200, endStream = false)
+        wire.data(1, "ok".getBytes(StandardCharsets.UTF_8), endStream = true)
+      }
+    } { handle =>
+      val result = runGuarded(
+        h2Config.copy(requestTimeout = 200.millis).withMaxConnections(1)
+      ) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { _ =>
+              callbackCount.incrementAndGet()
+              Eru.succeed("unexpected")
+            }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assert(isTimeoutError(expectFailure(first)), s"expected TimeoutError, got $first")
+      assertEquals(expectSuccess(second), "ok")
+      assertEquals(callbackCount.get(), 0)
+    }
+  }
+
+  test("H2 scoped streaming - per-pull timeout after one chunk removes the connection and releases the permit") {
+    val firstChunk = new AtomicReference[String]("")
+
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, _) =>
+      if index == 0 then {
+        wire.headers(1, h2Status200, endStream = false)
+        wire.data(1, "first".getBytes(StandardCharsets.UTF_8), endStream = false)
+      } else {
+        wire.headers(1, h2Status200, endStream = false)
+        wire.data(1, "next".getBytes(StandardCharsets.UTF_8), endStream = true)
+      }
+    } { handle =>
+      val result = runGuarded(
+        h2Config.copy(requestTimeout = 200.millis).withMaxConnections(1)
+      ) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some((chunk, rest)) =>
+                        firstChunk.set(chunk.asString(Charset.UTF8))
+                        rest.pull.flatMap {
+                          case None => Eru.succeed(())
+                          case Some(_) => Eru.fail(HttpError.ProtocolError("unexpected chunk after stall", "test"))
+                        }
+                      case None => Eru.fail(HttpError.ProtocolError("expected first chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assert(isTimeoutError(expectFailure(first)), s"expected TimeoutError, got $first")
+      assertEquals(firstChunk.get(), "first")
+      assertEquals(expectSuccess(second), "next")
+    }
+  }
+
+  test("H2 scoped streaming - early return before and after one chunk interrupts send, removes, and releases") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withSequentialInteractiveServer(3) { (index, wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      if index == 0 then {
+        wire.data(1, "held".getBytes(StandardCharsets.UTF_8), endStream = false)
+      } else if index == 1 then {
+        wire.data(1, "one".getBytes(StandardCharsets.UTF_8), endStream = false)
+        wire.data(1, "two".getBytes(StandardCharsets.UTF_8), endStream = false)
+      } else {
+        wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+      }
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { _ =>
+              callbackCount.incrementAndGet()
+              Eru.succeed("early-none")
+            }
+            .attempt
+          goAwayAfterFirst = h2GoAwayCount(handle)
+          noReadAheadAfterFirst = !handle.observedFrames.exists(h2IsWindowUpdate)
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+              callbackCount.incrementAndGet()
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.map {
+                      case Some((chunk, _)) => chunk.asString(Charset.UTF8)
+                      case None => ""
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          goAwayAfterSecond = h2GoAwayCount(handle)
+          third <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+        } yield (first, goAwayAfterFirst, noReadAheadAfterFirst, second, goAwayAfterSecond, third)
+      }
+
+      val (first, goAwayAfterFirst, noReadAheadAfterFirst, second, goAwayAfterSecond, third) =
+        awaitSuccess(result)
+      assertEquals(expectSuccess(first), "early-none")
+      assert(goAwayAfterFirst >= 1, "early return before pulling must remove the connection with GOAWAY")
+      assert(noReadAheadAfterFirst, "abandoned scoped stream must not read ahead or send WINDOW_UPDATE")
+      assertEquals(expectSuccess(second), "one")
+      assert(goAwayAfterSecond >= 2, "early return after one chunk must remove the connection with GOAWAY")
+      assertEquals(expectSuccess(third), "fresh")
+      assertEquals(callbackCount.get(), 2)
+    }
+  }
+
+  test("H2 scoped streaming - callback failure after part of the stream removes the connection") {
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      if index == 0 then wire.data(1, "partial".getBytes(StandardCharsets.UTF_8), endStream = false)
+      else wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+              response.body match {
+                case streamBody: Body.Stream =>
+                  streamBody.chunks.flatMap { stream =>
+                    stream.pull.flatMap {
+                      case Some(_) => Eru.fail(HttpError.ProtocolError("callback failed", "test"))
+                      case None => Eru.fail(HttpError.ProtocolError("expected a chunk", "test"))
+                    }
+                  }
+                case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+              }
+            }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assertEquals(expectFailure(first).message, "callback failed (test)")
+      assertEquals(expectSuccess(second), "fresh")
+    }
+  }
+
+  test("H2 scoped streaming - clean completion reuses the connection for a second request") {
+    val observedAfterSecond = new AtomicReference[List[H2ParsedFrame]](Nil)
+
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "one".getBytes(StandardCharsets.UTF_8), endStream = true)
+      handle.awaitObserved(3000) { frames =>
+        frames.exists { case h: HeadersFrame => h.streamId == 3; case _ => false }
+      }: Unit
+      wire.headers(3, h2Status200, endStream = false)
+      wire.data(3, "two".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client.withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+          second <- client.withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+          _ <- Eru.effect { observedAfterSecond.set(handle.observedFrames); () }
+            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+        } yield (first, second)
+      }
+
+      assertEquals(awaitSuccess(result), ("one", "two"))
+      val observed = observedAfterSecond.get()
+      assert(
+        observed.exists { case h: HeadersFrame => h.streamId == 3; case _ => false },
+        s"second request must use stream 3 on the same connection: $observed"
+      )
+      assert(!observed.exists(h2IsGoAway), "clean scoped completion must not send GOAWAY")
+    }
+  }
+
+  test("H2 scoped streaming - redirect intermediate body is not delivered, cookie reaches final, connection removed") {
+    val callbackCount = callbacks()
+    val startCalls = new AtomicInteger(0)
+    val finalCookie = new AtomicReference[Option[String]](None)
+    val afterCookie = new AtomicReference[Option[String]](None)
+    val handler: RequestHandler = req =>
+      req.uri.path match {
+        case "/start" =>
+          startCalls.incrementAndGet(): Unit
+          Response[Body](StatusCode.Found, Headers.empty, Body.Text("skip"))
+            .withLocation(uri("/final"))
+            .flatMap(_.addHeader("Set-Cookie", "route=final; Path=/"))
+            .mapError(e => HttpError.InvalidResponse(InvalidResponse(s"redirect setup failed: $e", "RFC 9110")))
+        case "/final" =>
+          finalCookie.set(req.headers.getFirst(HeaderNames.Cookie).map(_.value))
+          Eru.succeed(Response.ok(Body.Text("final")))
+        case "/after" =>
+          afterCookie.set(req.headers.getFirst(HeaderNames.Cookie).map(_.value))
+          Eru.succeed(Response.ok(Body.Text("after")))
+        case _ => Eru.succeed(Response.ok(Body.Text("ok")))
+      }
+
+    val jar = CookieJar.inMemory.assertSuccess
+    val config = h2Config.copy(cookieJar = Some(jar)).withMaxConnections(1)
+    val result = HttpServer
+      .scoped(tlsServerConfig)(handler) { server =>
+        for {
+          address <- server.start
+          base = s"https://${address.host}:${address.port}"
+          startUri <- parseUri(s"$base/start")
+          afterUri <- parseUri(s"$base/after")
+          outcome <- HttpClient.scoped(config) { client =>
+            for {
+              redirected <- client.withStreamingResponse(Request.get(startUri)) { response =>
+                callbackCount.incrementAndGet()
+                streamText(response).map(body => (response.status, response.version, body))
+              }
+              after <- client.withStreamingResponse(Request.get(afterUri)) { response =>
+                callbackCount.incrementAndGet()
+                streamText(response).map(body => (response.status, body))
+              }
+            } yield (redirected, after)
+          }
+        } yield outcome
+      }
+      .assertSuccess
+
+    val (redirected, after) = result
+    assertEquals(redirected, (StatusCode.Ok, HttpVersion.HTTP_2_0, "final"))
+    assertEquals(after, (StatusCode.Ok, "after"))
+    assertEquals(callbackCount.get(), 2, "use must run once for the final response and once for the next request")
+    assertEquals(startCalls.get(), 1)
+    assert(finalCookie.get().exists(_.contains("route=final")), s"missing cookie on final: ${finalCookie.get()}")
+    assert(afterCookie.get().exists(_.contains("route=final")), s"missing cookie on after: ${afterCookie.get()}")
+  }
+
+  test("H2 scoped streaming - response interceptor sees Body.Stream and reuse follows underlying consumption") {
+    val seenKinds = new AtomicReference[List[String]](Nil)
+    val seenLengths = new AtomicReference[List[Option[Long]]](Nil)
+
+    RawH2Server.withInteractiveServer() { (wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "underlying".getBytes(StandardCharsets.UTF_8), endStream = true)
+      handle.awaitObserved(3000) { frames =>
+        frames.exists { case h: HeadersFrame => h.streamId == 3; case _ => false }
+      }: Unit
+      wire.headers(3, h2Status200, endStream = false)
+      wire.data(3, "second".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val record: Response[Body] => Unit = response => {
+        seenKinds.set(seenKinds.get() :+ response.body.getClass.getSimpleName)
+        seenLengths.set(
+          seenLengths.get() :+ (response.body match {
+            case streamBody: Body.Stream => streamBody.contentLength
+            case _ => None
+          })
+        )
+      }
+      val consumedInterceptor: ResponseInterceptor = response => {
+        record(response)
+        response.body match {
+          case streamBody: Body.Stream =>
+            streamBody.chunks
+              .flatMap(_.toBytes)
+              .map(_ => response.copy(body = Body.Text("replaced-consumed")))
+          case _ => Eru.succeed(response.copy(body = Body.Text("replaced-consumed")))
+        }
+      }
+      val requestHeader = new AtomicReference[Option[String]](None)
+      val requestCalls = new AtomicInteger(0)
+      val requestInterceptor: RequestInterceptor = request => {
+        requestCalls.incrementAndGet()
+        requestHeader.set(request.headers.getFirst("x-h2-intercepted").map(_.value))
+        Eru.succeed(request)
+      }
+      val config = h2Config.withMaxConnections(1)
+      val result = runGuarded(config) { client =>
+        val configured = client
+          .withRequestInterceptor(requestInterceptor)
+          .withResponseInterceptor(consumedInterceptor)
+        for {
+          first <- configured.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            streamText(response)
+          }
+          second <- configured.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            streamText(response)
+          }
+        } yield (first, second)
+      }
+
+      assertEquals(awaitSuccess(result), ("replaced-consumed", "replaced-consumed"))
+      assertEquals(seenKinds.get(), List("Stream", "Stream"))
+      assertEquals(seenLengths.get(), List(None, None))
+      assertEquals(requestCalls.get(), 2)
+      assert(handle.observedFrames.exists(h2IsHeaders))
+    }
+  }
+
+  test("H2 scoped streaming - unconsumed interceptor body removes the connection and next request is fresh") {
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      if index == 0 then wire.data(1, "underlying".getBytes(StandardCharsets.UTF_8), endStream = true)
+      else wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val unconsumedInterceptor: ResponseInterceptor =
+        response => Eru.succeed(response.copy(body = Body.Text("replaced-unconsumed")))
+      val goAwayAfterFirst = new AtomicInteger(0)
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        val configured = client.withResponseInterceptor(unconsumedInterceptor)
+        for {
+          first <- configured.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            streamText(response)
+          }
+          _ <- Eru.effect { goAwayAfterFirst.set(h2GoAwayCount(handle)); () }
+            .mapError(e => HttpError.NetworkError(e.getMessage, Some(e)))
+          second <- client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+            streamText(response)
+          }
+        } yield (first, second)
+      }
+
+      assertEquals(awaitSuccess(result), ("replaced-unconsumed", "fresh"))
+      assert(goAwayAfterFirst.get() >= 1, "unconsumed interceptor body must remove the connection with GOAWAY")
+    }
+  }
+
+  test("H2 scoped streaming - early return interrupts an active send fiber and the next request is fresh") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      if index == 1 then wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val large = Body.text("u" * 200000, MediaType.textPlain)
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.post(h2Uri(handle), large)) { _ =>
+              callbackCount.incrementAndGet()
+              Eru.succeed("early")
+            }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      assertEquals(expectSuccess(first), "early")
+      assertEquals(expectSuccess(second), "fresh")
+      assertEquals(callbackCount.get(), 1)
+      assert(h2SawGoAway(handle), "early return must remove the connection with GOAWAY")
+    }
+  }
+
+  test("H2 scoped streaming - a send fiber still active at finalization times out bounded and removes the connection") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      wire.data(1, "done".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val large = Body.text("u" * 200000, MediaType.textPlain)
+      val result = runGuarded(
+        h2Config.copy(requestTimeout = 200.millis).withMaxConnections(1)
+      ) { client =>
+        client
+          .withStreamingResponse(Request.post(h2Uri(handle), large)) { response =>
+            callbackCount.incrementAndGet()
+            streamText(response)
+          }
+          .attempt
+      }
+
+      val error = expectFailure(awaitSuccess(result))
+      assert(isTimeoutError(error), s"expected TimeoutError from the bounded send wait, got $error")
+      assertEquals(callbackCount.get(), 1)
+      assert(h2SawGoAway(handle), "send-fiber timeout must remove the connection")
+    }
+  }
+
+  test("H2 scoped streaming - a large upload progresses concurrently with response pulls and credit") {
+    val payloadLength = 100000
+    val uploadComplete = new AtomicBoolean(false)
+
+    RawH2Server.withInteractiveServer(autoReplenishRequestData = true) { (wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      val observed = handle.awaitObserved(8000) { frames =>
+        frames.collect { case d: DataFrame if d.streamId == 1 => d.data.length }.sum >= payloadLength
+      }
+      val requestData = observed.collect { case d: DataFrame if d.streamId == 1 => d }
+      uploadComplete.set(
+        requestData.map(_.data.length).sum == payloadLength && requestData.exists(_.isEndStream)
+      )
+      wire.data(1, "response-".getBytes(StandardCharsets.UTF_8), endStream = false)
+      wire.data(1, "ok".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val payload = Body.text("z" * payloadLength, MediaType.textPlain)
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        client.withStreamingResponse(Request.post(h2Uri(handle), payload)) { response => streamText(response) }
+      }
+
+      assertEquals(awaitSuccess(result), "response-ok")
+      assert(uploadComplete.get(), "server did not observe the complete concurrent request upload")
+    }
+  }
+
+  test("H2 scoped streaming - RST_STREAM and GOAWAY mid-body fail the scope and next request is fresh") {
+    val callbackCount = callbacks()
+
+    RawH2Server.withSequentialInteractiveServer(3) { (index, wire, _) =>
+      wire.headers(1, h2Status200, endStream = false)
+      index match {
+        case 0 =>
+          wire.data(1, "p".getBytes(StandardCharsets.UTF_8), endStream = false)
+          wire.rst(1, H2ErrorCode.InternalError)
+        case 1 =>
+          wire.data(1, "p".getBytes(StandardCharsets.UTF_8), endStream = false)
+          wire.goAway(1, H2ErrorCode.NoError)
+        case _ =>
+          wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+      }
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        def call(): Eru[HttpError, Result[HttpError, String]] =
+          client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+              callbackCount.incrementAndGet()
+              streamText(response)
+            }
+            .attempt
+        for {
+          first <- call()
+          second <- call()
+          third <- call()
+        } yield (first, second, third)
+      }
+
+      val (first, second, third) = awaitSuccess(result)
+      assert(isProtocolError(expectFailure(first)), s"expected ProtocolError on RST, got $first")
+      assert(isProtocolError(expectFailure(second)), s"expected ProtocolError on GOAWAY, got $second")
+      assertEquals(expectSuccess(third), "fresh")
+      assertEquals(callbackCount.get(), 3)
+    }
+  }
+
+  test("H2 scoped streaming - truncated stream fails the scope and next request uses a fresh connection") {
+    RawH2Server.withSequentialInteractiveServer(2) { (index, wire, handle) =>
+      wire.headers(1, h2Status200, endStream = false)
+      if index == 0 then {
+        wire.data(1, "part".getBytes(StandardCharsets.UTF_8), endStream = false)
+        handle.close()
+      } else wire.data(1, "fresh".getBytes(StandardCharsets.UTF_8), endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        for {
+          first <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+          second <- client
+            .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+            .attempt
+        } yield (first, second)
+      }
+
+      val (first, second) = awaitSuccess(result)
+      expectFailure(first) match {
+        case _: HttpError.NetworkError => ()
+        case other => fail(s"expected NetworkError on truncated H2 stream, got $other")
+      }
+      assertEquals(expectSuccess(second), "fresh")
+    }
+  }
+
+  test("H2 scoped streaming - gzip decompression streams incrementally and strips encoding headers") {
+    val plaintext = "h2 gzip streaming payload-" * 256
+    val compressed = Compression
+      .compress(Bytes.fromString(plaintext, Charset.UTF8), ContentEncoding.Gzip)
+      .assertSuccess
+    val prefixLength = compressed.length - 8
+    val callbackStarted = new AtomicBoolean(false)
+    val releaseServer = new CountDownLatch(1)
+    val serverTimedOut = new AtomicBoolean(false)
+    val firstChunk = new AtomicReference[String]("")
+    val headerEncoding = new AtomicReference[Option[String]](None)
+    val headerLength = new AtomicReference[Option[String]](None)
+    val capturedContentLength = new AtomicReference[Option[Long]](Some(-1L))
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(
+        1,
+        h2Status(200, List(("content-encoding", "gzip"), ("content-length", compressed.length.toString))),
+        endStream = false
+      )
+      wire.data(1, java.util.Arrays.copyOfRange(compressed.unsafeArray, 0, prefixLength), endStream = false)
+      if !releaseServer.await(2, TimeUnit.SECONDS) then serverTimedOut.set(true)
+      wire.data(
+        1,
+        java.util.Arrays.copyOfRange(compressed.unsafeArray, prefixLength, compressed.length),
+        endStream = true
+      )
+    } { handle =>
+      val result = runGuarded(h2Config.withMaxConnections(1)) { client =>
+        client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+          headerEncoding.set(response.headers.getFirst(HeaderNames.ContentEncoding).map(_.value))
+          headerLength.set(response.headers.getFirst(HeaderNames.ContentLength).map(_.value))
+          response.body match {
+            case streamBody: Body.Stream =>
+              capturedContentLength.set(streamBody.contentLength)
+              streamBody.chunks.flatMap { stream =>
+                stream.pull.flatMap {
+                  case Some((chunk, rest)) =>
+                    callbackStarted.set(true)
+                    firstChunk.set(chunk.asString(Charset.UTF8))
+                    releaseServer.countDown()
+                    rest.toBytes.map(restBytes => chunk.asString(Charset.UTF8) + restBytes.asString(Charset.UTF8))
+                  case None =>
+                    releaseServer.countDown()
+                    Eru.fail(HttpError.ProtocolError("expected a decompressed chunk before release", "test"))
+                }
+              }
+            case other =>
+              releaseServer.countDown()
+              Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      assertEquals(awaitSuccess(result), plaintext)
+      assert(!serverTimedOut.get(), "server latch expired before decompressed chunk delivery")
+      assert(callbackStarted.get())
+      assert(firstChunk.get().nonEmpty && plaintext.startsWith(firstChunk.get()))
+      assertEquals(capturedContentLength.get(), None)
+      assertEquals(headerEncoding.get(), None)
+      assertEquals(headerLength.get(), None)
+    }
+  }
+
+  test("H2 scoped streaming - gzip decompression cap fails and removes the connection") {
+    val plain = Bytes.fromArray(Array.fill[Byte](128 * 1024)('x'.toByte))
+    val compressed = Compression.compress(plain, ContentEncoding.Gzip).assertSuccess
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(
+        1,
+        h2Status(200, List(("content-encoding", "gzip"), ("content-length", compressed.length.toString))),
+        endStream = false
+      )
+      wire.data(1, compressed.unsafeArray, endStream = true)
+    } { handle =>
+      val result = runGuarded(
+        h2Config.withMaxDecompressedBytes(64L * 1024).withMaxConnections(1)
+      ) { client =>
+        client
+          .withStreamingResponse(Request.get(h2Uri(handle))) { response => streamText(response) }
+          .attempt
+      }
+
+      val error = expectFailure(awaitSuccess(result))
+      error match {
+        case HttpError.NetworkError(message, _) =>
+          assert(message.contains("Decompression failed"), message)
+          assert(message.contains("maxDecompressedBytes=65536"), message)
+        case other => fail(s"expected decompression NetworkError, got $other")
+      }
+      assert(h2SawGoAway(handle), "decompression cap failure must remove the connection")
+    }
+  }
+
+  test("H2 scoped streaming - disabled decompression passes raw compressed bytes with contentLength None") {
+    val plaintext = "raw-gzip-bytes"
+    val compressed = Compression
+      .compress(Bytes.fromString(plaintext, Charset.UTF8), ContentEncoding.Gzip)
+      .assertSuccess
+    val capturedLength = new AtomicReference[Option[Long]](Some(-1L))
+
+    RawH2Server.withInteractiveServer() { (wire, _) =>
+      wire.headers(1, h2Status(200, List(("content-encoding", "gzip"))), endStream = false)
+      wire.data(1, compressed.unsafeArray, endStream = true)
+    } { handle =>
+      val result = runGuarded(h2Config.withAutomaticDecompression(false).withMaxConnections(1)) { client =>
+        client.withStreamingResponse(Request.get(h2Uri(handle))) { response =>
+          response.body match {
+            case streamBody: Body.Stream =>
+              capturedLength.set(streamBody.contentLength)
+              streamBody.chunks.flatMap(_.toBytes).map(_.unsafeArray.toList)
+            case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+          }
+        }
+      }
+
+      assertEquals(awaitSuccess(result), compressed.unsafeArray.toList)
+      assertEquals(capturedLength.get(), None)
+    }
+  }
+
+  test("HttpClient - HTTP/2 request Body.Stream is rejected before use and leaves the client usable") {
+    val callbackCount = callbacks()
+    val handlerCalls = new AtomicInteger(0)
+    val handler: RequestHandler = req => {
+      if req.method == Method.POST then handlerCalls.incrementAndGet(): Unit
+      Eru.succeed(Response.ok(Body.text("ok-h2")))
+    }
+
+    val config = h2Config.copy(requestTimeout = 2.seconds).withMaxConnections(1)
+    val result = HttpServer
+      .scoped(tlsServerConfig)(handler) { server =>
+        for {
+          address <- server.start
+          targetUri <- parseUri(s"https://${address.host}:${address.port}/upload")
+          outcome <- HttpClient.scoped(config) { client =>
+            for {
+              rejected <- client
+                .withStreamingResponse(
+                  Request.post(targetUri, Body.Stream(Eru.succeed(ChunkStream.fromString("streamed")), None))
+                ) { _ =>
+                  callbackCount.incrementAndGet()
+                  Eru.succeed("unexpected")
+                }
+                .attempt
+              normal <- client
+                .withStreamingResponse(Request.get(targetUri)) { response => streamText(response) }
+                .attempt
+            } yield (rejected, normal)
+          }
+        } yield outcome
+      }
+      .assertSuccess
+
+    val (rejected, normal) = result
+    expectFailure(rejected) match {
+      case HttpError.InvalidRequest(InvalidRequest(reason, _)) =>
+        assert(reason.contains("Streaming bodies not yet supported for HTTP/2"), reason)
+      case other => fail(s"expected InvalidRequest for H2 request stream, got $other")
+    }
+    assertEquals(callbackCount.get(), 0)
+    assertEquals(handlerCalls.get(), 0, "rejected HTTP/2 request stream must not reach the handler")
+    assertEquals(expectSuccess(normal), "ok-h2")
+  }
+
+  test("HttpClient - HTTP/2 server streaming handler boundary remains fail-closed 500 for scoped client") {
+    val handler: RequestHandler = req =>
+      if req.uri.path == "/sse" then
+        Response
+          .sse(ServerSentEvent.toChunkStream(List(ServerSentEvent.data("hello"))))
+          .mapError(e =>
+            HttpError.InvalidResponse(InvalidResponse(s"SSE header setup failed: $e", "RFC 9110 Section 15.6.1"))
+          )
+      else Eru.succeed(Response.ok(Body.Stream(Eru.succeed(ChunkStream.fromString("streamed")), None)))
+
+    val config = h2Config.withMaxConnections(1)
+    val result = HttpServer
+      .scoped(tlsServerConfig)(handler) { server =>
+        for {
+          address <- server.start
+          base = s"https://${address.host}:${address.port}"
+          sseUri <- parseUri(s"$base/sse")
+          streamUri <- parseUri(s"$base/stream")
+          outcome <- HttpClient.scoped(config) { client =>
+            def call(target: Uri): Eru[HttpError, (StatusCode, String)] =
+              client.withStreamingResponse(Request.get(target)) { response =>
+                response.body match {
+                  case _: Body.Stream => streamText(response).map(body => (response.status, body))
+                  case other => Eru.fail(HttpError.ProtocolError(s"expected Body.Stream, got $other", "test"))
+                }
+              }
+            for {
+              sse <- call(sseUri)
+              stream <- call(streamUri)
+            } yield (sse, stream)
+          }
+        } yield outcome
+      }
+      .assertSuccess
+
+    val (sse, stream) = result
+    assertEquals(sse, (StatusCode.InternalServerError, "Internal Server Error"))
+    assertEquals(stream, (StatusCode.InternalServerError, "Internal Server Error"))
   }
 }

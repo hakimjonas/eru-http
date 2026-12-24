@@ -226,6 +226,122 @@ private[client] final class NativeHttpClient(
     }
   }
 
+  /** Obtain the cached HTTP/2 connection for the socket or create one after the TLS channel
+    * completed ALPN negotiation.
+    */
+  private def obtainH2Connection(
+    conn: PooledConnection,
+    sslChannel: SSLSocketChannel
+  ): Eru[HttpError, H2ClientConnection] =
+    pool.getH2Connection(conn).flatMap {
+      case Some(existingH2) =>
+        Eru.succeed(existingH2)
+      case None =>
+        H2ClientConnection
+          .connect(sslChannel)
+          .mapError(h2ErrorToHttpError)
+          .flatMap { newH2 =>
+            pool.setH2Connection(conn, newH2).map(_ => newH2)
+          }
+    }
+
+  /** Build the HTTP/2 `:path` value from the request URI. */
+  private def h2RequestPath(uri: Uri): String = {
+    val p = uri.path
+    val pathStr = if p.isEmpty then "/" else p
+    uri.query.map(q => s"$pathStr?$q").getOrElse(pathStr)
+  }
+
+  /** Convert request headers to lowercase HTTP/2 field names, dropping connection-specific fields
+    * forbidden by RFC 9113 Section 8.2.2.
+    */
+  private def h2RequestHeaders(request: Request[Body]): List[(String, String)] =
+    request.headers.toList.filter { case (name, _) =>
+      val nameLower = name.toLowerCase(java.util.Locale.ROOT)
+      nameLower != "host" &&
+      nameLower != "connection" &&
+      nameLower != "keep-alive" &&
+      nameLower != "proxy-connection" &&
+      nameLower != "transfer-encoding" &&
+      nameLower != "upgrade"
+    }.map { case (name, value) => (name.toLowerCase(java.util.Locale.ROOT), value) }
+
+  /** Convert an in-memory request body to optional bytes. HTTP/2 request streams are not
+    * implemented and remain rejected.
+    */
+  private def h2RequestBodyBytes(request: Request[Body]): Eru[HttpError, Option[Array[Byte]]] =
+    request.body match {
+      case Body.Empty => Eru.succeed(Option.empty[Array[Byte]])
+      case t: Body.Text => Eru.succeed(Some(t.bytes.unsafeArray))
+      case Body.Binary(bytes, _) => Eru.succeed(Some(bytes.unsafeArray))
+      case Body.Stream(_, _, _) =>
+        Eru.fail(
+          HttpError.InvalidRequest(InvalidRequest("Streaming bodies not yet supported for HTTP/2", "RFC 9113"))
+        )
+    }
+
+  /** Validate HTTP/2 response headers and convert the status and regular fields. */
+  private def validateH2StatusAndHeaders(
+    responseHeaders: List[(String, String)]
+  ): Eru[HttpError, (StatusCode, Headers)] =
+    for {
+      _ <- validateH2ResponseHeaders(responseHeaders)
+      statusValue <- Eru.fromOption(
+        responseHeaders.find(_._1 == ":status").map(_._2),
+        HttpError.ProtocolError("Missing :status pseudo-header in HTTP/2 response", "RFC 9113 Section 8.3.2")
+      )
+      statusInt <- Eru.fromOption(
+        statusValue.toIntOption,
+        HttpError.ProtocolError(s"Invalid :status value: $statusValue", "RFC 9113 Section 8.3.2")
+      )
+      statusCode <- StatusCode(statusInt).mapError(e =>
+        HttpError.ProtocolError(s"Invalid status code $statusInt: ${e.reason}", "RFC 9113 Section 8.3.2")
+      )
+      httpHeaders <- responseHeaders.filter { case (name, _) => !name.startsWith(":") }
+        .foldLeft(Eru.succeed(List.empty[(String, HeaderValue)]): Eru[HttpError, List[(String, HeaderValue)]]) {
+          case (accEru, (name, value)) =>
+            accEru.flatMap { acc =>
+              HeaderName
+                .parse(name)
+                .flatMap(_ => HeaderValue.parse(value))
+                .mapError(e => HttpError.ProtocolError(s"Invalid header: $e", "RFC 9113"))
+                .map(hv => acc :+ (name, hv))
+            }
+        }
+        .map(Headers.fromValidatedPairs)
+    } yield (statusCode, httpHeaders)
+
+  /** Validate a declared HTTP/2 `Content-Length` before `use`: duplicate, non-decimal, or negative
+    * values fail with `ProtocolError`; a valid length above `maxResponseBytes` fails with the
+    * `maxResponseBytes` `NetworkError` shape.
+    */
+  private def validateH2ContentLength(
+    responseHeaders: List[(String, String)]
+  ): Eru[HttpError, Unit] = {
+    val values = responseHeaders.collect { case ("content-length", value) => value }
+    values match {
+      case Nil => Eru.unit
+      case _ :: _ :: _ =>
+        Eru.fail(
+          HttpError.ProtocolError("Duplicate Content-Length header in HTTP/2 response", "RFC 9113 Section 8.1.1")
+        )
+      case value :: Nil =>
+        if value.isEmpty || !value.forall(ch => ch >= '0' && ch <= '9') then
+          Eru.fail(
+            HttpError.ProtocolError(
+              s"Invalid Content-Length value in HTTP/2 response: $value",
+              "RFC 9113 Section 8.1.1"
+            )
+          )
+        else {
+          val declared = BigInt(value)
+          if declared > BigInt(config.maxResponseBytes) then
+            Eru.fail(bodyTooLarge("maxResponseBytes", config.maxResponseBytes))
+          else Eru.unit
+        }
+    }
+  }
+
   /** Execute a single HTTP request using connection pooling.
     *
     * Connection pooling approach:
@@ -348,50 +464,18 @@ private[client] final class NativeHttpClient(
     sslChannel: SSLSocketChannel
   ): Eru[HttpError, Response[Bytes]] = {
     for {
-      h2conn <- pool.getH2Connection(conn).flatMap {
-        case Some(existingH2) =>
-          Eru.succeed(existingH2)
-        case None =>
-          H2ClientConnection
-            .connect(sslChannel)
-            .mapError(h2ErrorToHttpError)
-            .flatMap { newH2 =>
-              pool.setH2Connection(conn, newH2).map(_ => newH2)
-            }
-      }
+      h2conn <- obtainH2Connection(conn, sslChannel)
 
       requestWithCookies <- addCookiesIfNeeded(request)
 
       requestWithType <- addContentTypeIfNeeded(requestWithCookies)
 
-      method = request.method.value
-      authority = NativeHttpClient.h2Authority(request.uri)
-      scheme = request.uri.scheme.getOrElse("https")
-      path = {
-        val p = request.uri.path
-        val pathStr = if p.isEmpty then "/" else p
-        request.uri.query.map(q => s"$pathStr?$q").getOrElse(pathStr)
-      }
-
-      headers = requestWithType.headers.toList.filter { case (name, _) =>
-        val nameLower = name.toLowerCase(java.util.Locale.ROOT)
-        nameLower != "host" &&
-        nameLower != "connection" &&
-        nameLower != "keep-alive" &&
-        nameLower != "proxy-connection" &&
-        nameLower != "transfer-encoding" &&
-        nameLower != "upgrade"
-      }.map { case (name, value) => (name.toLowerCase(java.util.Locale.ROOT), value) }
-
-      bodyBytes <- requestWithType.body match {
-        case Body.Empty => Eru.succeed(Option.empty[Array[Byte]])
-        case t: Body.Text => Eru.succeed(Some(t.bytes.unsafeArray))
-        case Body.Binary(bytes, _) => Eru.succeed(Some(bytes.unsafeArray))
-        case Body.Stream(_, _, _) =>
-          Eru.fail(
-            HttpError.InvalidRequest(InvalidRequest("Streaming bodies not yet supported for HTTP/2", "RFC 9113"))
-          )
-      }
+      method = requestWithType.method.value
+      authority = NativeHttpClient.h2Authority(requestWithType.uri)
+      scheme = requestWithType.uri.scheme.getOrElse("https")
+      path = h2RequestPath(requestWithType.uri)
+      headers = h2RequestHeaders(requestWithType)
+      bodyBytes <- h2RequestBodyBytes(requestWithType)
 
       expectedStreamId <- h2conn.connection.nextStreamId
 
@@ -430,32 +514,7 @@ private[client] final class NativeHttpClient(
           )
         else Eru.unit
 
-      _ <- validateH2ResponseHeaders(responseHeaders)
-
-      statusValue <- Eru.fromOption(
-        responseHeaders.find(_._1 == ":status").map(_._2),
-        HttpError.ProtocolError("Missing :status pseudo-header in HTTP/2 response", "RFC 9113 Section 8.3.2")
-      )
-      statusInt <- Eru.fromOption(
-        statusValue.toIntOption,
-        HttpError.ProtocolError(s"Invalid :status value: $statusValue", "RFC 9113 Section 8.3.2")
-      )
-      statusCode <- StatusCode(statusInt).mapError(e =>
-        HttpError.ProtocolError(s"Invalid status code $statusInt: ${e.reason}", "RFC 9113 Section 8.3.2")
-      )
-
-      httpHeaders <- responseHeaders.filter { case (name, _) => !name.startsWith(":") }
-        .foldLeft(Eru.succeed(List.empty[(String, HeaderValue)]): Eru[HttpError, List[(String, HeaderValue)]]) {
-          case (accEru, (name, value)) =>
-            accEru.flatMap { acc =>
-              HeaderName
-                .parse(name)
-                .flatMap(_ => HeaderValue.parse(value))
-                .mapError(e => HttpError.ProtocolError(s"Invalid header: $e", "RFC 9113"))
-                .map(hv => acc :+ (name, hv))
-            }
-        }
-        .map(Headers.fromValidatedPairs)
+      (statusCode, httpHeaders) <- validateH2StatusAndHeaders(responseHeaders)
 
       bodyBytes = responseBody.getOrElse(Array.empty[Byte])
       _ <-
@@ -542,18 +601,32 @@ private[client] final class NativeHttpClient(
   private final class ScopedState {
     private var activeConn: Option[PooledConnection] = None
     private var activeDecompressor: Option[Compression.ChunkDecompressor] = None
+    private var activeH2Send: Option[(Fiber[HttpError, Int], Int)] = None
     private var underlyingCompleted: Boolean = false
     private var underlyingError: Option[HttpError] = None
     private var decompressorCreated: Boolean = false
     private var decompressorCompleted: Boolean = false
+    private var decompressorError: Option[HttpError] = None
 
     def beginHop(conn: PooledConnection): Unit = synchronized {
       activeConn = Some(conn)
       activeDecompressor = None
+      activeH2Send = None
       underlyingCompleted = false
       underlyingError = None
       decompressorCreated = false
       decompressorCompleted = false
+      decompressorError = None
+    }
+
+    def registerH2Send(fiber: Fiber[HttpError, Int], expectedStreamId: Int): Unit = synchronized {
+      activeH2Send = Some((fiber, expectedStreamId))
+    }
+
+    def claimH2Send(): Option[(Fiber[HttpError, Int], Int)] = synchronized {
+      val current = activeH2Send
+      activeH2Send = None
+      current
     }
 
     def claimConnection(): Option[PooledConnection] = synchronized {
@@ -595,6 +668,12 @@ private[client] final class NativeHttpClient(
       decompressorCompleted = true
     }
 
+    def markDecompressorFailure(error: HttpError): Unit = synchronized {
+      decompressorError = Some(error)
+    }
+
+    def decompressorFailure: Option[HttpError] = synchronized(decompressorError)
+
     def isUnderlyingClean: Boolean = synchronized {
       underlyingCompleted && underlyingError.isEmpty && (!decompressorCreated || decompressorCompleted)
     }
@@ -605,28 +684,45 @@ private[client] final class NativeHttpClient(
     if millis <= 0 then 0 else math.min(millis, Int.MaxValue.toLong).toInt
   }
 
+  private def sendFiberCleanupDeadlineMillis: Long = {
+    val millis = config.requestTimeout.toMillis
+    if millis <= 0 then 1000L else math.max(200L, math.min(millis, 1000L))
+  }
+
+  private def interruptAndAwaitH2Send(fiber: Fiber[HttpError, Int]): Eru[Nothing, Unit] =
+    fiber.interrupt(InterruptCause.Cancelled(Some("Scoped HTTP/2 streaming cleanup"))).attempt.flatMap { _ =>
+      fiber.await
+        .timeout(java.time.Duration.ofMillis(sendFiberCleanupDeadlineMillis))
+        .attempt
+        .map(_ => ())
+    }
+
+  private def cancelH2Send(state: ScopedState): Eru[Nothing, Unit] =
+    state.claimH2Send() match {
+      case None => Eru.unit
+      case Some((fiber, _)) => interruptAndAwaitH2Send(fiber)
+    }
+
   private def cleanupScopedState(state: ScopedState): Eru[Nothing, Unit] =
     Eru.defer {
       state.closeDecompressor()
-      state.claimConnection() match {
-        case None => Eru.unit
-        case Some(conn) => pool.remove(conn).attempt.map(_ => ())
+      cancelH2Send(state).flatMap { _ =>
+        state.claimConnection() match {
+          case None => Eru.unit
+          case Some(conn) => pool.remove(conn).attempt.map(_ => ())
+        }
       }
     }
 
   private def cleanupHopAfterFailure(state: ScopedState): Eru[HttpError, Unit] = {
     state.closeDecompressor()
-    state.claimConnection() match {
-      case None => Eru.unit
-      case Some(conn) => pool.remove(conn).attempt.map(_ => ())
+    cancelH2Send(state).flatMap { _ =>
+      state.claimConnection() match {
+        case None => Eru.unit
+        case Some(conn) => pool.remove(conn).attempt.map(_ => ())
+      }
     }
   }
-
-  private def releaseConnectionInline(state: ScopedState): Eru[HttpError, Unit] =
-    state.claimConnection() match {
-      case None => Eru.unit
-      case Some(conn) => pool.release(conn).attempt.map(_ => ())
-    }
 
   private def sendStreamingInternal[B](
     request: Request[Body],
@@ -659,19 +755,18 @@ private[client] final class NativeHttpClient(
         for {
           channelAndProtocol <- acquireChannel(conn, requestWithDefaults)
           (channel, isHttp2) = channelAndProtocol
-          result <-
-            if isHttp2 then
-              releaseConnectionInline(state).flatMap { _ =>
-                Eru.fail(
-                  HttpError.InvalidRequest(
-                    InvalidRequest(
-                      "Scoped streaming responses are not supported over HTTP/2; use HTTP/1.1",
-                      "RFC 9113"
-                    )
-                  )
-                )
-              }
-            else
+          result <- (channel, isHttp2) match {
+            case (ssl: SSLSocketChannel, true) =>
+              runH2StreamingHop(
+                conn,
+                ssl,
+                originalRequest,
+                requestWithDefaults,
+                redirectCount,
+                state,
+                use
+              )
+            case _ =>
               runHttp1StreamingHop(
                 conn,
                 channel,
@@ -681,6 +776,7 @@ private[client] final class NativeHttpClient(
                 state,
                 use
               )
+          }
         } yield result
       hopWork.attempt
         .flatMap(outcome => cleanupHopAfterFailure(state).flatMap(_ => fromResult(outcome)))
@@ -716,6 +812,182 @@ private[client] final class NativeHttpClient(
           handleStreamingFinalResponse(reader, parsed, state, use)
         }
     } yield result
+
+  private def runH2StreamingHop[B](
+    conn: PooledConnection,
+    sslChannel: SSLSocketChannel,
+    originalRequest: Request[Body],
+    requestWithDefaults: Request[Body],
+    redirectCount: Int,
+    state: ScopedState,
+    use: Response[Body] => Eru[HttpError, B]
+  ): Eru[HttpError, B] =
+    for {
+      h2conn <- obtainH2Connection(conn, sslChannel)
+      requestWithCookies <- addCookiesIfNeeded(requestWithDefaults)
+      requestWithType <- addContentTypeIfNeeded(requestWithCookies)
+      bodyBytes <- h2RequestBodyBytes(requestWithType)
+      headers = h2RequestHeaders(requestWithType)
+      method = requestWithType.method.value
+      authority = NativeHttpClient.h2Authority(requestWithType.uri)
+      scheme = requestWithType.uri.scheme.getOrElse("https")
+      path = h2RequestPath(requestWithType.uri)
+      expectedStreamId <- h2conn.connection.nextStreamId
+      sendFiber <- runtime.fork(
+        h2conn
+          .sendRequest(method, path, authority, scheme, headers, bodyBytes)
+          .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
+          .mapError {
+            case _: TimeoutException => HttpError.TimeoutError(s"H2 request timeout after ${config.requestTimeout}")
+            case e: H2Error => h2ErrorToHttpError(e)
+            case e: Throwable => HttpError.NetworkError(s"H2 request error: ${e.getMessage}", Some(e))
+          }
+      )
+      _ <- Eru.effect { state.registerH2Send(sendFiber, expectedStreamId) }
+        .mapError(e => HttpError.NetworkError(s"Failed to register H2 send fiber: ${e.getMessage}", Some(e)))
+      responseData <- h2conn
+        .receiveResponseStreaming(expectedStreamId, config.maxResponseBytes)
+        .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
+        .mapError {
+          case _: TimeoutException => HttpError.TimeoutError(s"H2 response timeout after ${config.requestTimeout}")
+          case e: H2Error => h2ErrorToHttpError(e)
+          case e: Throwable => HttpError.NetworkError(s"H2 response error: ${e.getMessage}", Some(e))
+        }
+      (responseHeaders, responseChunkStream) = responseData
+      (statusCode, httpHeaders) <- validateH2StatusAndHeaders(responseHeaders)
+      _ <- validateH2ContentLength(responseHeaders)
+      body: Body = responseChunkStream match {
+        case None => Body.Empty
+        case Some(chunks) => Body.Stream(Eru.succeed(withH2ReadTimeout(chunks)), None, None)
+      }
+      parsed = Response(statusCode, httpHeaders, body, HttpVersion.HTTP_2_0)
+      validated <- parsed.validate.mapError(HttpError.InvalidResponse.apply)
+      _ <- updateCookieJar(requestWithDefaults.uri, validated.headers)
+      result <-
+        if config.followRedirects && isRedirect(validated.status) && redirectCount < config.maxRedirects then {
+          buildRedirectRequest(originalRequest, validated.status, validated.headers).flatMap { nextRequest =>
+            cleanupHopAfterFailure(state).flatMap { _ =>
+              sendStreamingInternal(nextRequest, redirectCount + 1, state, use)
+            }
+          }
+        } else {
+          handleH2StreamingFinalResponse(h2conn, validated, state, use)
+        }
+    } yield result
+
+  private def withH2ReadTimeout(stream: ChunkStream): ChunkStream =
+    ChunkStream.eval {
+      stream.pull
+        .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
+        .attempt
+        .map {
+          case Result.Success(None) => ChunkStream.Empty
+          case Result.Success(Some((chunk, rest))) =>
+            ChunkStream.single(chunk) ++ withH2ReadTimeout(rest)
+          case Result.Failure(_: TimeoutException) =>
+            ChunkStream.fail(HttpError.TimeoutError(s"Read timeout after ${config.requestTimeout}"))
+          case Result.Failure(error: HttpError) =>
+            ChunkStream.fail(error)
+          case Result.Failure(error: Throwable) =>
+            ChunkStream.fail(HttpError.NetworkError(s"Read error: ${error.getMessage}", Some(error)))
+        }
+    }
+
+  private def handleH2StreamingFinalResponse[B](
+    h2conn: H2ClientConnection,
+    parsed: Response[Body],
+    state: ScopedState,
+    use: Response[Body] => Eru[HttpError, B]
+  ): Eru[HttpError, B] =
+    for {
+      decodedResponse <- prepareStreamingBody(parsed, state)
+      interceptedResponse <- interceptResponse(decodedResponse)
+      useOutcome <- use(interceptedResponse).attempt
+      result <- finalizeH2FinalResponse(h2conn, state, useOutcome)
+    } yield result
+
+  private def h2SendFailure(exit: Exit[HttpError, Int], expectedStreamId: Int): Option[HttpError] =
+    exit match {
+      case Exit.Success(streamId) if streamId == expectedStreamId => None
+      case Exit.Success(streamId) =>
+        Some(HttpError.ProtocolError(s"Stream ID mismatch: expected $expectedStreamId, got $streamId", "RFC 9113"))
+      case Exit.Failure(error) => Some(error)
+      case Exit.Die(throwable) =>
+        Some(HttpError.NetworkError(s"Send fiber died: ${throwable.getMessage}", Some(throwable)))
+      case Exit.Interrupt(_, _) => Some(HttpError.NetworkError("Send fiber was interrupted", None))
+    }
+
+  private def awaitH2SendForReuse(
+    fiber: Fiber[HttpError, Int],
+    expectedStreamId: Int
+  ): Eru[Nothing, Option[HttpError]] =
+    fiber.await
+      .timeout(java.time.Duration.ofMillis(config.requestTimeout.toMillis))
+      .map(exit => h2SendFailure(exit, expectedStreamId))
+      .mapError {
+        case _: TimeoutException => HttpError.TimeoutError(s"H2 request timeout after ${config.requestTimeout}")
+        case e: Throwable => HttpError.NetworkError(s"H2 request error: ${e.getMessage}", Some(e))
+      }
+      .attempt
+      .flatMap {
+        case Result.Success(failure) => Eru.succeed(failure)
+        case Result.Failure(timeoutError) =>
+          interruptAndAwaitH2Send(fiber).map(_ => Some(timeoutError))
+      }
+
+  private def settleH2SendForCleanup(
+    fiber: Fiber[HttpError, Int],
+    expectedStreamId: Int
+  ): Eru[Nothing, Option[HttpError]] =
+    fiber.await
+      .timeout(java.time.Duration.ofMillis(1))
+      .attempt
+      .flatMap {
+        case Result.Success(exit) => Eru.succeed(h2SendFailure(exit, expectedStreamId))
+        case Result.Failure(_) => interruptAndAwaitH2Send(fiber).map(_ => None)
+      }
+
+  private def finalizeH2FinalResponse[B](
+    h2conn: H2ClientConnection,
+    state: ScopedState,
+    useOutcome: Result[HttpError, B]
+  ): Eru[HttpError, B] = {
+    val callbackSucceeded = useOutcome match {
+      case Result.Success(_) => true
+      case Result.Failure(_) => false
+    }
+    state.closeDecompressor()
+    val completedClean = state.isUnderlyingClean
+    val underlyingFailure = state.underlyingFailure
+    val decompressionFailure = state.decompressorFailure
+    val reusableNeedsSend = callbackSucceeded && completedClean
+    val sendOutcome: Eru[Nothing, Option[HttpError]] =
+      state.claimH2Send() match {
+        case None => Eru.succeed(None)
+        case Some((fiber, expectedStreamId)) =>
+          if reusableNeedsSend then awaitH2SendForReuse(fiber, expectedStreamId)
+          else settleH2SendForCleanup(fiber, expectedStreamId)
+      }
+    for {
+      sendFailure <- sendOutcome
+      goingAway <- h2conn.connection.isGoingAway
+      reusable = callbackSucceeded && completedClean && sendFailure.isEmpty && !goingAway
+      _ <- state.claimConnection() match {
+        case None => Eru.unit
+        case Some(claimedConn) =>
+          if reusable then pool.release(claimedConn).attempt.map(_ => ())
+          else pool.remove(claimedConn).attempt.map(_ => ())
+      }
+      result <- useOutcome match {
+        case Result.Failure(error) => Eru.fail(error)
+        case Result.Success(value) =>
+          sendFailure.orElse(underlyingFailure).orElse(decompressionFailure) match {
+            case Some(error) => Eru.fail(error)
+            case None => Eru.succeed(value)
+          }
+      }
+    } yield result
+  }
 
   private def handleStreamingFinalResponse[B](
     reader: BufferedSocketReader,
@@ -804,8 +1076,10 @@ private[client] final class NativeHttpClient(
         case Result.Success(Some(chunk)) =>
           ChunkStream.single(chunk) ++ decompressorChunkStream(decompressor, state)
         case Result.Failure(error) =>
+          val mapped = mapCompressionError(error, state)
+          state.markDecompressorFailure(mapped)
           closeDecompressorQuietly(decompressor)
-          ChunkStream.fail(mapCompressionError(error, state))
+          ChunkStream.fail(mapped)
       }
     }
 

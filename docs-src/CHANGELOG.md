@@ -18,25 +18,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the path as the documented exception and rejected in the query and fragment. `parseEither` needs
   no `Eru` runtime or effect execution and catches no defects.
 - `HttpClient.withStreamingResponse[A, B](Request[A])(Response[Body] => Eru[HttpError, B])` — scoped,
-  headers-first streaming response API. The trait default delegates to `send` and materializes
-  `Body.Binary` for source compatibility; `NativeHttpClient` overrides it for HTTP/1.1. Chunked and
-  fixed `Content-Length` responses deliver a live `Body.Stream` after headers before body bytes are
-  pulled; fixed streams report `contentLength = Some(declared)` and `mediaType = None`, pull bounded
-  chunks of available bytes, end cleanly only after exactly the declared bytes, map truncation to
+  headers-first streaming response API for HTTP/1.1 and HTTPS HTTP/2 (ALPN `h2`). The trait default
+  delegates to `send` and materializes `Body.Binary` for source compatibility; `NativeHttpClient`
+  overrides it with live HTTP/1.1 and HTTP/2 paths. Chunked and fixed `Content-Length` HTTP/1.1
+  responses deliver a live `Body.Stream` after headers before body bytes are pulled; fixed streams
+  report `contentLength = Some(declared)` and `mediaType = None`, pull bounded chunks of available
+  bytes, end cleanly only after exactly the declared bytes, map truncation to
   `HttpError.NetworkError` and fixed-pull timeout to `HttpError.TimeoutError`, and cache a terminal
-  failure per stream step. HEAD/204/304/`Content-Length: 0` responses arrive as `Body.Empty`.
-  Request preparation, validation/encoding failures, redirects, FIFO interceptors, caps, and
-  timeouts match `send`; live stream reads use the pooled reader's per-read timeout and map expiry
-  to `HttpError.TimeoutError`. A fixed declared length over `maxResponseBytes` fails before `use`.
-  Automatic decompression wraps chunked and fixed streams with `Compression.decompressChunks`
-  bounded by `maxDecompressedBytes`, strips `Content-Encoding` and `Content-Length`, and sets the
-  adapted body's `contentLength` to `None`; raw and decompressed cap failures keep the
-  `maxResponseBytes` and `maxDecompressedBytes` shapes. The scope owns the connection and
-  decompressor on every exit path, reusing the connection only after a cleanly completed,
-  keep-alive-eligible response and removing it on callback failure, early return, stream failure,
-  `Connection: close`, or redirect hops. HTTP/2 ALPN selection is rejected before writing a request
-  with `HttpError.InvalidRequest` and the connection is released. HTTP/2 scoped streaming remains a
-  recorded follow-up (frame-level HTTP/2 body streaming).
+  failure per stream step. HTTP/1.1 HEAD/204/304/`Content-Length: 0` responses arrive as
+  `Body.Empty`. HTTP/2 responses deliver `Response.version = HTTP_2_0` after the final HEADERS block
+  with a live pull-driven `Body.Stream` and `contentLength = None` before DATA, or `Body.Empty` when
+  final HEADERS carry END_STREAM (including bodyless HEAD/204/304); 1xx blocks are skipped and split
+  final HEADERS/CONTINUATION blocks are assembled. HTTP/2 DATA streaming uses the core client's
+  pull-driven flow-control credit and cumulative `maxResponseBytes` cap, validates trailers without
+  exposing them, rejects duplicate, non-decimal, or negative `Content-Length` with
+  `HttpError.ProtocolError` before `use`, and rejects a valid declared length over
+  `maxResponseBytes` before `use` with the `maxResponseBytes=<limit>` shape. HTTP/2 in-memory request
+  bodies are supported; HTTP/2 request `Body.Stream` bodies remain rejected with
+  `HttpError.InvalidRequest` before `use`. Request preparation, validation/encoding failures,
+  redirects, FIFO interceptors, caps, and timeouts match `send`; live HTTP/1.1 stream reads use the
+  pooled reader's per-read timeout, and HTTP/2 headers, per-pull reads, and the final bounded
+  send-fiber await map expiry to `HttpError.TimeoutError`. Automatic decompression wraps streaming
+  responses with `Compression.decompressChunks` bounded by `maxDecompressedBytes`, strips
+  `Content-Encoding` and `Content-Length`, and sets the adapted body's `contentLength` to `None`;
+  raw and decompressed cap failures keep the `maxResponseBytes` and `maxDecompressedBytes` shapes.
+  The scope owns the connection, decompressor, and HTTP/2 send fiber on every exit path, reusing an
+  HTTP/1.1 connection only after a cleanly completed, keep-alive-eligible response and an HTTP/2
+  connection only after clean stream completion, decompressor completion, a successful send fiber
+  with the expected stream ID, and no GOAWAY or protocol failure; callback failure, early return,
+  stream failure, send-fiber failure or stream-ID mismatch, redirect hops, unconsumed interceptor
+  bodies, and `Connection: close` remove the connection and send GOAWAY for HTTP/2. Server-side
+  HTTP/2 handler streaming (`Body.Stream`, `Response.sse`, `Response.withSSE`) remains fail-closed
+  with 500 and no stream DATA.
 - `HttpParser.parseResponseWithReaderStreaming` and `ResponseReader.parseResponseStreaming` — additive
   opt-in response parsers that return a non-zero fixed `Content-Length` body within the cap as
   `Body.Stream` with `contentLength = Some(declared)` and `mediaType = None` without reading the body
