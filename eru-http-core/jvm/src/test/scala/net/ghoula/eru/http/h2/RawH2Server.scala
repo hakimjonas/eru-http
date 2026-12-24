@@ -49,6 +49,29 @@ object RawH2Server {
     val sslContext: SSLContext,
     private[RawH2Server] val closeRequested: CountDownLatch
   ) {
+    private val observed = scala.collection.mutable.ListBuffer.empty[H2ParsedFrame]
+
+    private[RawH2Server] def recordFrame(frame: H2ParsedFrame): Unit = observed.synchronized {
+      observed += frame
+      observed.notifyAll()
+    }
+
+    /** Client frames read after the request HEADERS by the interactive observer. */
+    def observedFrames: List[H2ParsedFrame] = observed.synchronized(observed.toList)
+
+    /** Wait until the observed client frames satisfy `condition`, or the timeout expires. */
+    def awaitObserved(timeoutMillis: Long)(condition: List[H2ParsedFrame] => Boolean): List[H2ParsedFrame] = {
+      val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
+      observed.synchronized {
+        var snapshot = observed.toList
+        while !condition(snapshot) && System.nanoTime() < deadline do {
+          val remaining = (deadline - System.nanoTime()) / 1_000_000L
+          if remaining > 0 then observed.wait(math.max(1L, remaining))
+          snapshot = observed.toList
+        }
+        snapshot
+      }
+    }
 
     /** Ask the server to close the TLS connection. */
     def close(): Unit = closeRequested.countDown()
@@ -75,6 +98,101 @@ object RawH2Server {
     */
   def withServer[A](script: Wire => Unit)(client: Handle => A): A =
     withServerObservingRequest((wire, _) => script(wire))(client)
+
+  /** Like [[withServer]], but after the first request HEADERS a background observer records every
+    * client frame on the [[Handle]] and can optionally replenish request flow-control windows while
+    * `script` drives the response. The script receives the handle so it can gate on observed client
+    * frames.
+    */
+  def withInteractiveServer[A](
+    autoReplenishRequestData: Boolean = false,
+    initialServerSettings: List[SettingsEntry] = Nil
+  )(
+    script: (Wire, Handle) => Unit
+  )(client: Handle => A): A = {
+    val (keystorePath, password) = TestKeystores.generateSelfSignedKeystore()
+    val serverSocket = ServerSocketChannel.open()
+
+    try {
+      serverSocket.bind(new InetSocketAddress("localhost", 0)): Unit
+      val port = serverSocket.socket().getLocalPort
+      val sslContext = createSSLContext(keystorePath, password)
+      val handle = new Handle(port, sslContext, new CountDownLatch(1))
+      @volatile var serverError: Option[Throwable] = None
+      @volatile var observing = true
+
+      val serverThread = new Thread(() => {
+        var readerThread: Option[Thread] = None
+        try {
+          val clientSocket = serverSocket.accept()
+          val serverSsl = SSLSocketChannel.server(clientSocket, sslContext, SSLSocketChannel.Http2Protocols)
+          serverSsl.doHandshake()
+          serverSsl.readTimeoutMillis = 5000
+
+          val preface = readFully(serverSsl, H2Frame.ConnectionPreface.length)
+          if !preface.sameElements(H2Frame.ConnectionPreface) then
+            throw new IllegalStateException("client H2 preface mismatch")
+          readFrameBytes(serverSsl): Unit
+
+          val wire = new WireImpl(serverSsl)
+          wire.settings(initialServerSettings)
+
+          var sawRequest = false
+          while !sawRequest do {
+            val frame = readFrameBytes(serverSsl)
+            if frame(3) == H2Frame.FrameType.Headers then sawRequest = true
+          }
+
+          // The observer blocks on reads without a socket timeout; closing the client channel
+          // ends it with EOF/reset when the test exits.
+          serverSsl.readTimeoutMillis = 0
+          val observer = new Thread(() => {
+            try {
+              while observing do {
+                val bytes = readFrameBytes(serverSsl)
+                val parsed = H2FrameCodec.parseFrame(ByteBuffer.wrap(bytes)).unsafeRunSync()
+                handle.recordFrame(parsed)
+                parsed match {
+                  case data: DataFrame if autoReplenishRequestData && data.data.nonEmpty =>
+                    wire.windowUpdate(0, data.data.length)
+                    if !data.isEndStream then wire.windowUpdate(data.streamId, data.data.length)
+                  case _ => ()
+                }
+              }
+            } catch {
+              case _: EOFException => ()
+              case _: java.io.IOException => ()
+              case _: Throwable => ()
+            }
+          })
+          observer.setDaemon(true)
+          observer.start()
+          readerThread = Some(observer)
+
+          script(wire, handle)
+          handle.closeRequested.await(10, TimeUnit.SECONDS): Unit
+          observing = false
+          serverSsl.close()
+          readerThread.foreach(_.join(2000))
+        } catch {
+          case error: Throwable => serverError = Some(error)
+        }
+      })
+      serverThread.setDaemon(true)
+      serverThread.start()
+
+      val result =
+        try client(handle)
+        finally {
+          handle.close()
+          serverThread.join(10000)
+          serverSocket.close()
+        }
+
+      serverError.foreach(error => throw error)
+      result
+    } finally Files.deleteIfExists(keystorePath): Unit
+  }
 
   /** Like [[withServer]], but `script` also receives the raw client frames read before and
     * including the first request HEADERS frame (for example the SETTINGS ACK and the HEADERS
