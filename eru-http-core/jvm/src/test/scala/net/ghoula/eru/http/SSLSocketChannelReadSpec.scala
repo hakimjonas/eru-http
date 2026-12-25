@@ -8,7 +8,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.{ServerSocketChannel, SocketChannel}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import javax.net.ssl.SSLEngineResult.{HandshakeStatus, Status}
 import javax.net.ssl.{SSLContext, SSLEngine}
@@ -152,6 +152,9 @@ private final class RawTlsServer(socket: SocketChannel, context: SSLContext) {
     wrapRecord(empty.duplicate(), allowClosed = true)
   }
 
+  /** Close the accepted server socket from the test thread. */
+  def closeServerSide(): Unit = socket.close()
+
   /** Write every chunk in a single blocking write sequence so the peer can read them together. */
   def writeCombined(chunks: Array[Byte]*): Unit = {
     val total = chunks.map(_.length).sum
@@ -162,53 +165,9 @@ private final class RawTlsServer(socket: SocketChannel, context: SSLContext) {
   }
 }
 
-private final class SeparatedRecordDiagnostics {
-  private val serverThreadRef = new AtomicReference[Thread]()
-  private val peerRef = new AtomicReference[RawTlsServer]()
-  private val serverErrorRef = new AtomicReference[Throwable]()
-  private val appReadReleasedAtNanos = new AtomicLong(-1L)
-  private val closeWrittenAtNanos = new AtomicLong(-1L)
-  private val clientWaitNanos = new AtomicLong(-1L)
-  val appWritten = new CountDownLatch(1)
-  val appRead = new CountDownLatch(1)
-  val closeWritten = new CountDownLatch(1)
-
-  def attachServerThread(thread: Thread): Unit = serverThreadRef.set(thread)
-  def attachPeer(peer: RawTlsServer): Unit = peerRef.set(peer)
-  def recordServerError(error: Throwable): Unit = serverErrorRef.set(error)
-  def recordClientWait(nanos: Long): Unit = clientWaitNanos.set(nanos)
-  def markAppReadReleased(): Unit = appReadReleasedAtNanos.set(System.nanoTime())
-  def markCloseWritten(): Unit = closeWrittenAtNanos.set(System.nanoTime())
-
-  def render(): String = {
-    val threadText = Option(serverThreadRef.get()) match {
-      case Some(thread) => s"serverThreadAlive=${thread.isAlive}, serverThreadState=${thread.getState}"
-      case None => "serverThreadAlive=unknown, serverThreadState=unknown"
-    }
-    val releasedAt = appReadReleasedAtNanos.get()
-    val closeWrittenAt = closeWrittenAtNanos.get()
-    val releaseToCloseText =
-      if releasedAt < 0L then "appReadReleaseToCloseWritten=unobserved"
-      else if closeWrittenAt < 0L then
-        s"appReadReleaseToCloseWritten=closeWrittenNotObserved (sinceAppReadRelease=${SpecDiagnostics.millis(System.nanoTime() - releasedAt)})"
-      else s"appReadReleaseToCloseWritten=${SpecDiagnostics.millis(closeWrittenAt - releasedAt)}"
-    val serverErrorText = Option(serverErrorRef.get()).map(_.toString).getOrElse("none")
-    val writeText = Option(peerRef.get()).map(_.writeDiagnostics).getOrElse("writeAllStats=unavailable")
-    s"elapsedClientWait=${SpecDiagnostics.millis(clientWaitNanos.get())}, $threadText, " +
-      s"appReadCount=${appRead.getCount}, closeWrittenCount=${closeWritten.getCount}, " +
-      s"$releaseToCloseText, serverError=$serverErrorText, $writeText"
-  }
-}
-
 class SSLSocketChannelReadSpec extends FunSuite {
 
-  private def withTlsClient(serverAction: RawTlsServer => Unit)(clientAction: SSLSocketChannel => Unit): Unit =
-    withTlsClient(serverAction, None)(clientAction)
-
-  private def withTlsClient(
-    serverAction: RawTlsServer => Unit,
-    diagnostics: Option[SeparatedRecordDiagnostics]
-  )(clientAction: SSLSocketChannel => Unit): Unit = {
+  private def withTlsClient(testBody: (SSLSocketChannel, RawTlsServer) => Unit): Unit = {
     val (keyStorePath, password) = TestKeystores.generateSelfSignedKeystore()
     val serverConfig = TlsConfig(
       protocols = List(TlsVersion.TLSv1_3),
@@ -221,7 +180,9 @@ class SSLSocketChannelReadSpec extends FunSuite {
     val serverSocket = ServerSocketChannel.open()
     serverSocket.bind(new InetSocketAddress("127.0.0.1", 0)): Unit
     val port = serverSocket.socket().getLocalPort
-    val clientReady = new CountDownLatch(1)
+    val handshakeComplete = new CountDownLatch(1)
+    val releaseServer = new CountDownLatch(1)
+    val peerRef = new AtomicReference[RawTlsServer]()
     val serverError = new AtomicReference[Throwable]()
 
     val serverThread = new Thread(
@@ -231,67 +192,92 @@ class SSLSocketChannelReadSpec extends FunSuite {
           try {
             val peer = new RawTlsServer(socket, serverContext)
             peer.handshake()
-            if !clientReady.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS) then {
-              throw new IllegalStateException("Client handshake did not complete in time")
-            }
-            serverAction(peer)
+            peerRef.set(peer)
+            handshakeComplete.countDown()
+            releaseServer.await()
           } finally socket.close()
         } catch {
           case error: Throwable =>
-            diagnostics.foreach(_.recordServerError(error))
             serverError.set(error)
+            handshakeComplete.countDown()
         }
       },
       "tls-read-spec-server"
     )
-    diagnostics.foreach(_.attachServerThread(serverThread))
     serverThread.start()
 
-    val clientSocket = SocketChannel.open(new InetSocketAddress("127.0.0.1", port))
-    val client = SSLSocketChannel.client(
-      clientSocket,
-      clientContext,
-      "localhost",
-      port,
-      verifyHostname = false,
-      alpnProtocols = Array.empty
-    )
+    var client: Option[SSLSocketChannel] = None
+    var clientSocket: Option[SocketChannel] = None
     var clientFailure: Option[Throwable] = None
+    var handshakeFailure: Option[Throwable] = None
     try {
-      client.readTimeoutMillis = ReadSpecTimeouts.millis.toInt
-      client.doHandshake()
-      clientReady.countDown()
-      clientAction(client)
+      val socket = SocketChannel.open(new InetSocketAddress("127.0.0.1", port))
+      clientSocket = Some(socket)
+      val channel = SSLSocketChannel.client(
+        socket,
+        clientContext,
+        "localhost",
+        port,
+        verifyHostname = false,
+        alpnProtocols = Array.empty
+      )
+      client = Some(channel)
+      channel.readTimeoutMillis = ReadSpecTimeouts.millis.toInt
+      channel.doHandshake()
+      val handshakeCompleted = handshakeComplete.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS)
+      val publishedError = Option(serverError.get())
+      val publishedPeer = Option(peerRef.get())
+      if !handshakeCompleted then {
+        handshakeFailure = Some(
+          new IllegalStateException(
+            s"server TLS handshake did not complete within ${ReadSpecTimeouts.millis} ms (serverError=${publishedError
+                .map(_.toString)
+                .getOrElse("none")})"
+          )
+        )
+      } else if publishedError.isEmpty then {
+        publishedPeer match {
+          case Some(peer) => testBody(channel, peer)
+          case None =>
+            handshakeFailure = Some(
+              new IllegalStateException("server TLS handshake completed without publishing a peer")
+            )
+        }
+      }
     } catch {
       case error: Throwable => clientFailure = Some(error)
     } finally {
-      try client.close()
-      catch { case _: Exception => () }
+      client.foreach(channel =>
+        try channel.close()
+        catch { case _: Exception => () }
+      )
+      clientSocket.foreach(socket =>
+        try socket.close()
+        catch { case _: Exception => () }
+      )
       try serverSocket.close()
       catch { case _: Exception => () }
+      releaseServer.countDown()
       serverThread.join(15000)
       Files.deleteIfExists(keyStorePath): Unit
     }
 
-    val diagnosticText = diagnostics.map(_.render())
+    val writeDiagnosticsText = Option(peerRef.get())
+      .map(_.writeDiagnostics)
+      .getOrElse("writeAllStats=unavailable")
     val serverFailure = Option(serverError.get()).map { error =>
-      diagnosticText match {
-        case Some(text) =>
-          val errorMessage = Option(error.getMessage).getOrElse(error.getClass.getName)
-          new RuntimeException(s"$errorMessage; diagnostics: $text", error)
-        case None => error
-      }
+      val errorMessage = Option(error.getMessage).getOrElse(error.getClass.getName)
+      new RuntimeException(s"$errorMessage; diagnostics: $writeDiagnosticsText", error)
     }
     val aliveFailure =
       if serverThread.isAlive then {
-        val diagnosticSuffix = diagnosticText.map(text => s"; diagnostics: $text").getOrElse("")
         Some(
           new IllegalStateException(
-            s"server thread ${serverThread.getName} still alive after 15000 ms join (state=${serverThread.getState})$diagnosticSuffix"
+            s"server thread ${serverThread.getName} still alive after 15000 ms join (state=${serverThread.getState}); diagnostics: $writeDiagnosticsText"
           )
         )
       } else None
-    val failures = clientFailure.toList ++ serverFailure.toList ++ aliveFailure.toList
+    val failures = clientFailure.toList ++ serverFailure.toList ++ handshakeFailure.toList ++ aliveFailure.toList
     failures match {
       case Nil => ()
       case single :: Nil => throw single
@@ -312,15 +298,11 @@ class SSLSocketChannelReadSpec extends FunSuite {
 
   test("coalesced final application data and close-notify delivers data before EOF") {
     val payload = "final application bytes".getBytes(StandardCharsets.UTF_8)
-    val written = new CountDownLatch(1)
 
-    withTlsClient { peer =>
+    withTlsClient { (client, peer) =>
       val appRecord = peer.applicationRecord(payload)
       val closeNotify = peer.closeNotifyRecord()
       peer.writeCombined(appRecord, closeNotify)
-      written.countDown()
-    } { client =>
-      assert(written.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS), "server did not write records")
       val dst = ByteBuffer.allocate(payload.length + 16)
       val first = client.read(dst)
       assertEquals(first, payload.length, "first read must deliver application bytes before close_notify")
@@ -332,46 +314,22 @@ class SSLSocketChannelReadSpec extends FunSuite {
 
   test("separated application record and close-notify returns payload then EOF") {
     val payload = "separated application bytes".getBytes(StandardCharsets.UTF_8)
-    val diagnostics = new SeparatedRecordDiagnostics()
 
-    withTlsClient(
-      { peer =>
-        diagnostics.attachPeer(peer)
-        peer.writeCombined(peer.applicationRecord(payload))
-        diagnostics.appWritten.countDown()
-        val appReadObserved = diagnostics.appRead.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS)
-        if appReadObserved then diagnostics.markAppReadReleased()
-        assert(appReadObserved, "client did not read app record")
-        peer.writeCombined(peer.closeNotifyRecord())
-        diagnostics.closeWritten.countDown()
-        diagnostics.markCloseWritten()
-      },
-      Some(diagnostics)
-    ) { client =>
-      assert(
-        diagnostics.appWritten.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS),
-        "server did not write app record"
-      )
+    withTlsClient { (client, peer) =>
+      peer.writeCombined(peer.applicationRecord(payload))
       val dst = ByteBuffer.allocate(payload.length + 16)
       val first = client.read(dst)
       assertEquals(first, payload.length)
       assertEquals(drain(dst), new String(payload, StandardCharsets.UTF_8))
-      diagnostics.appRead.countDown()
-      val waitStart = System.nanoTime()
-      val closeObserved = diagnostics.closeWritten.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS)
-      diagnostics.recordClientWait(System.nanoTime() - waitStart)
-      if !closeObserved then {
-        assert(closeObserved, s"server did not write close_notify; diagnostics: ${diagnostics.render()}")
-      }
+      peer.writeCombined(peer.closeNotifyRecord())
       val second = client.read(ByteBuffer.allocate(16))
       assertEquals(second, -1)
     }
   }
 
   test("clean close-notify at a record boundary returns EOF without data or exception") {
-    withTlsClient { peer =>
+    withTlsClient { (client, peer) =>
       peer.writeCombined(peer.closeNotifyRecord())
-    } { client =>
       val dst = ByteBuffer.allocate(64)
       val read = client.read(dst)
       assertEquals(read, -1)
@@ -382,16 +340,13 @@ class SSLSocketChannelReadSpec extends FunSuite {
   test("partial-record EOF delivers complete bytes and leaves later reads at EOF") {
     val payload = "complete record before truncation".getBytes(StandardCharsets.UTF_8)
     val truncatedPayload = "truncated following record".getBytes(StandardCharsets.UTF_8)
-    val written = new CountDownLatch(1)
 
-    withTlsClient { peer =>
+    withTlsClient { (client, peer) =>
       val complete = peer.applicationRecord(payload)
       val next = peer.applicationRecord(truncatedPayload)
       val partial = next.take(5)
       peer.writeCombined(complete, partial)
-      written.countDown()
-    } { client =>
-      assert(written.await(ReadSpecTimeouts.millis, TimeUnit.MILLISECONDS), "server did not write records")
+      peer.closeServerSide()
       val dst = ByteBuffer.allocate(payload.length + 64)
       val first = client.read(dst)
       assertEquals(first, payload.length)
