@@ -161,6 +161,51 @@ class ResponseReaderSpec extends FunSuite {
     assertEquals(notModified.body, Body.Empty)
   }
 
+  // ===== Raw parser non-validation contract =====
+
+  // Contract falsifier: if the parser started validating, the raw-parse assertions below fail;
+  // if Response.validate stopped rejecting a 201 without Location, the validate assertion fails.
+  test("raw parse accepts 201 without Location while Response.validate rejects it") {
+    val raw = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
+    val response = responseReader(raw).parseResponse().assertSuccess
+    assertEquals(response.status, StatusCode.Created)
+    assertEquals(response.headers.getFirst(HeaderNames.Location), None)
+    response.body match {
+      case Body.Binary(bytes, _) => assertEquals(bytes.asString(Charset.UTF8), "ok")
+      case other => fail(s"Expected Body.Binary, got $other")
+    }
+
+    val error = response.validate.assertFailure
+    assertEquals(error.reason, "Status 201 requires headers: Location")
+    assertEquals(error.rfc, "RFC 9110 Section 15")
+  }
+
+  test("parseResponseStreaming raw-parses 201 without Location as a Body.Stream") {
+    val raw = "HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok"
+    val response = responseReader(raw).parseResponseStreaming().assertSuccess
+    assertEquals(response.status, StatusCode.Created)
+    assertEquals(response.headers.getFirst(HeaderNames.Location), None)
+    val stream = response.body match {
+      case streamBody: Body.Stream => streamBody.chunks.assertSuccess
+      case other => fail(s"Expected Body.Stream, got $other")
+    }
+    val (chunk, rest) = stream.pull.assertSuccess.getOrElse(fail("Expected the fixed body chunk"))
+    assertEquals(chunk.asString(Charset.UTF8), "ok")
+    assertEquals(rest.pull.assertSuccess, None)
+  }
+
+  test("201 with Location parses raw and passes Response.validate") {
+    val raw = "HTTP/1.1 201 Created\r\nLocation: /items/1\r\nContent-Length: 2\r\n\r\nok"
+    val response = responseReader(raw).parseResponse().assertSuccess
+    assertEquals(response.status, StatusCode.Created)
+    assertEquals(response.headers.getFirst(HeaderNames.Location).map(_.value), Some("/items/1"))
+    response.body match {
+      case Body.Binary(bytes, _) => assertEquals(bytes.asString(Charset.UTF8), "ok")
+      case other => fail(s"Expected Body.Binary, got $other")
+    }
+    assertEquals(response.validate.assertSuccess.status, StatusCode.Created)
+  }
+
   // ===== Body cap boundaries =====
 
   test("ResponseReader accepts a Content-Length body exactly at maxBodySize") {

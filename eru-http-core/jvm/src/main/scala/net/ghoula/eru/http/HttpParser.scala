@@ -163,6 +163,10 @@ object HttpParser {
     * explicit body cap, optional request method, per-read timeout, and reader reuse across
     * responses, use `ResponseReader`.
     *
+    * Raw parser contract: this method parses HTTP/1.1 message framing only and does not call
+    * `Response.validate`. Callers that need RFC 9110 validation must call `Response.validate`
+    * explicitly.
+    *
     * @param socket
     *   The socket channel to read from (must be in blocking mode)
     * @return
@@ -195,6 +199,10 @@ object HttpParser {
     * next response and does not change the timeout. The caller owns the reader and channel.
     * [[parseResponseWithReaderStreaming]] is the additive opt-in that returns fixed
     * `Content-Length` bodies as live streams; this method keeps the materializing default.
+    *
+    * Raw parser contract: this method parses HTTP/1.1 message framing only and does not call
+    * `Response.validate`. Callers that need RFC 9110 validation must call `Response.validate`
+    * explicitly.
     *
     * @param reader
     *   The buffered socket reader to use
@@ -229,8 +237,11 @@ object HttpParser {
     * and caches a terminal failure per stream step. A socket timeout during a pull fails with
     * `HttpError.TimeoutError`; EOF or another I/O failure before the declared length fails with
     * `HttpError.NetworkError`. The stream never reads past the declared length, so bytes belonging
-    * to a following response stay buffered for `reset()` and the next parse. The parser remains raw
-    * and does not call `Response.validate`.
+    * to a following response stay buffered for `reset()` and the next parse.
+    *
+    * Raw parser contract: this method parses HTTP/1.1 message framing only and does not call
+    * `Response.validate`. Callers that need RFC 9110 validation must call `Response.validate`
+    * explicitly.
     *
     * @param reader
     *   the buffered socket reader to use
@@ -900,10 +911,18 @@ object HttpParser {
   * without reading further bytes. Earlier delivered chunks remain delivered. Errors are observed
   * only when pulled: a caller that stops early or ignores the stream never sees a later failure and
   * must discard the connection instead of calling `reset()` or reusing the reader.
+  *
+  * Raw parser contract: `ResponseReader` parses HTTP/1.1 message framing only and does not call
+  * `Response.validate`. Callers that need RFC 9110 validation must call `Response.validate`
+  * explicitly.
   */
 final class ResponseReader private[http] (private val reader: BufferedSocketReader) {
 
   /** Parses the next HTTP/1.1 response from this handle.
+    *
+    * Raw parser contract: this method parses HTTP/1.1 message framing only and does not call
+    * `Response.validate`. Callers that need RFC 9110 validation must call `Response.validate`
+    * explicitly.
     *
     * @param maxBodySize
     *   maximum body size in bytes; exactly `maxBodySize` is accepted and `maxBodySize + 1` fails
@@ -930,6 +949,10 @@ final class ResponseReader private[http] (private val reader: BufferedSocketRead
     * EOF or I/O failure to `HttpError.NetworkError`. Call `reset()` only after the fixed stream has
     * been consumed to clean `None` (or after a bodyless or zero-length response), never after an
     * early stop, failure, or timeout.
+    *
+    * Raw parser contract: this method parses HTTP/1.1 message framing only and does not call
+    * `Response.validate`. Callers that need RFC 9110 validation must call `Response.validate`
+    * explicitly.
     *
     * @param maxBodySize
     *   maximum body size in bytes; exactly `maxBodySize` is accepted and `maxBodySize + 1` fails
