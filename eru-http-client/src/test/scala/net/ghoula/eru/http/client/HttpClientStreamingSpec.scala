@@ -298,6 +298,21 @@ class HttpClientStreamingSpec extends FunSuite {
       case Result.Failure(error) => Left(String.valueOf(error))
     }
 
+  private final class ServerCloseObservation {
+    private val closed = new AtomicBoolean(false)
+    private val recorded = new CountDownLatch(1)
+
+    def record(result: Boolean): Unit = {
+      closed.set(result)
+      recorded.countDown()
+    }
+
+    def get(): Boolean = closed.get()
+
+    def awaitRecorded(timeoutMillis: Long): Boolean =
+      recorded.await(timeoutMillis, TimeUnit.MILLISECONDS)
+  }
+
   private def awaitSuccess[A](result: Either[String, A])(using Location): A = result match {
     case Right(value) => value
     case Left(error) => fail(s"Expected success but got: $error")
@@ -1193,13 +1208,14 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - callback failure removes the connection and releases the permit") {
     val callbackCount = callbacks()
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/held" then {
         exchange.write(chunkedHeaders)
         exchange.writeChunk("first")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1235,6 +1251,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assertEquals(callbackCount.get(), 1)
       assertEquals(expectFailure(first).message, "callback failed (test)")
       assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "server should observe the connection close after callback failure")
       assertEquals(server.connections, 2)
     }
@@ -1242,13 +1262,14 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - early return without consuming the body closes the connection without draining") {
     val callbackCount = callbacks()
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/held" then {
         exchange.write(chunkedHeaders)
         exchange.writeChunk("first")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1271,6 +1292,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assertEquals(callbackCount.get(), 1)
       assertEquals(expectSuccess(first), "returned-early")
       assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "server should observe the connection close on early return")
       assertEquals(server.connections, 2)
     }
@@ -1278,13 +1303,14 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - early return after one chunk closes the connection and releases the permit") {
     val callbackCount = callbacks()
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/held" then {
         exchange.write(chunkedHeaders)
         exchange.writeChunk("partial")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1316,6 +1342,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assertEquals(callbackCount.get(), 1)
       assertEquals(expectSuccess(first), "partial")
       assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "server should observe the connection close after early chunk return")
       assertEquals(server.connections, 2)
     }
@@ -1386,13 +1416,14 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - timeout during a live stream pull propagates TimeoutError and releases the permit") {
     val firstChunk = new AtomicReference[String]("")
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/stall" then {
         exchange.write(chunkedHeaders)
         exchange.writeChunk("first")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1429,6 +1460,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assert(isTimeoutError(timeoutError), s"expected TimeoutError, got $timeoutError")
       assertEquals(firstChunk.get(), "first")
       assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "stream timeout should remove and close the connection")
       assertEquals(server.connections, 2)
     }
@@ -1467,7 +1502,7 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - raw chunked body over maxResponseBytes fails with the maxResponseBytes shape") {
     val delivered = new AtomicInteger(0)
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/over" then {
@@ -1475,7 +1510,8 @@ class HttpClientStreamingSpec extends FunSuite {
         exchange.writeChunk("12345")
         exchange.writeChunk("678901")
         exchange.finishChunks()
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
       }
@@ -1518,6 +1554,10 @@ class HttpClientStreamingSpec extends FunSuite {
       }
       assert(delivered.get() <= 10, s"delivered ${delivered.get()} bytes past cap")
       assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "raw cap failure should remove the connection")
       assertEquals(server.connections, 2)
     }
@@ -1677,7 +1717,7 @@ class HttpClientStreamingSpec extends FunSuite {
   test("HttpClient - compressed early exit closes the decompressor and releases the permit") {
     val plain = Bytes.fromArray(Array.fill[Byte](64 * 1024)('z'.toByte))
     val compressed = Compression.compress(plain, ContentEncoding.Gzip).assertSuccess
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/gz-held" then {
@@ -1685,7 +1725,8 @@ class HttpClientStreamingSpec extends FunSuite {
           "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n"
         )
         exchange.writeChunkBytes(compressed.unsafeArray)
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -1715,6 +1756,10 @@ class HttpClientStreamingSpec extends FunSuite {
       val (first, second) = awaitSuccess(result)
       assert(first.isSuccess, s"expected first chunk, got $first")
       assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "compressed early exit should close the decompressor and connection")
       assertEquals(server.connections, 2)
     }
@@ -2197,12 +2242,13 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - timeout during a fixed stream pull propagates TimeoutError and releases the permit") {
     val firstChunk = new AtomicReference[String]("")
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/stall-fixed" then {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npart")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -2239,6 +2285,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assert(isTimeoutError(timeoutError), s"expected TimeoutError, got $timeoutError")
       assertEquals(firstChunk.get(), "part")
       assertEquals(expectSuccess(next).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "fixed stream timeout should remove and close the connection")
       assertEquals(server.connections, 2)
     }
@@ -2246,12 +2296,13 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - early return without consuming a fixed stream closes the connection and releases the permit") {
     val callbackCount = callbacks()
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/held-fixed" then {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\npartial")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -2274,6 +2325,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assertEquals(callbackCount.get(), 1)
       assertEquals(expectSuccess(first), "returned-early")
       assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "server should observe the connection close on fixed early return")
       assertEquals(server.connections, 2)
     }
@@ -2281,12 +2336,13 @@ class HttpClientStreamingSpec extends FunSuite {
 
   test("HttpClient - early return after one fixed chunk closes the connection and releases the permit") {
     val callbackCount = callbacks()
-    val serverObservedClose = new AtomicBoolean(false)
+    val serverObservedClose = new ServerCloseObservation
 
     withRawServer { (request, exchange) =>
       if request.path == "/held-fixed-chunk" then {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\npartial")
-        serverObservedClose.set(exchange.awaitClientClose(2000))
+        val clientClosed = exchange.awaitClientClose(2000)
+        serverObservedClose.record(clientClosed)
         exchange.setCloseAfterResponse(true)
       } else {
         exchange.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
@@ -2318,6 +2374,10 @@ class HttpClientStreamingSpec extends FunSuite {
       assertEquals(callbackCount.get(), 1)
       assertEquals(expectSuccess(first), "partial")
       assertEquals(expectSuccess(second).status, StatusCode.Ok)
+      assert(
+        serverObservedClose.awaitRecorded(5000),
+        "server never recorded a close observation within 5000 ms"
+      )
       assert(serverObservedClose.get(), "server should observe the connection close after one fixed chunk")
       assertEquals(server.connections, 2)
     }
