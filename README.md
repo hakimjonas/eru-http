@@ -2,8 +2,9 @@
 
 > **Archived.** Development moved to
 > [`ardaproject/arda-scala`](https://github.com/ardaproject/arda-scala).
-> Published artifacts are now `"org.ardaproject" %% "<module>" % "1.1.0-alpha.2"`
-> for eru-http-core, eru-http-client, eru-http-server, eru-http-acme; the old `net.ghoula` releases remain on Maven Central as historical versions.
+> Published artifacts are now under `org.ardaproject` at version `1.1.0-alpha.2`
+> (`eru-http-core_3`, `eru-http-client_3`, `eru-http-server_3`, `eru-http-acme_3`); the old `net.ghoula` releases
+> remain on Maven Central as historical versions.
 
 eru-http is a standards-compliant HTTP client and server for Scala 3, built on the [Eru effect system](https://github.com/hakimjonas/eru). Requests, responses, headers, URIs, and bodies are validated types; every I/O operation is a value of type `Eru[E, A]` with a typed error channel. The client and server run on Java virtual threads over blocking NIO, one fiber per connection.
 
